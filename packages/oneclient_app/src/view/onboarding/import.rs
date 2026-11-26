@@ -31,7 +31,9 @@ use crate::i18n::{t, tf};
 use crate::routes::Route;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::{border_all_color, relative_since};
-use crate::view::onboarding::{onboarding_slide, step_heading, use_onboarding_flow};
+use crate::view::onboarding::{
+    onboarding_compact, onboarding_slide, step_heading, use_onboarding_flow,
+};
 
 /// Recently played client modpacks come along by default; older ones wait
 /// to be asked for
@@ -235,6 +237,8 @@ fn now_secs() -> i64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stage {
     Source,
+    /// "Don't see your launcher?": the less common launchers and a folder picker
+    More,
     Match,
     Extras,
 }
@@ -308,7 +312,12 @@ impl Component for OnboardingImport {
             Stage::Source => (
                 t("oneclient.onboarding.import.source.title").to_string(),
                 t("oneclient.onboarding.import.source.subtitle").to_string(),
-                source_grid(&sources, chosen, from, extra, dispatch.clone()),
+                source_grid(&sources, chosen, from, stage),
+            ),
+            Stage::More => (
+                t("oneclient.onboarding.import.more.title").to_string(),
+                t("oneclient.onboarding.import.more.subtitle").to_string(),
+                more_page(&sources, chosen, from, extra, dispatch.clone()),
             ),
             Stage::Match => {
                 let name = chosen.map(|l| l.display_name()).unwrap_or_default();
@@ -340,7 +349,7 @@ impl Component for OnboardingImport {
             (0, s) => tf("oneclient.onboarding.import.tally.separate", &[&s]),
             (m, s) => tf("oneclient.onboarding.import.tally.both", &[&m, &s]),
         };
-        let show_tally = *stage.read() != Stage::Source;
+        let show_tally = matches!(*stage.read(), Stage::Match | Stage::Extras);
 
         let any_client_picked = planned
             .iter()
@@ -357,9 +366,18 @@ impl Component for OnboardingImport {
                 Stage::Source => {
                     let _ = RouterContext::get().replace(leave_back.clone());
                 }
-                Stage::Match => stage.set(Stage::Source),
-                Stage::Extras if matchable => stage.set(Stage::Match),
-                Stage::Extras => stage.set(Stage::Source),
+                Stage::More => stage.set(Stage::Source),
+                Stage::Match | Stage::Extras if at == Stage::Extras && matchable => {
+                    stage.set(Stage::Match);
+                }
+                // Back to the page the launcher was picked on
+                Stage::Match | Stage::Extras => {
+                    stage.set(if chosen.is_some_and(|l| !is_featured(l)) {
+                        Stage::More
+                    } else {
+                        Stage::Source
+                    });
+                }
             }
         };
         let on_next = {
@@ -367,7 +385,7 @@ impl Component for OnboardingImport {
             move || {
                 let at = *stage.peek();
                 match at {
-                    Stage::Source => {
+                    Stage::Source | Stage::More => {
                         let main = from.peek().flatten();
                         reset(main, *apply.peek());
                         match main {
@@ -496,21 +514,34 @@ fn profiles_text(n: usize) -> String {
 
 // ---------------------------------------------------------------- screen 1
 
-fn source_grid(
-    sources: &[ExternalDetection],
-    chosen: Option<ExternalLauncher>,
-    from: State<Option<Option<ExternalLauncher>>>,
-    extra: State<Vec<ExternalDetection>>,
-    dispatch: Actions,
-) -> Element {
-    let newest_of =
-        |d: &ExternalDetection| d.instances.iter().filter_map(|i| i.hints.last_played).max();
-    let latest = sources
-        .iter()
-        .filter_map(|d| newest_of(d).map(|at| (at, d.launcher)))
-        .max_by_key(|(at, _)| *at)
-        .map(|(_, launcher)| launcher);
+/// The launchers most players come from; everything else waits on the
+/// "Don't see your launcher?" page
+pub(crate) fn is_featured(launcher: ExternalLauncher) -> bool {
+    matches!(
+        launcher,
+        ExternalLauncher::Lunar
+            | ExternalLauncher::Dawn
+            | ExternalLauncher::ModrinthApp
+            | ExternalLauncher::Prism
+            | ExternalLauncher::MinecraftLauncher
+    )
+}
 
+fn newest_of(detection: &ExternalDetection) -> Option<i64> {
+    detection
+        .instances
+        .iter()
+        .filter_map(|i| i.hints.last_played)
+        .max()
+}
+
+/// One card per launcher, in rows of three with a shorter last row centred
+fn card_rows(
+    sources: &[&ExternalDetection],
+    chosen: Option<ExternalLauncher>,
+    latest: Option<ExternalLauncher>,
+    from: State<Option<Option<ExternalLauncher>>>,
+) -> Vec<Element> {
     let cards: Vec<Element> = sources
         .iter()
         .map(|detection| {
@@ -530,7 +561,6 @@ fn source_grid(
         })
         .collect();
 
-    // Rows of three; a shorter last row sits in the middle
     let mut rows: Vec<Element> = Vec::new();
     let mut cards = cards.into_iter().peekable();
     while cards.peek().is_some() {
@@ -558,13 +588,45 @@ fn source_grid(
         }
         rows.push(line.into_element());
     }
+    rows
+}
 
-    let fresh = OtherOption {
-        active: from.read().is_some_and(|f| f.is_none()),
-        from,
-        extra,
-        listed: sources.iter().map(|d| d.root.clone()).collect(),
-        dispatch,
+/// Half the width under the cards, all of it on narrow windows
+fn slim_width() -> Size {
+    if onboarding_compact() {
+        Size::fill()
+    } else {
+        Size::percent(50.)
+    }
+}
+
+fn centred(child: Element) -> Element {
+    rect()
+        .horizontal()
+        .width(Size::fill())
+        .main_align(Alignment::Center)
+        .child(child)
+        .into_element()
+}
+
+fn source_grid(
+    sources: &[ExternalDetection],
+    chosen: Option<ExternalLauncher>,
+    from: State<Option<Option<ExternalLauncher>>>,
+    mut stage: State<Stage>,
+) -> Element {
+    let featured: Vec<&ExternalDetection> =
+        sources.iter().filter(|d| is_featured(d.launcher)).collect();
+    let latest = sources
+        .iter()
+        .filter_map(|d| newest_of(d).map(|at| (at, d.launcher)))
+        .max_by_key(|(at, _)| *at)
+        .map(|(_, launcher)| launcher);
+    let others = sources.len() - featured.len();
+    let description = if others == 0 {
+        t("oneclient.onboarding.import.source.other.description").to_string()
+    } else {
+        tf("oneclient.onboarding.import.source.other.found", &[&others])
     };
 
     ScrollArea::new()
@@ -575,15 +637,96 @@ fn source_grid(
                 .vertical()
                 .width(Size::fill())
                 .spacing(GRID_GAP)
-                .children(rows)
+                .children(card_rows(&featured, chosen, latest, from))
                 .child(
                     rect()
-                        .horizontal()
                         .width(Size::fill())
-                        .main_align(Alignment::Center)
                         .padding(Gaps::new(14., 0., 0., 0.))
-                        .child(fresh),
+                        .child(centred(
+                            rect()
+                                .width(slim_width())
+                                .child(SlimOption {
+                                    icon: IconType::SearchMd,
+                                    title: t("oneclient.onboarding.import.source.other.title")
+                                        .to_string(),
+                                    description,
+                                    trailing: Trailing::Chevron,
+                                    on_press: (move |()| stage.set(Stage::More)).into(),
+                                })
+                                .into_element(),
+                        )),
                 ),
+        )
+        .into_element()
+}
+
+fn more_page(
+    sources: &[ExternalDetection],
+    chosen: Option<ExternalLauncher>,
+    from: State<Option<Option<ExternalLauncher>>>,
+    extra: State<Vec<ExternalDetection>>,
+    dispatch: Actions,
+) -> Element {
+    let others: Vec<&ExternalDetection> = sources
+        .iter()
+        .filter(|d| !is_featured(d.launcher))
+        .collect();
+    let skipping = from.read().is_some_and(|f| f.is_none());
+    let listed: Vec<std::path::PathBuf> = sources.iter().map(|d| d.root.clone()).collect();
+
+    let mut column = rect().vertical().width(Size::fill()).spacing(GRID_GAP);
+    if others.is_empty() {
+        column = column.child(
+            label()
+                .text(t("oneclient.onboarding.import.more.none_found"))
+                .width(Size::fill())
+                .text_align(TextAlign::Center)
+                .font_size(text_size(13.))
+                .color(colors::fg_secondary()),
+        );
+    } else {
+        column = column.children(card_rows(&others, chosen, None, from));
+    }
+
+    let mut skip_from = from;
+    let options = rect()
+        .vertical()
+        .width(slim_width())
+        .spacing(10.)
+        .child(
+            SlimOption {
+                icon: IconType::Folder,
+                title: t("oneclient.onboarding.import.more.folder.title").to_string(),
+                description: t("oneclient.onboarding.import.more.folder.description").to_string(),
+                trailing: Trailing::Chevron,
+                on_press: (move |()| {
+                    pick_launcher_folder(dispatch.clone(), extra, from, listed.clone());
+                })
+                .into(),
+            }
+            .into_element(),
+        )
+        .child(
+            SlimOption {
+                icon: IconType::ArrowRight,
+                title: t("oneclient.onboarding.import.more.skip.title").to_string(),
+                description: t("oneclient.onboarding.import.more.skip.description").to_string(),
+                trailing: Trailing::Radio(skipping),
+                on_press: (move |()| skip_from.set(Some(None))).into(),
+            }
+            .into_element(),
+        );
+
+    ScrollArea::new()
+        .width(Size::fill())
+        .height(Size::fill())
+        .child(
+            column.child(
+                rect()
+                    .width(Size::fill())
+                    .padding(Gaps::new(14., 0., 0., 0.))
+                    .child(centred(options.into_element())),
+            ),
         )
         .into_element()
 }
@@ -683,31 +826,29 @@ impl Component for SourceCard {
     }
 }
 
-/// For launchers that were not found: point at the folder by hand, or carry
-/// on without importing. Centred under the launchers
-struct OtherOption {
-    active: bool,
-    from: State<Option<Option<ExternalLauncher>>>,
-    extra: State<Vec<ExternalDetection>>,
-    listed: Vec<std::path::PathBuf>,
-    dispatch: Actions,
+#[derive(PartialEq, Clone, Copy)]
+enum Trailing {
+    Chevron,
+    Radio(bool),
 }
 
-impl PartialEq for OtherOption {
-    fn eq(&self, other: &Self) -> bool {
-        self.active == other.active && self.listed == other.listed
-    }
+/// A quieter, full-row choice under the launcher cards
+#[derive(PartialEq)]
+struct SlimOption {
+    icon: IconType,
+    title: String,
+    description: String,
+    trailing: Trailing,
+    on_press: EventHandler<()>,
 }
 
-impl Component for OtherOption {
+impl Component for SlimOption {
     fn render(&self) -> impl IntoElement {
         let mut hovering = use_state(|| false);
-        let mut from = self.from;
-        let extra = self.extra;
-        let listed = self.listed.clone();
-        let dispatch = self.dispatch.clone();
+        let on_press = self.on_press.clone();
         let hovered = *hovering.read();
-        let (bg, border) = if self.active {
+        let active = self.trailing == Trailing::Radio(true);
+        let (bg, border) = if active {
             (colors::brand().with_a(36), colors::brand())
         } else if hovered {
             (
@@ -720,7 +861,7 @@ impl Component for OtherOption {
 
         rect()
             .horizontal()
-            .width(Size::percent(50.))
+            .width(Size::fill())
             .height(Size::px(68.))
             .content(Content::Flex)
             .cross_align(Alignment::Center)
@@ -729,13 +870,13 @@ impl Component for OtherOption {
             .corner_radius(rounded(14.))
             .background(bg)
             .border(border_all_color(1.5, border).alignment(BorderAlignment::Inner))
-            .a11y_role(AccessibilityRole::RadioButton)
+            .a11y_role(AccessibilityRole::Button)
             .cursor(CursorIcon::Pointer)
             .on_pointer_enter(move |_| hovering.set(true))
             .on_pointer_leave(move |_| hovering.set(false))
-            .on_press(move |_| from.set(Some(None)))
+            .on_press(move |_| on_press.call(()))
             .child(logo_tile(
-                Icon::new(IconType::SearchMd)
+                Icon::new(self.icon)
                     .size(18.)
                     .color(colors::fg_primary())
                     .into_element(),
@@ -748,14 +889,17 @@ impl Component for OtherOption {
                     .spacing(2.)
                     .child(
                         label()
-                            .text(t("oneclient.onboarding.import.source.other.title"))
+                            .text(self.title.clone())
                             .font_size(text_size(15.))
                             .font_weight(FontWeight::SEMI_BOLD)
+                            .max_lines(1)
+                            .text_overflow(TextOverflow::Ellipsis)
+                            .width(Size::fill())
                             .color(colors::fg_primary()),
                     )
                     .child(
                         label()
-                            .text(t("oneclient.onboarding.import.source.other.description"))
+                            .text(self.description.clone())
                             .font_size(text_size(12.))
                             .max_lines(1)
                             .text_overflow(TextOverflow::Ellipsis)
@@ -763,18 +907,13 @@ impl Component for OtherOption {
                             .color(colors::fg_secondary()),
                     ),
             )
-            .child(
-                Button::new()
-                    .secondary()
-                    .small()
-                    .on_press(move |e: Event<PressEventData>| {
-                        e.stop_propagation();
-                        pick_launcher_folder(dispatch.clone(), extra, from, listed.clone());
-                    })
-                    .child(Icon::new(IconType::Folder).size(14.))
-                    .text(t("oneclient.onboarding.import.source.other.choose")),
-            )
-            .child(radio_dot(self.active))
+            .child(match self.trailing {
+                Trailing::Radio(on) => radio_dot(on),
+                Trailing::Chevron => Icon::new(IconType::ChevronRight)
+                    .size(18.)
+                    .color(colors::fg_secondary())
+                    .into_element(),
+            })
     }
 }
 
