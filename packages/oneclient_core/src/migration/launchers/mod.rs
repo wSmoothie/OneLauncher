@@ -7,6 +7,7 @@
 //! OneClient's own clusters (see [`ImportChoices::into_cluster`])
 
 mod archive;
+pub mod client_settings;
 pub mod dawn;
 mod import;
 mod ini;
@@ -28,7 +29,9 @@ pub use archive::{
     InstanceArchive, discard_instance_archive, is_instance_archive, open_instance_archive,
     sweep_instance_archives,
 };
-pub use import::{ExternalImportReport, ImportChoices, alternative_version_id, import_instance};
+pub use import::{
+    ExternalImportReport, ImportChoices, ImportParts, alternative_version_id, import_instance,
+};
 pub use screen::{
     FlaggedImportMod, ImportAlternative, ScreenedInstance, UnpublishedCheck, UnpublishedFile,
     find_unpublished_mods, instance_mods_stamp, screen_instances, screen_modpack_file,
@@ -167,6 +170,11 @@ pub struct GameLayout {
     /// no file of its own (Dawn keeps synced options in
     /// `feather/mc_options_v2.txt`)
     pub fallback_files: Vec<(PathBuf, String)>,
+    /// The client's own in-game settings (Lunar's `settings/game`, Dawn's
+    /// `feather` folder), brought over when the profile goes into one of
+    /// OneClient's versions with its setup
+    #[serde(default)]
+    pub settings_dir: Option<PathBuf>,
 }
 
 impl GameLayout {
@@ -258,6 +266,9 @@ pub struct ExternalDetection {
     pub instances: Vec<ExternalInstance>,
     #[serde(default)]
     pub problem: Option<String>,
+    /// The client's in-game settings profiles, for Lunar and Dawn
+    #[serde(default)]
+    pub settings: Option<client_settings::ClientSettingsSummary>,
 }
 
 impl ExternalDetection {
@@ -267,6 +278,7 @@ impl ExternalDetection {
             root,
             instances: Vec::new(),
             problem: Some(err.to_string()),
+            settings: None,
         }
     }
 }

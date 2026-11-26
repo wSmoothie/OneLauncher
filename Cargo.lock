@@ -4810,6 +4810,7 @@ dependencies = [
  "directories",
  "discord-rich-presence",
  "dunce",
+ "flate2",
  "futures-lite",
  "futures-util",
  "htmd",

@@ -130,6 +130,8 @@ pub struct ExternalImportReport {
     /// for it, were left out rather than stop the game from starting
     pub jvm_args_dropped_for: Option<u32>,
     pub parts_skipped: Vec<String>,
+    /// The client's HUD and mod settings, when they came along
+    pub settings: Option<super::client_settings::AppliedSettings>,
 }
 
 /// What the import does about Java, decided before any settings are written
@@ -155,6 +157,89 @@ fn java_plan(source: Option<u32>, required: Option<u32>, has_jvm_args: bool) -> 
     }
 }
 
+/// What comes along with a profile, all of it unless the player says
+/// otherwise
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ImportParts {
+    pub worlds: bool,
+    /// `options.txt` and the shader and OptiFine options next to it
+    pub game_settings: bool,
+    pub servers: bool,
+    /// Resource packs and shaders
+    pub packs: bool,
+    /// Screenshots, replays and schematics
+    pub screenshots: bool,
+    /// Only for a profile that becomes its own instance; OneClient's own
+    /// versions bring their mods
+    pub mods: bool,
+}
+
+impl Default for ImportParts {
+    fn default() -> Self {
+        Self {
+            worlds: true,
+            game_settings: true,
+            servers: true,
+            packs: true,
+            screenshots: true,
+            mods: true,
+        }
+    }
+}
+
+impl ImportParts {
+    /// Top-level names in the game folder the parts left out cover
+    fn left_out(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if !self.worlds {
+            out.push("saves");
+        }
+        if !self.game_settings {
+            out.extend(["options.txt", "optionsof.txt", "optionsshaders.txt"]);
+        }
+        if !self.servers {
+            out.extend(["servers.dat", "servers.dat_old"]);
+        }
+        if !self.screenshots {
+            out.extend(["screenshots", "replay_recordings", "schematics"]);
+        }
+        out
+    }
+
+    /// Whether content of this kind comes along
+    fn wants(&self, content_type: ContentType) -> bool {
+        match content_type {
+            ContentType::Mod => self.mods,
+            ContentType::ResourcePack | ContentType::Shader => self.packs,
+            ContentType::DataPack => self.worlds,
+            _ => true,
+        }
+    }
+}
+
+impl ScannedContent {
+    /// Drops what the player chose to leave behind
+    fn keep_parts(&mut self, parts: &ImportParts) {
+        self.files.retain(|file| parts.wants(file.content_type));
+        self.loose.retain(|(_, relative)| {
+            let first = relative
+                .components()
+                .next()
+                .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            [
+                ContentType::Mod,
+                ContentType::ResourcePack,
+                ContentType::Shader,
+                ContentType::DataPack,
+            ]
+            .into_iter()
+            .find(|ty| ty.folder_name() == first)
+            .is_none_or(|ty| parts.wants(ty))
+        });
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ImportChoices {
     pub skip: HashSet<String>,
@@ -163,6 +248,12 @@ pub struct ImportChoices {
     /// existing cluster instead of creating one. Its mods and its own mod
     /// configs stay behind: the cluster brings its own
     pub into_cluster: Option<i64>,
+    /// With `into_cluster`, also turn the client's HUD layout and mod
+    /// settings into OneClient's, one OneConfig profile per settings profile
+    pub client_settings: bool,
+    /// The client's settings profiles to bring, by name; `None` for all
+    pub settings_profiles: Option<Vec<String>>,
+    pub parts: ImportParts,
 }
 
 #[derive(Debug, Clone)]
@@ -268,6 +359,7 @@ pub async fn import_instance(
     }
 
     let mut scanned = scan_instance(instance).await;
+    scanned.keep_parts(&choices.parts);
     let found = scanned.files.len();
     scanned
         .files
@@ -284,7 +376,9 @@ pub async fn import_instance(
         .collect();
     let name = unique_name(&instance_name(&instance.name), &taken);
 
-    let prepared = match &instance.linked_pack {
+    // A modpack without its mods is no modpack; the files come as they are
+    let linked = instance.linked_pack.as_ref().filter(|_| choices.parts.mods);
+    let prepared = match linked {
         Some(pack) => {
             status.stage("Fetching the modpack");
             prepare_linked_pack(state, instance, pack, &name).await
@@ -472,6 +566,7 @@ async fn populate(
         instance,
         &game_dir,
         None,
+        &choices.parts.left_out(),
         choices.move_files,
         &mut report.files_skipped,
     )
@@ -1309,12 +1404,26 @@ async fn copy_game(
     instance: &ExternalInstance,
     dest: &Path,
     keep: Option<&[&str]>,
+    left_out: &[&str],
     move_files: bool,
     skipped: &mut Vec<String>,
 ) {
+    let narrowed: Vec<&str>;
+    let keep = match keep {
+        Some(keep) => {
+            narrowed = keep
+                .iter()
+                .copied()
+                .filter(|name| !left_out.contains(name))
+                .collect();
+            Some(narrowed.as_slice())
+        }
+        None => None,
+    };
     let source = instance.game_dir.as_path();
     let mut own_exclude: Vec<String> = COPY_EXCLUDE_TOP.iter().map(|s| (*s).to_string()).collect();
     own_exclude.extend(instance.layout.exclude.iter().cloned());
+    own_exclude.extend(left_out.iter().map(|s| (*s).to_string()));
     // A content folder redirected inside the profile is read through the
     // store, never copied as it sits
     for (_, dir) in &instance.layout.content_dirs {
@@ -1335,7 +1444,7 @@ async fn copy_game(
     }
 
     if source.is_dir() {
-        if move_files && keep.is_none() && instance.layout.is_plain() {
+        if move_files && keep.is_none() && left_out.is_empty() && instance.layout.is_plain() {
             move_tree(source, dest, skipped).await;
         } else {
             copy_filtered(source, dest, &own_exclude, keep, skipped).await;
@@ -1344,7 +1453,8 @@ async fn copy_game(
 
     for (fallback, relative) in &instance.layout.fallback_files {
         let target = dest.join(relative);
-        let wanted = keep.is_none_or(|keep| keep.iter().any(|k| name_matches(relative, k)));
+        let wanted = keep.is_none_or(|keep| keep.iter().any(|k| name_matches(relative, k)))
+            && !left_out.iter().any(|k| name_matches(relative, k));
         if wanted && !target.exists() && fallback.is_file() {
             copy_tree(fallback, &target, fallback, &[], skipped).await;
         }
@@ -1397,6 +1507,7 @@ async fn merge_into(
         .map(|ty| (ty, instance.content_dir(ty)))
         .collect();
     let mut scanned = scan_dirs(&packs).await;
+    scanned.keep_parts(&choices.parts);
     scanned
         .files
         .retain(|file| !choices.skip.contains(&file.hash));
@@ -1412,6 +1523,7 @@ async fn merge_into(
         instance,
         &game_dir,
         Some(MERGE_KEEP),
+        &choices.parts.left_out(),
         false,
         &mut report.files_skipped,
     )
@@ -1419,6 +1531,25 @@ async fn merge_into(
     report
         .files_skipped
         .extend(scanned.unreadable.iter().cloned());
+    if choices.client_settings
+        && let Some(dir) = instance.layout.settings_dir.clone()
+    {
+        status.stage("Bringing over HUD and mod settings");
+        let launcher = instance.launcher;
+        let mut profiles =
+            tokio::task::spawn_blocking(move || super::client_settings::read(launcher, &dir))
+                .await
+                .unwrap_or_default();
+        if let Some(wanted) = &choices.settings_profiles {
+            super::client_settings::keep_profiles(&mut profiles, wanted);
+        }
+        match super::client_settings::apply(&profiles, &game_dir).await {
+            Ok(applied) => report.settings = Some(applied),
+            // The worlds and options are in; a settings file that could not
+            // be written only means the in-game setup starts from defaults
+            Err(err) => tracing::warn!(error = %err, "could not bring over the client's settings"),
+        }
+    }
     for (source, relative) in &scanned.loose {
         copy_tree(
             source,
@@ -1654,6 +1785,7 @@ mod tests {
                 shared_dir: Some(root.join("shared")),
                 exclude: vec!["logs".into(), "*.mrpack".into()],
                 fallback_files: vec![(root.join("shared/feather/opts.txt"), "options.txt".into())],
+                settings_dir: None,
             },
             hints: super::super::ImportHints::default(),
         }
@@ -1702,7 +1834,7 @@ mod tests {
         assert!(scanned.loose.is_empty(), "{:?}", scanned.loose);
 
         let mut skipped = Vec::new();
-        copy_game(&instance, &dest, None, true, &mut skipped).await;
+        copy_game(&instance, &dest, None, &[], true, &mut skipped).await;
         assert!(skipped.is_empty(), "{skipped:?}");
 
         assert!(dest.join("saves/World/level.dat").is_file());
@@ -1750,12 +1882,81 @@ mod tests {
         let dest = root.join("dest");
 
         let mut skipped = Vec::new();
-        copy_game(&instance, &dest, Some(MERGE_KEEP), false, &mut skipped).await;
+        copy_game(&instance, &dest, Some(MERGE_KEEP), &[], false, &mut skipped).await;
 
         assert!(dest.join("saves/World/level.dat").is_file());
         assert!(dest.join("screenshots/a.png").is_file());
         assert!(dest.join("options.txt").is_file());
         assert!(!dest.join("config").exists());
+    }
+
+    #[tokio::test]
+    async fn parts_left_out_stay_behind() {
+        let tmp = polyio::tempdir().await.unwrap();
+        let root = tmp.dir_path();
+        for file in [
+            "shared/saves/World/level.dat",
+            "shared/screenshots/a.png",
+            "shared/servers.dat",
+            "profile/options.txt",
+        ] {
+            touch(root.join(file)).await;
+        }
+        let instance = layered_instance(root);
+        let parts = ImportParts {
+            worlds: false,
+            screenshots: false,
+            ..ImportParts::default()
+        };
+
+        let merged = root.join("merged");
+        let mut skipped = Vec::new();
+        copy_game(
+            &instance,
+            &merged,
+            Some(MERGE_KEEP),
+            &parts.left_out(),
+            false,
+            &mut skipped,
+        )
+        .await;
+        assert!(!merged.join("saves").exists());
+        assert!(!merged.join("screenshots").exists());
+        assert!(merged.join("servers.dat").is_file());
+        assert!(merged.join("options.txt").is_file());
+
+        let own = root.join("own");
+        let settings_out = ImportParts {
+            game_settings: false,
+            servers: false,
+            ..ImportParts::default()
+        };
+        copy_game(
+            &instance,
+            &own,
+            None,
+            &settings_out.left_out(),
+            false,
+            &mut skipped,
+        )
+        .await;
+        assert!(own.join("saves/World/level.dat").is_file());
+        assert!(!own.join("options.txt").exists());
+        assert!(!own.join("servers.dat").exists());
+    }
+
+    #[test]
+    fn content_follows_the_parts_chosen() {
+        let parts = ImportParts {
+            mods: false,
+            packs: false,
+            ..ImportParts::default()
+        };
+        assert!(!parts.wants(ContentType::Mod));
+        assert!(!parts.wants(ContentType::ResourcePack));
+        assert!(!parts.wants(ContentType::Shader));
+        assert!(parts.wants(ContentType::DataPack));
+        assert!(ImportParts::default().left_out().is_empty());
     }
 
     #[tokio::test]

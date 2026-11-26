@@ -130,6 +130,7 @@ pub async fn detect_at(
         root,
         instances,
         problem: None,
+        settings: None,
     }))
 }
 

@@ -214,6 +214,10 @@ pub struct OnboardingSelectionState {
     /// The launcher the player said they come from: `None` until answered,
     /// `Some(None)` for starting fresh
     pub import_from: State<Option<Option<oneclient_core::ExternalLauncher>>>,
+    /// What comes along with every imported profile
+    pub import_parts: State<oneclient_core::ImportParts>,
+    /// The client's settings profiles to bring, by name; `None` for all
+    pub settings_profiles: State<Option<Vec<String>>>,
     pub picks_location: State<bool>,
     pub chrome_opacity: State<f32>,
 }

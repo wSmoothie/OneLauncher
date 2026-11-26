@@ -16,7 +16,9 @@ use std::collections::HashMap;
 use freya::prelude::*;
 use freya::router::RouterContext;
 use oneclient_common::domain::GameLoader;
-use oneclient_core::{ExternalDetection, ExternalInstance, ExternalLauncher};
+use oneclient_core::{
+    ClientSettingsSummary, ExternalDetection, ExternalInstance, ExternalLauncher, ImportParts,
+};
 
 use crate::AppAssets;
 use crate::components::{ART_PREVIEW_EDGE, Button, DynamicArt, Icon, IconType, ScrollArea};
@@ -230,6 +232,8 @@ impl Component for OnboardingImport {
         let mut picks = selection.imports;
         let mut from = selection.import_from;
         let mut categories = selection.migrated_categories;
+        let parts = selection.import_parts;
+        let settings_profiles = selection.settings_profiles;
         let mut stage = use_state(|| Stage::Source);
         let apply = use_state(|| true);
 
@@ -290,10 +294,19 @@ impl Component for OnboardingImport {
                     tf("oneclient.onboarding.import.match.title", &[&name]),
                     t("oneclient.onboarding.import.match.subtitle").to_string(),
                     match main {
-                        Some(main) => match_body(main, &items, &current, picks, apply, {
-                            let reset = reset_picks.clone();
-                            move |on| reset(chosen, on)
-                        }),
+                        Some(main) => match_body(
+                            main,
+                            &items,
+                            &current,
+                            picks,
+                            apply,
+                            parts,
+                            settings_profiles,
+                            {
+                                let reset = reset_picks.clone();
+                                move |on| reset(chosen, on)
+                            },
+                        ),
                         None => rect().into_element(),
                     },
                 )
@@ -301,7 +314,7 @@ impl Component for OnboardingImport {
             Stage::Extras => (
                 t("oneclient.onboarding.import.extras.title").to_string(),
                 t("oneclient.onboarding.import.extras.subtitle").to_string(),
-                extras_panel(&sources, &items, &current, picks),
+                extras_panel(&sources, &items, &current, picks, parts),
             ),
         };
 
@@ -460,7 +473,7 @@ fn played_ago(secs: Option<i64>) -> Option<String> {
     ))
 }
 
-fn profiles_text(n: usize) -> String {
+pub(crate) fn profiles_text(n: usize) -> String {
     if n == 1 {
         t("oneclient.onboarding.import.profiles.one").to_string()
     } else {
@@ -612,12 +625,15 @@ fn radio_dot(active: bool) -> Element {
 
 // ---------------------------------------------------------------- screen 2
 
+#[allow(clippy::too_many_arguments)]
 fn match_body(
     main: &ExternalDetection,
     items: &[ClusterBundles],
     current: &ImportPicks,
     picks: State<Option<ImportPicks>>,
     apply: State<bool>,
+    parts: State<ImportParts>,
+    settings_profiles: State<Option<Vec<String>>>,
     on_answer: impl Fn(bool) + Clone + 'static,
 ) -> Element {
     let automatic = *apply.read();
@@ -664,32 +680,323 @@ fn match_body(
         })
         .collect();
 
+    let answers = rect()
+        .horizontal()
+        .width(Size::fill())
+        .content(Content::Flex)
+        .spacing(12.)
+        .child(rect().width(Size::flex(1.0)).child(choice(true)))
+        .child(rect().width(Size::flex(1.0)).child(choice(false)))
+        .into_element();
+
+    // The whole step scrolls together, so on a short window the profiles
+    // are never squeezed out by what sits above them
+    let mut body = vec![answers];
+    if automatic {
+        if let Some(settings) = &main.settings {
+            body.push(settings_note(name, settings, settings_profiles));
+        }
+        body.push(parts_bar(parts, false));
+        body.push(
+            rect()
+                .vertical()
+                .width(Size::fill())
+                .spacing(8.)
+                .padding(Gaps::new_all(12.))
+                .corner_radius(rounded(12.))
+                .background(colors::page_elevated())
+                .border(border_all_color(1., colors::component_border()))
+                .children(rows)
+                .into_element(),
+        );
+    }
+
+    ScrollArea::new()
+        .width(Size::fill())
+        .height(Size::fill())
+        .child(
+            // Room for the scrollbar beside the cards rather than over them
+            rect()
+                .vertical()
+                .width(Size::fill())
+                .spacing(14.)
+                .padding(Gaps::new(0., 16., 4., 0.))
+                .children(body),
+        )
+        .into_element()
+}
+
+/// What happens to the client's own setup: each settings profile becomes a
+/// OneConfig profile, and the mods OneClient has nothing for are named
+pub(crate) fn settings_note(
+    launcher: &str,
+    settings: &ClientSettingsSummary,
+    picked: State<Option<Vec<String>>>,
+) -> Element {
+    let chosen = chosen_profiles(settings, &picked.read());
+    // The active profile opens first; without it, the first one kept does
+    let opens = settings
+        .profiles
+        .iter()
+        .find(|name| chosen.contains(name))
+        .cloned();
+    let profiles = match &opens {
+        Some(opens) => tf("oneclient.onboarding.import.settings.pick", &[opens]),
+        None => t("oneclient.onboarding.import.settings.none").to_string(),
+    };
+    let chips: Vec<Element> = settings
+        .profiles
+        .iter()
+        .map(|name| {
+            let on = chosen.contains(name);
+            let all = settings.profiles.clone();
+            let name = name.clone();
+            let mut picked = picked;
+            chip(name.clone(), on, move || {
+                let mut now = chosen_profiles_of(&all, &picked.peek());
+                if now.contains(&name) {
+                    now.retain(|n| *n != name);
+                } else {
+                    now.push(name.clone());
+                }
+                picked.set(Some(now));
+            })
+        })
+        .collect();
+    let unmatched = if settings.unmatched.is_empty() {
+        tf(
+            "oneclient.onboarding.import.settings.all_matched",
+            &[&launcher],
+        )
+    } else {
+        tf(
+            "oneclient.onboarding.import.settings.unmatched",
+            &[&launcher, &settings.unmatched.join(", ")],
+        )
+    };
+    let unmatched_icon = if settings.unmatched.is_empty() {
+        IconType::CheckCircle
+    } else {
+        IconType::AlertTriangle
+    };
+
+    rect()
+        .horizontal()
+        .width(Size::fill())
+        .spacing(14.)
+        .padding(Gaps::new(12., 14., 12., 12.))
+        .corner_radius(rounded(12.))
+        .background(colors::component_bg())
+        .border(border_all_color(1., colors::component_border()).alignment(BorderAlignment::Inner))
+        .child(
+            rect()
+                .center()
+                .width(Size::px(40.))
+                .height(Size::px(40.))
+                .corner_radius(rounded(10.))
+                .background(colors::brand().with_a(36))
+                .child(
+                    Icon::new(IconType::LayoutTop)
+                        .size(18.)
+                        .color(colors::fg_primary()),
+                ),
+        )
+        .child(
+            rect()
+                .vertical()
+                .width(Size::flex(1.0))
+                .spacing(4.)
+                .child(
+                    label()
+                        .text(t("oneclient.onboarding.import.settings.title"))
+                        .font_size(text_size(14.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .color(colors::fg_primary()),
+                )
+                .child(
+                    label()
+                        .text(profiles)
+                        .font_size(text_size(12.))
+                        .width(Size::fill())
+                        .color(colors::fg_secondary()),
+                )
+                .child(
+                    rect()
+                        .horizontal()
+                        .width(Size::fill())
+                        .content(Content::wrap_spacing(6.))
+                        .spacing(6.)
+                        .margin(Gaps::new(4., 0., 2., 0.))
+                        .children(chips),
+                )
+                .child(
+                    rect()
+                        .horizontal()
+                        .width(Size::fill())
+                        .spacing(6.)
+                        .margin(Gaps::new(2., 0., 0., 0.))
+                        .child(
+                            Icon::new(unmatched_icon)
+                                .size(13.)
+                                .color(colors::fg_secondary()),
+                        )
+                        .child(
+                            label()
+                                .text(unmatched)
+                                .font_size(text_size(12.))
+                                .width(Size::flex(1.0))
+                                .color(colors::fg_secondary()),
+                        ),
+                ),
+        )
+        .into_element()
+}
+
+/// The settings profiles that come along: all of them until the player
+/// says otherwise
+pub(crate) fn chosen_profiles(
+    settings: &ClientSettingsSummary,
+    picked: &Option<Vec<String>>,
+) -> Vec<String> {
+    chosen_profiles_of(&settings.profiles, picked)
+}
+
+fn chosen_profiles_of(all: &[String], picked: &Option<Vec<String>>) -> Vec<String> {
+    match picked {
+        Some(picked) => all.iter().filter(|n| picked.contains(n)).cloned().collect(),
+        None => all.to_vec(),
+    }
+}
+
+/// A pill that switches one thing on or off
+fn chip(text: String, on: bool, mut on_press: impl FnMut() + 'static) -> Element {
+    let (bg, border, fg) = if on {
+        (
+            colors::brand().with_a(36),
+            colors::brand(),
+            colors::fg_primary(),
+        )
+    } else {
+        (
+            colors::component_bg(),
+            colors::component_border(),
+            colors::fg_secondary(),
+        )
+    };
+    rect()
+        .horizontal()
+        .cross_align(Alignment::Center)
+        .spacing(6.)
+        .padding(Gaps::new_symmetric(5., 11.))
+        .corner_radius(rounded(999.))
+        .background(bg)
+        .border(border_all_color(1., border).alignment(BorderAlignment::Inner))
+        .a11y_role(AccessibilityRole::CheckBox)
+        .cursor(CursorIcon::Pointer)
+        .on_press(move |_| on_press())
+        .child(
+            Icon::new(if on { IconType::Check } else { IconType::Plus })
+                .size(12.)
+                .color(fg),
+        )
+        .child(
+            label()
+                .text(text)
+                .font_size(text_size(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .max_lines(1)
+                .color(fg),
+        )
+        .into_element()
+}
+
+/// The parts of every imported profile, as (label key, getter, setter)
+type PartField = (
+    &'static str,
+    fn(&ImportParts) -> bool,
+    fn(&mut ImportParts, bool),
+);
+
+const PARTS: [PartField; 6] = [
+    (
+        "oneclient.onboarding.import.parts.worlds",
+        |p| p.worlds,
+        |p, v| p.worlds = v,
+    ),
+    (
+        "oneclient.onboarding.import.parts.game_settings",
+        |p| p.game_settings,
+        |p, v| p.game_settings = v,
+    ),
+    (
+        "oneclient.onboarding.import.parts.servers",
+        |p| p.servers,
+        |p, v| p.servers = v,
+    ),
+    (
+        "oneclient.onboarding.import.parts.packs",
+        |p| p.packs,
+        |p, v| p.packs = v,
+    ),
+    (
+        "oneclient.onboarding.import.parts.screenshots",
+        |p| p.screenshots,
+        |p, v| p.screenshots = v,
+    ),
+    (
+        "oneclient.onboarding.import.parts.mods",
+        |p| p.mods,
+        |p, v| p.mods = v,
+    ),
+];
+
+/// Labels of the parts left behind, for the summary
+pub(crate) fn parts_left_behind(parts: &ImportParts, with_mods: bool) -> Vec<String> {
+    PARTS
+        .iter()
+        .filter(|(key, get, _)| (with_mods || !key.ends_with(".mods")) && !get(parts))
+        .map(|(key, _, _)| t(key).to_string())
+        .collect()
+}
+
+/// "What comes along": a chip per part. Mods only matter for profiles that
+/// become their own instances
+fn parts_bar(parts: State<ImportParts>, with_mods: bool) -> Element {
+    let now = *parts.read();
+    let chips: Vec<Element> = PARTS
+        .iter()
+        .filter(|(key, _, _)| with_mods || !key.ends_with(".mods"))
+        .map(|(key, get, put)| {
+            let on = get(&now);
+            let put = *put;
+            let mut parts = parts;
+            chip(t(key).to_string(), on, move || {
+                let mut next = *parts.peek();
+                put(&mut next, !on);
+                parts.set(next);
+            })
+        })
+        .collect();
     rect()
         .vertical()
         .width(Size::fill())
-        .height(Size::fill())
-        .content(Content::Flex)
-        .spacing(16.)
+        .spacing(8.)
+        .padding(Gaps::new(4., 2., 6., 2.))
+        .child(
+            label()
+                .text(t("oneclient.onboarding.import.parts.title"))
+                .font_size(text_size(12.))
+                .font_weight(FontWeight::SEMI_BOLD)
+                .color(colors::fg_secondary()),
+        )
         .child(
             rect()
                 .horizontal()
                 .width(Size::fill())
-                .content(Content::Flex)
-                .spacing(12.)
-                .child(rect().width(Size::flex(1.0)).child(choice(true)))
-                .child(rect().width(Size::flex(1.0)).child(choice(false))),
+                .content(Content::wrap_spacing(6.))
+                .spacing(6.)
+                .children(chips),
         )
-        .maybe_child(automatic.then(|| {
-            panel(
-                None,
-                ScrollArea::new()
-                    .width(Size::fill())
-                    .height(Size::fill())
-                    .spacing(8.)
-                    .children(rows)
-                    .into_element(),
-            )
-        }))
         .into_element()
 }
 
@@ -882,8 +1189,9 @@ fn extras_panel(
     items: &[ClusterBundles],
     current: &ImportPicks,
     picks: State<Option<ImportPicks>>,
+    parts: State<ImportParts>,
 ) -> Element {
-    let mut children: Vec<Element> = Vec::new();
+    let mut children: Vec<Element> = vec![parts_bar(parts, true)];
     for detection in sources {
         // Profiles already going into OneClient's versions are not repeated
         let rest: Vec<&ExternalInstance> = detection
@@ -1300,6 +1608,7 @@ mod tests {
             root: PathBuf::from(launcher.id()),
             instances,
             problem: None,
+            settings: None,
         }
     }
 

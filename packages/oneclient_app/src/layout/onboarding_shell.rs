@@ -29,6 +29,8 @@ impl Component for OnboardingShell {
         let import_dedicated = use_state(|| false);
         let imports = use_state(|| None::<ImportPicks>);
         let import_from = use_state(|| None::<Option<oneclient_core::ExternalLauncher>>);
+        let import_parts = use_state(oneclient_core::ImportParts::default);
+        let settings_profiles = use_state(|| None::<Vec<String>>);
         let picks_location = use_state({
             let fresh = use_launcher().needs_location;
             move || fresh
@@ -48,6 +50,8 @@ impl Component for OnboardingShell {
             import_dedicated,
             imports,
             import_from,
+            import_parts,
+            settings_profiles,
             picks_location,
             chrome_opacity,
         });
