@@ -26,7 +26,7 @@ pub use view_state::{PersistedView, use_view_state};
 pub use active_cluster::{
     ActiveClusterState, BROWSER_COMPAT_DEFAULT, BrowserCompatState, BrowserStateStore,
     BrowserTypeState, BrowserUiState, DataPackWorldState, DisableConfirmState, EssentialGuardKind,
-    EssentialGuardState, Guarded, ImportMode, ImportPicks, LinkConfirmState,
+    EssentialGuardState, Guarded, ImportMode, ImportPicks, LinkConfirmState, MergeTargets,
     OnboardingSelectionState, PendingEssential,
     SearchOverride, SplashState, StartMaximizedState, use_active_cluster_id, use_browser_compat,
     use_browser_state_store, use_browser_type, use_datapack_world, use_disable_confirm,

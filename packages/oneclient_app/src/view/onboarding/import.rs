@@ -21,10 +21,13 @@ use oneclient_core::{
 };
 
 use crate::AppAssets;
-use crate::components::{ART_PREVIEW_EDGE, Button, DynamicArt, Icon, IconType, ScrollArea};
+use crate::components::{
+    ART_PREVIEW_EDGE, Button, Dropdown, DynamicArt, Icon, IconType, ScrollArea,
+};
 use crate::hooks::{
-    ClusterBundles, ImportMode, ImportPicks, external_launchers, onboarding_bundles_items,
-    use_external_launchers, use_onboarding_bundles, use_onboarding_selection,
+    ClusterBundles, ImportMode, ImportPicks, MergeTargets, external_launchers,
+    onboarding_bundles_items, use_external_launchers, use_onboarding_bundles,
+    use_onboarding_selection,
 };
 use crate::i18n::{t, tf};
 use crate::routes::Route;
@@ -116,6 +119,55 @@ pub(crate) fn merge_target<'a>(
         .max_by_key(|cb| version_parts(&cb.cluster.mc_version))
 }
 
+/// Whether a profile can go into one of OneClient's versions at all: it
+/// runs the client's own features rather than a mod list of its own
+pub(crate) fn can_merge(instance: &ExternalInstance) -> bool {
+    instance.hints.client_profile && instance.unsupported_loader.is_none()
+}
+
+/// The newest OneClient version not newer than the profile, or the oldest
+/// one there is, for a profile no version family matches
+fn closest_version<'a>(
+    instance: &ExternalInstance,
+    items: &'a [ClusterBundles],
+) -> Option<&'a ClusterBundles> {
+    let wanted = version_parts(&instance.mc_version);
+    items
+        .iter()
+        .filter(|cb| version_parts(&cb.cluster.mc_version) <= wanted)
+        .max_by_key(|cb| version_parts(&cb.cluster.mc_version))
+        .or_else(|| {
+            items
+                .iter()
+                .min_by_key(|cb| version_parts(&cb.cluster.mc_version))
+        })
+}
+
+/// Where a profile goes: the version the player picked, its automatic
+/// match, or the closest OneClient version
+pub(crate) fn chosen_target<'a>(
+    instance: &ExternalInstance,
+    items: &'a [ClusterBundles],
+    targets: &MergeTargets,
+) -> Option<&'a ClusterBundles> {
+    if !can_merge(instance) {
+        return None;
+    }
+    targets
+        .get(&import_key(instance))
+        .and_then(|id| items.iter().find(|cb| cb.cluster.id == *id))
+        .or_else(|| merge_target(instance, items))
+        .or_else(|| closest_version(instance, items))
+}
+
+/// Every profile of `main` that can go into OneClient's versions, played
+/// last first
+pub(crate) fn mergeable_profiles(main: &ExternalDetection) -> Vec<&ExternalInstance> {
+    let mut all: Vec<&ExternalInstance> = main.instances.iter().filter(|i| can_merge(i)).collect();
+    all.sort_by_key(|i| std::cmp::Reverse(i.hints.last_played));
+    all
+}
+
 /// The profiles of `main` that go into OneClient's versions: for each
 /// version, the one played on it most recently
 pub(crate) fn matched_profiles<'a>(
@@ -192,6 +244,7 @@ pub(crate) fn planned_imports<'a>(
     sources: &'a [ExternalDetection],
     picks: &ImportPicks,
     items: &'a [ClusterBundles],
+    targets: &MergeTargets,
 ) -> Vec<(&'a ExternalInstance, Option<&'a ClusterBundles>)> {
     let mut planned: Vec<(&ExternalInstance, Option<&ClusterBundles>)> = sources
         .iter()
@@ -199,7 +252,7 @@ pub(crate) fn planned_imports<'a>(
         .filter_map(|instance| {
             let mode = picks.get(&import_key(instance))?;
             let target = match mode {
-                ImportMode::Merge => merge_target(instance, items),
+                ImportMode::Merge => chosen_target(instance, items, targets),
                 ImportMode::Instance => None,
             };
             Some((instance, target))
@@ -234,6 +287,7 @@ impl Component for OnboardingImport {
         let mut categories = selection.migrated_categories;
         let parts = selection.import_parts;
         let settings_profiles = selection.settings_profiles;
+        let merge_targets = selection.merge_targets;
         let mut stage = use_state(|| Stage::Source);
         let apply = use_state(|| true);
 
@@ -264,7 +318,7 @@ impl Component for OnboardingImport {
 
         let chosen = from.read().flatten();
         let main = chosen.and_then(|l| sources.iter().find(|d| d.launcher == l));
-        let matchable = main.is_some_and(|d| !matched_profiles(d, &items).is_empty());
+        let matchable = main.is_some_and(|d| !mergeable_profiles(d).is_empty());
         let current = picks.read().clone().unwrap_or_default();
 
         let reset_picks = {
@@ -302,6 +356,7 @@ impl Component for OnboardingImport {
                             apply,
                             parts,
                             settings_profiles,
+                            merge_targets,
                             {
                                 let reset = reset_picks.clone();
                                 move |on| reset(chosen, on)
@@ -318,7 +373,7 @@ impl Component for OnboardingImport {
             ),
         };
 
-        let planned = planned_imports(&sources, &current, &items);
+        let planned = planned_imports(&sources, &current, &items, &merge_targets.read());
         let merged = planned.iter().filter(|(_, t)| t.is_some()).count();
         let separate = planned.len() - merged;
         let tally = match (merged, separate) {
@@ -634,6 +689,7 @@ fn match_body(
     apply: State<bool>,
     parts: State<ImportParts>,
     settings_profiles: State<Option<Vec<String>>>,
+    merge_targets: State<MergeTargets>,
     on_answer: impl Fn(bool) + Clone + 'static,
 ) -> Element {
     let automatic = *apply.read();
@@ -662,18 +718,27 @@ fn match_body(
         })
     };
 
-    let rows: Vec<Element> = matched_profiles(main, items)
+    // Every OneClient version, newest first, for the picker on each row
+    let mut versions: Vec<(i64, String)> = items
+        .iter()
+        .map(|cb| (cb.cluster.id, cb.cluster.mc_version.clone()))
+        .collect();
+    versions.sort_by_key(|(_, version)| std::cmp::Reverse(version_parts(version)));
+    let chosen = merge_targets.read().clone();
+    let rows: Vec<Element> = mergeable_profiles(main)
         .into_iter()
         .filter_map(|instance| {
-            let target = merge_target(instance, items)?;
+            let target = chosen_target(instance, items, &chosen)?;
             let key = import_key(instance);
             Some(
                 MatchRow {
                     instance: instance.clone(),
                     version: target.cluster.mc_version.clone(),
+                    versions: versions.clone(),
                     on: current.get(&key) == Some(&ImportMode::Merge),
                     key,
                     picks,
+                    targets: merge_targets,
                 }
                 .into_element(),
             )
@@ -1073,14 +1138,18 @@ fn answer_card(
         .into_element()
 }
 
-/// "Minecraft 1.8 → OneClient 1.8.9"
+/// "Minecraft 1.8 → OneClient 1.8.9", with the OneClient version open to
+/// change
 #[derive(PartialEq)]
 struct MatchRow {
     instance: ExternalInstance,
     version: String,
+    /// Every OneClient version, `(cluster id, version)`
+    versions: Vec<(i64, String)>,
     key: String,
     on: bool,
     picks: State<Option<ImportPicks>>,
+    targets: State<MergeTargets>,
 }
 
 impl Component for MatchRow {
@@ -1109,6 +1178,37 @@ impl Component for MatchRow {
             details.push(note);
         }
 
+        let labels: Vec<String> = self
+            .versions
+            .iter()
+            .map(|(_, version)| tf("oneclient.onboarding.import.destination.merge", &[version]))
+            .collect();
+        let selected = tf(
+            "oneclient.onboarding.import.destination.merge",
+            &[&self.version],
+        );
+        let picker = {
+            let versions = self.versions.clone();
+            let mut targets = self.targets;
+            let mut picks = self.picks;
+            let key = key.clone();
+            Dropdown::new(selected, labels)
+                .outlined()
+                .width(Size::px(190.))
+                .height(Size::px(28.))
+                .on_select(move |index: usize| {
+                    let Some((id, _)) = versions.get(index) else {
+                        return;
+                    };
+                    targets.write().insert(key.clone(), *id);
+                    // Choosing where it goes means it comes along
+                    picks
+                        .write()
+                        .get_or_insert_with(ImportPicks::new)
+                        .insert(key.clone(), ImportMode::Merge);
+                })
+        };
+
         let target = rect()
             .horizontal()
             .cross_align(Alignment::Center)
@@ -1122,32 +1222,25 @@ impl Component for MatchRow {
                     .child(version_art(&self.version, None)),
             )
             .child(
-                rect()
-                    .vertical()
-                    .spacing(3.)
-                    .child(
-                        label()
-                            .text(tf(
-                                "oneclient.onboarding.import.destination.merge",
-                                &[&self.version],
-                            ))
-                            .font_size(text_size(14.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .color(colors::fg_primary()),
-                    )
-                    .child(
-                        label()
-                            .text(t("oneclient.onboarding.import.match.target_note"))
-                            .font_size(text_size(12.))
-                            .max_lines(1)
-                            .text_overflow(TextOverflow::Ellipsis)
-                            .color(colors::fg_secondary()),
-                    ),
+                rect().vertical().spacing(4.).child(picker).child(
+                    label()
+                        .text(t("oneclient.onboarding.import.match.target_note"))
+                        .font_size(text_size(11.))
+                        .max_lines(1)
+                        .text_overflow(TextOverflow::Ellipsis)
+                        .color(colors::fg_secondary()),
+                ),
             );
 
-        row_frame(on, *hovering.read())
-            .on_pointer_enter(move |_| hovering.set(true))
-            .on_pointer_leave(move |_| hovering.set(false))
+        // Only the profile side toggles; the version picker is its own control
+        let profile = rect()
+            .horizontal()
+            .width(Size::flex(1.0))
+            .height(Size::fill())
+            .cross_align(Alignment::Center)
+            .content(Content::Flex)
+            .spacing(14.)
+            .cursor(CursorIcon::Pointer)
             .on_press(move |_| {
                 let mut guard = picks.write();
                 let map = guard.get_or_insert_with(ImportPicks::new);
@@ -1176,10 +1269,16 @@ impl Component for MatchRow {
                 Icon::new(IconType::ArrowRight)
                     .size(18.)
                     .color(colors::fg_secondary()),
-            )
+            );
+
+        row_frame(on, *hovering.read())
+            .height(Size::px(64.))
+            .on_pointer_enter(move |_| hovering.set(true))
+            .on_pointer_leave(move |_| hovering.set(false))
+            .child(profile)
             .child(
                 rect()
-                    .width(Size::px(260.))
+                    .width(Size::px(270.))
                     .padding(Gaps::new(0., 0., 0., 12.))
                     .child(target),
             )
@@ -1423,7 +1522,9 @@ fn version_art(version: &str, icon: Option<std::path::PathBuf>) -> DynamicArt {
         Some(parsed) => DynamicArt::for_version(parsed.major, parsed.key(), None),
         None => DynamicArt::fallback(),
     }
-    .cover(icon)
+    // The icon sits in the other launcher's folder, which the screenshot
+    // loader behind a plain cover refuses
+    .picked_cover(icon)
     .max_edge(ART_PREVIEW_EDGE)
 }
 
@@ -1639,6 +1740,40 @@ mod tests {
     }
 
     #[test]
+    fn the_player_can_send_a_profile_to_another_version() {
+        let items = vec![item(1, "1.8.9"), item(2, "1.21.10"), item(3, "1.21.11")];
+        let lunar = |v| instance(ExternalLauncher::Lunar, v, v, true);
+        let none = MergeTargets::new();
+
+        // No family match: the newest version not newer than the profile
+        let old = lunar("1.20.1");
+        assert_eq!(
+            chosen_target(&old, &items, &none).map(|c| c.cluster.id),
+            Some(1)
+        );
+        // Older than everything: the oldest version there is
+        assert_eq!(
+            chosen_target(&lunar("1.7.10"), &items, &none).map(|c| c.cluster.id),
+            Some(1)
+        );
+
+        let picked = MergeTargets::from([(import_key(&old), 2)]);
+        assert_eq!(
+            chosen_target(&old, &items, &picked).map(|c| c.cluster.id),
+            Some(2)
+        );
+        // A pick of a version that is gone falls back to the automatic one
+        let gone = MergeTargets::from([(import_key(&old), 99)]);
+        assert_eq!(
+            chosen_target(&old, &items, &gone).map(|c| c.cluster.id),
+            Some(1)
+        );
+
+        let modded = instance(ExternalLauncher::Prism, "p", "1.21.11", false);
+        assert!(chosen_target(&modded, &items, &picked).is_none());
+    }
+
+    #[test]
     fn the_main_client_fills_each_version_with_its_latest_profile() {
         let items = vec![item(1, "1.8.9"), item(2, "26.2")];
         let now = 1_000_000_000;
@@ -1686,7 +1821,7 @@ mod tests {
         let manual = default_picks(&sources, Some(ExternalLauncher::Lunar), false, &items, now);
         assert!(manual.values().all(|mode| *mode == ImportMode::Instance));
 
-        let planned = planned_imports(&sources, &picks, &items);
+        let planned = planned_imports(&sources, &picks, &items, &MergeTargets::new());
         assert!(
             planned.last().is_some_and(|(_, target)| target.is_some()),
             "merges run last"

@@ -103,7 +103,8 @@ impl Component for OnboardingSummary {
 
         let import_picks = selection.imports.read().clone().unwrap_or_default();
         let import_sources = import_sources(external_launchers(&imports_query).unwrap_or_default());
-        let planned = planned_imports(&import_sources, &import_picks, &items);
+        let merge_targets = selection.merge_targets.read().clone();
+        let planned = planned_imports(&import_sources, &import_picks, &items, &merge_targets);
         let import_rows: Vec<(String, String)> = planned
             .iter()
             .map(|(instance, target)| {

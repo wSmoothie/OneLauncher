@@ -404,6 +404,22 @@ fn find_icon(icons_dir: &Path, key: &str) -> Option<PathBuf> {
         .iter()
         .map(|ext| icons_dir.join(format!("{key}.{ext}")))
         .find(|path| path.is_file())
+        // Prism saves the icons of the modpacks it installs under the bare key
+        .or_else(|| Some(icons_dir.join(key)).filter(|path| is_image_file(path)))
+}
+
+/// Whether a file without an extension is a picture, by its first bytes
+fn is_image_file(path: &Path) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; 12];
+    let read = std::fs::File::open(path)
+        .and_then(|mut file| file.read(&mut head))
+        .unwrap_or(0);
+    let head = &head[..read];
+    head.starts_with(b"\x89PNG")
+        || head.starts_with(&[0xFF, 0xD8, 0xFF])
+        || head.starts_with(b"GIF8")
+        || (head.starts_with(b"RIFF") && head.get(8..12) == Some(&b"WEBP"[..]))
 }
 
 /// The instance's own Java, only when it overrides one
@@ -520,6 +536,14 @@ mod tests {
         let outside = tmp.dir_path().join("secret");
 
         assert!(find_icon(&icons, "custom").is_some());
+        // A modpack icon saved without an extension is found by its bytes
+        polyio::write(icons.join("modrinth_pack"), b"\x89PNG\r\n\x1a\n0000".to_vec())
+            .await
+            .unwrap();
+        write(icons.join("not_a_picture"), "text").await;
+        assert!(find_icon(&icons, "modrinth_pack").is_some());
+        assert!(find_icon(&icons, "not_a_picture").is_none());
+        assert!(find_icon(&icons, "default").is_none(), "built-in icons have no file");
         assert!(find_icon(&icons, "../secret").is_none());
         assert!(find_icon(&icons, &outside.to_string_lossy()).is_none());
     }
