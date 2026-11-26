@@ -1034,7 +1034,11 @@ fn answer_card(
                 .child(
                     rect()
                         .horizontal()
+                        .width(Size::fill())
                         .cross_align(Alignment::Center)
+                        // On a narrow window the badge drops under the title
+                        // instead of being squeezed beside it
+                        .content(Content::wrap_spacing(4.))
                         .spacing(8.)
                         .child(
                             label()
