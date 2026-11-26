@@ -32,7 +32,7 @@ use crate::routes::Route;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::{border_all_color, relative_since};
 use crate::view::onboarding::{
-    onboarding_dense, onboarding_slide, step_heading, use_onboarding_flow,
+    StageSlide, onboarding_dense, step_heading, use_onboarding_flow, use_step_direction,
 };
 
 /// Recently played client modpacks come along by default; older ones wait
@@ -254,6 +254,10 @@ impl Component for OnboardingImport {
         let from = selection.import_from;
         let mut categories = selection.migrated_categories;
         let mut stage = use_state(|| Stage::Source);
+        // Pages inside the step slide like steps do: forward from the right,
+        // back from the left; the first one the way the step itself came in
+        let entry_direction = use_step_direction();
+        let mut stage_direction = use_state(|| None::<f32>);
         let apply = use_state(|| true);
 
         let extra = selection.import_extra;
@@ -264,7 +268,6 @@ impl Component for OnboardingImport {
         // OneClient's versions to match them to
         let fresh_picked = from.read().is_some_and(|f| f.is_none());
         let ready = external_launchers(&query).is_some() && (fresh_picked || !items.is_empty());
-
 
         let chosen = from.read().flatten();
         let main = chosen.and_then(|l| sources.iter().find(|d| d.launcher == l));
@@ -291,7 +294,7 @@ impl Component for OnboardingImport {
             Stage::Source => (
                 t("oneclient.onboarding.import.source.title").to_string(),
                 t("oneclient.onboarding.import.source.subtitle").to_string(),
-                source_grid(&sources, chosen, from, stage),
+                source_grid(&sources, chosen, from, stage, stage_direction),
             ),
             Stage::More => (
                 t("oneclient.onboarding.import.more.title").to_string(),
@@ -340,6 +343,7 @@ impl Component for OnboardingImport {
         };
 
         let on_back = move || {
+            stage_direction.set(Some(-1.));
             let at = *stage.peek();
             match at {
                 Stage::Source => {
@@ -362,6 +366,7 @@ impl Component for OnboardingImport {
         let on_next = {
             let reset = reset_picks.clone();
             move || {
+                stage_direction.set(Some(1.));
                 let at = *stage.peek();
                 match at {
                     Stage::Source | Stage::More => {
@@ -402,14 +407,25 @@ impl Component for OnboardingImport {
             .width(Size::fill())
             .height(Size::fill())
             .content(Content::Flex)
-            .child(onboarding_slide(stage_frame(
-                format!("{:?}", current_stage),
-                &title,
-                &subtitle,
-                body,
-                show_tally.then_some(tally),
-                matches!(current_stage, Stage::Source | Stage::More),
-            )))
+            .child(
+                rect()
+                    .key(format!("{current_stage:?}"))
+                    .vertical()
+                    .width(Size::fill())
+                    .height(Size::flex(1.0))
+                    .content(Content::Flex)
+                    .child(StageSlide {
+                        direction: stage_direction.read().unwrap_or(entry_direction),
+                        content: stage_frame(
+                            format!("{current_stage:?}"),
+                            &title,
+                            &subtitle,
+                            body,
+                            show_tally.then_some(tally),
+                            matches!(current_stage, Stage::Source | Stage::More),
+                        ),
+                    }),
+            )
             .child(import_nav(ready, on_back, on_next))
             .into_element()
     }
@@ -562,6 +578,7 @@ fn source_grid(
     chosen: Option<ExternalLauncher>,
     mut from: State<Option<Option<ExternalLauncher>>>,
     mut stage: State<Stage>,
+    mut stage_direction: State<Option<f32>>,
 ) -> Element {
     let featured: Vec<&ExternalDetection> =
         sources.iter().filter(|d| is_featured(d.launcher)).collect();
@@ -588,7 +605,11 @@ fn source_grid(
             trailing: Trailing::Chevron,
             badge: None,
             ghost: true,
-            on_press: (move |()| stage.set(Stage::More)).into(),
+            on_press: (move |()| {
+                stage_direction.set(Some(1.));
+                stage.set(Stage::More);
+            })
+            .into(),
         }
         .into_element(),
     );

@@ -103,17 +103,42 @@ static LAST_STEP: AtomicUsize = AtomicUsize::new(0);
 
 const SLIDE_DISTANCE: f32 = 44.;
 
-pub(crate) fn onboarding_slide(content: impl IntoElement) -> impl IntoElement {
+/// Which way the current step slides in: forward from the right, back from
+/// the left. Read once when the step mounts
+pub(crate) fn use_step_direction() -> f32 {
     let route = use_route::<Route>();
     let flow = use_onboarding_flow();
     let selection = use_onboarding_selection();
     let step = onboarding_step_index(&route, flow, *selection.picks_location.read());
-    let reduce_motion = selection.reduce_motion;
 
-    let direction = use_hook(|| {
+    use_hook(|| {
         let prev = LAST_STEP.swap(step, Ordering::Relaxed);
         if step >= prev { 1.0_f32 } else { -1.0 }
-    });
+    })
+}
+
+pub(crate) fn onboarding_slide(content: impl IntoElement) -> impl IntoElement {
+    let direction = use_step_direction();
+    slide_in(direction, content)
+}
+
+/// The same entrance for pages inside a step (the import step's screens);
+/// remount it with a new key to play it again
+#[derive(PartialEq)]
+pub(crate) struct StageSlide {
+    pub(crate) direction: f32,
+    pub(crate) content: Element,
+}
+
+impl Component for StageSlide {
+    fn render(&self) -> impl IntoElement {
+        let direction = use_hook(|| self.direction);
+        slide_in(direction, self.content.clone())
+    }
+}
+
+fn slide_in(direction: f32, content: impl IntoElement) -> impl IntoElement {
+    let reduce_motion = use_onboarding_selection().reduce_motion;
 
     let anim = use_animation(|conf| {
         conf.on_creation(OnCreation::Run);
