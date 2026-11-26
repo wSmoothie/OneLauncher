@@ -185,6 +185,16 @@ pub fn use_browser_state_store() -> State<HashMap<String, BrowserUiState>> {
     consume_root_context::<BrowserStateStore>().0
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ImportMode {
+    /// Into OneClient's own cluster for the version
+    Merge,
+    /// As an instance of its own
+    Instance,
+}
+
+pub type ImportPicks = HashMap<String, ImportMode>;
+
 #[derive(Clone)]
 pub struct OnboardingSelectionState {
     pub selected: State<HashSet<String>>,
@@ -198,6 +208,12 @@ pub struct OnboardingSelectionState {
     /// `None` = don't import
     pub import_folder: State<Option<String>>,
     pub import_dedicated: State<bool>,
+    /// Profiles from other launchers to bring over, by import key; `None`
+    /// until the import step settles its defaults
+    pub imports: State<Option<ImportPicks>>,
+    /// The launcher the player said they come from: `None` until answered,
+    /// `Some(None)` for starting fresh
+    pub import_from: State<Option<Option<oneclient_core::ExternalLauncher>>>,
     pub picks_location: State<bool>,
     pub chrome_opacity: State<f32>,
 }

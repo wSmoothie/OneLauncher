@@ -13,6 +13,7 @@ use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
 use crate::view::onboarding::{
     choice_row_sized, onboarding_illustration, onboarding_slide, step_heading,
+    use_onboarding_flow,
 };
 
 fn migrated_categories(source: &[SourceInstance]) -> Vec<String> {
@@ -45,6 +46,7 @@ pub struct OnboardingMigration;
 impl Component for OnboardingMigration {
     fn render(&self) -> impl IntoElement {
         let migration_query = use_migration();
+        let flow = use_onboarding_flow();
         let bundles_query = use_onboarding_bundles();
         let selection = use_onboarding_selection();
         let mut categories = selection.migrated_categories;
@@ -146,7 +148,12 @@ impl Component for OnboardingMigration {
             .child(migration_nav(bundles_loaded, move || {
                 categories.set(Some(migrated_categories(&detection.instances)));
 
-                let _ = RouterContext::get().replace(Route::OnboardingLanguage {});
+                let next = if flow.imports {
+                    Route::OnboardingImport {}
+                } else {
+                    Route::OnboardingLanguage {}
+                };
+                let _ = RouterContext::get().replace(next);
             }))
             .into_element()
     }

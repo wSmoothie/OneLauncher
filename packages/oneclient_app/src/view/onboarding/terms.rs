@@ -7,15 +7,17 @@ use crate::components::{
     SegmentedControl,
 };
 use crate::hooks::{
-    TermsQuery, has_migration_data, terms_document, terms_error, terms_is_loading, use_dispatch,
-    use_migration, use_onboarding_selection, use_settings_snapshot, use_terms,
+    TermsQuery, terms_document, terms_error, terms_is_loading, use_dispatch,
+    use_onboarding_selection, use_settings_snapshot, use_terms,
 };
 use crate::i18n::t;
 use crate::platform::open_url;
 use crate::routes::Route;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
-use crate::view::onboarding::{onboarding_illustration, onboarding_page, step_heading};
+use crate::view::onboarding::{
+    onboarding_illustration, onboarding_page, step_heading, use_onboarding_flow,
+};
 
 #[derive(Clone, Copy, PartialEq)]
 enum LegalTab {
@@ -31,7 +33,7 @@ impl Component for OnboardingTerms {
         let settings = use_settings_snapshot().settings;
         let dispatch = use_dispatch();
         let query = use_terms();
-        let migration_query = use_migration();
+        let flow = use_onboarding_flow();
 
         let document = terms_document(&query);
         let error = terms_error(&query);
@@ -43,8 +45,10 @@ impl Component for OnboardingTerms {
         let returning = settings.seen_onboarding;
         let next = if returning {
             Route::Home {}
-        } else if has_migration_data(&migration_query) {
+        } else if flow.migration {
             Route::OnboardingMigration {}
+        } else if flow.imports {
+            Route::OnboardingImport {}
         } else {
             Route::OnboardingLanguage {}
         };

@@ -16,7 +16,10 @@ use crate::LauncherResult;
 use oneclient_common::domain::{GameLoader, ProviderId};
 use oneclient_content::ContentError;
 
-use super::{ExternalDetection, ExternalInstance, ExternalLauncher, ExternalSettings, LinkedPack};
+use super::{
+    ExternalDetection, ExternalInstance, ExternalLauncher, ExternalSettings, GameLayout,
+    ImportHints, LinkedPack,
+};
 
 const DB_FILE: &str = "app.db";
 const PROFILES_DIR: &str = "profiles";
@@ -188,6 +191,8 @@ async fn read_instances(
             ),
             unsupported_loader: None,
             skipped_parts: Vec::new(),
+            layout: GameLayout::default(),
+            hints: ImportHints::default(),
             id: path,
         };
         match seen.get(&id) {
@@ -325,6 +330,8 @@ async fn read_legacy_profiles(
             ),
             unsupported_loader: None,
             skipped_parts: Vec::new(),
+            layout: GameLayout::default(),
+            hints: ImportHints::default(),
             id: path,
         });
     }

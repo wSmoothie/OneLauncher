@@ -75,6 +75,7 @@ fn blocked_by_route(route: &Route) -> bool {
             | Route::OnboardingLocation {}
             | Route::OnboardingTerms {}
             | Route::OnboardingMigration {}
+            | Route::OnboardingImport {}
             | Route::OnboardingLanguage {}
             | Route::OnboardingAccount {}
             | Route::OnboardingPreferences {}

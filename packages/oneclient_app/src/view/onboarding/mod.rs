@@ -1,6 +1,7 @@
 mod account;
 mod bundle_picker;
 mod bundles;
+mod import;
 mod language;
 mod location;
 mod migration;
@@ -21,6 +22,8 @@ pub(crate) use selection::{
 pub use account::OnboardingAccount;
 pub use bundle_picker::OnboardingBundlePicker;
 pub use bundles::OnboardingBundles;
+pub use import::OnboardingImport;
+pub(crate) use import::{import_sources, planned_imports};
 pub use language::OnboardingLanguage;
 pub use location::OnboardingLocation;
 pub use migration::OnboardingMigration;
@@ -38,24 +41,54 @@ use freya::router::{RouterContext, use_route};
 
 use crate::Route;
 use crate::components::{Button, Icon, IconType};
-use crate::hooks::{has_migration_data, use_migration, use_onboarding_selection};
+use crate::hooks::{
+    external_launchers, migration_detection, use_external_launchers, use_migration,
+    use_onboarding_selection,
+};
+use oneclient_core::MigrationSource;
 use crate::i18n::t;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::{border_all_color, entrance_motion_layer};
 
-pub fn onboarding_total(has_migration: bool, picks_location: bool) -> usize {
-    8 + usize::from(has_migration) + usize::from(picks_location)
+/// Which optional steps this run shows
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OnboardingFlow {
+    /// OneClient's own earlier install (or a bare `.minecraft` when no
+    /// launcher with profiles was found)
+    pub migration: bool,
+    /// Profiles from other launchers to bring over
+    pub imports: bool,
 }
 
-pub fn onboarding_step_index(route: &Route, has_migration: bool, picks_location: bool) -> usize {
+pub(crate) fn use_onboarding_flow() -> OnboardingFlow {
+    let migration_query = use_migration();
+    let imports_query = use_external_launchers();
+    let imports = external_launchers(&imports_query)
+        .is_some_and(|found| !import_sources(found).is_empty());
+    // The import step lists the Minecraft Launcher's profiles itself, so the
+    // plain folder copy is only the fallback
+    let migration = migration_detection(&migration_query).is_some_and(|detection| {
+        !detection.instances.is_empty()
+            && (detection.source != MigrationSource::Vanilla || !imports)
+    });
+    OnboardingFlow { migration, imports }
+}
+
+pub fn onboarding_total(flow: OnboardingFlow, picks_location: bool) -> usize {
+    8 + usize::from(flow.migration) + usize::from(flow.imports) + usize::from(picks_location)
+}
+
+pub fn onboarding_step_index(route: &Route, flow: OnboardingFlow, picks_location: bool) -> usize {
     let location = usize::from(picks_location);
-    let shift = location + usize::from(has_migration);
+    let migration = usize::from(flow.migration);
+    let shift = location + migration + usize::from(flow.imports);
 
     match route {
         Route::OnboardingWelcome {} => 0,
         Route::OnboardingLocation {} => 1,
         Route::OnboardingTerms {} => 1 + location,
         Route::OnboardingMigration {} => 2 + location,
+        Route::OnboardingImport {} => 2 + location + migration,
         Route::OnboardingLanguage {} => 2 + shift,
         Route::OnboardingAccount {} => 3 + shift,
         Route::OnboardingBundlePicker {} => 4 + shift,
@@ -72,13 +105,9 @@ const SLIDE_DISTANCE: f32 = 44.;
 
 pub(crate) fn onboarding_slide(content: impl IntoElement) -> impl IntoElement {
     let route = use_route::<Route>();
-    let migration_query = use_migration();
+    let flow = use_onboarding_flow();
     let selection = use_onboarding_selection();
-    let step = onboarding_step_index(
-        &route,
-        has_migration_data(&migration_query),
-        *selection.picks_location.read(),
-    );
+    let step = onboarding_step_index(&route, flow, *selection.picks_location.read());
     let reduce_motion = selection.reduce_motion;
 
     let direction = use_hook(|| {
@@ -411,7 +440,7 @@ mod tests {
         assert!(!onboarding_needs_scroll(1240., 900.));
     }
 
-    fn flow(has_migration: bool, picks_location: bool) -> Vec<Route> {
+    fn flow(steps: OnboardingFlow, picks_location: bool) -> Vec<Route> {
         let mut routes = vec![Route::OnboardingWelcome {}];
 
         if picks_location {
@@ -420,8 +449,11 @@ mod tests {
 
         routes.push(Route::OnboardingTerms {});
 
-        if has_migration {
+        if steps.migration {
             routes.push(Route::OnboardingMigration {});
+        }
+        if steps.imports {
+            routes.push(Route::OnboardingImport {});
         }
 
         routes.extend([
@@ -438,26 +470,29 @@ mod tests {
 
     #[test]
     fn every_run_numbers_its_steps_one_after_another() {
-        for has_migration in [false, true] {
-            for picks_location in [false, true] {
-                let routes = flow(has_migration, picks_location);
-                let total = onboarding_total(has_migration, picks_location);
+        for migration in [false, true] {
+            for imports in [false, true] {
+                for picks_location in [false, true] {
+                    let steps = OnboardingFlow { migration, imports };
+                    let routes = flow(steps, picks_location);
+                    let total = onboarding_total(steps, picks_location);
 
-                assert_eq!(
-                    routes.len(),
-                    total,
-                    "the bar is drawn out of {total} but the run has {} steps \
-                     (migration: {has_migration}, folder: {picks_location})",
-                    routes.len()
-                );
-
-                for (position, route) in routes.iter().enumerate() {
                     assert_eq!(
-                        onboarding_step_index(route, has_migration, picks_location),
-                        position,
-                        "{route:?} is numbered off its place in the run \
-                         (migration: {has_migration}, folder: {picks_location})"
+                        routes.len(),
+                        total,
+                        "the bar is drawn out of {total} but the run has {} steps \
+                         ({steps:?}, folder: {picks_location})",
+                        routes.len()
                     );
+
+                    for (position, route) in routes.iter().enumerate() {
+                        assert_eq!(
+                            onboarding_step_index(route, steps, picks_location),
+                            position,
+                            "{route:?} is numbered off its place in the run \
+                             ({steps:?}, folder: {picks_location})"
+                        );
+                    }
                 }
             }
         }

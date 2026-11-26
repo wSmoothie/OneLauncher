@@ -1,0 +1,457 @@
+//! Lunar Client keeps its launcher profiles in `db/profiles.db` (SQLite)
+//! under `~/.lunarclient`, one folder per profile in `profiles/`
+//!
+//! A profile folder holds what Lunar keeps apart per profile: options,
+//! servers, resource packs (`resourcepacks/`), shaders (`shaders/`) and,
+//! for Lunar's own version profiles, the player's Fabric mods in
+//! `mods/fabric-<version>/`. Worlds and screenshots of the built-in
+//! profiles stay in the game directory Lunar points every one of them at,
+//! `.minecraft` unless changed
+
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::{Row, sqlite::SqliteRow};
+
+use crate::LauncherResult;
+use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
+
+use super::{
+    ExternalDetection, ExternalInstance, ExternalLauncher, ExternalSettings, GameLayout,
+    ImportHints, LinkedPack,
+};
+
+const DB_FILE: &str = "profiles.db";
+const PROFILES_DIR: &str = "profiles";
+
+/// Lunar's own files inside a profile folder, never part of the game
+const PROFILE_EXCLUDE: &[&str] = &[
+    "logs",
+    "game-versions",
+    "notes",
+    "shaders",
+    "overrides",
+    "optionsLC.txt",
+    "featured_image.*",
+    "icon.*",
+    "*.mrpack",
+];
+
+/// Profile types that run on Lunar's own features rather than a mod list
+const CLIENT_TYPES: &[&str] = &["lunar", "vanilla", "badlion"];
+
+pub fn default_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(dir) = super::env_dir("LUNAR_CLIENT_DIR") {
+        roots.push(dir);
+    }
+    if let Some(home) = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()) {
+        roots.push(home.join(".lunarclient"));
+        #[cfg(target_os = "linux")]
+        roots.push(home.join(".var/app/com.lunarclient.LunarClient/.lunarclient"));
+    }
+    roots.retain(|root| looks_like_root(root));
+    roots
+}
+
+pub fn looks_like_root(root: &Path) -> bool {
+    root.join("db").join(DB_FILE).is_file()
+}
+
+#[tracing::instrument]
+pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>> {
+    if !looks_like_root(root) {
+        return Ok(None);
+    }
+
+    // Lunar keeps the database in WAL mode and is often running; read a copy
+    let snapshot = polyio::tempdir().await?;
+    for suffix in ["", "-wal", "-shm"] {
+        let name = format!("{DB_FILE}{suffix}");
+        let src = root.join("db").join(&name);
+        if src.is_file() {
+            polyio::copy(&src, snapshot.dir_path().join(&name)).await?;
+        }
+    }
+
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(SqliteConnectOptions::new().filename(snapshot.dir_path().join(DB_FILE)))
+        .await?;
+    let rows = sqlx::query("SELECT * FROM profiles").fetch_all(&pool).await;
+    pool.close().await;
+    let rows = rows?;
+
+    let default_game_dir = default_game_dir(root).await;
+    let mut instances = Vec::with_capacity(rows.len());
+    for row in &rows {
+        if let Some(instance) = read_profile(root, row, default_game_dir.as_deref()).await {
+            instances.push(instance);
+        }
+    }
+
+    instances.sort_by(|a, b| b.hints.last_played.cmp(&a.hints.last_played));
+    tracing::info!(instances = instances.len(), "detected Lunar Client");
+
+    Ok(Some(ExternalDetection {
+        launcher: ExternalLauncher::Lunar,
+        root: root.to_path_buf(),
+        instances,
+        problem: None,
+    }))
+}
+
+/// The folder the built-in profiles run in: the launcher's game directory
+/// setting, or the usual `.minecraft`
+async fn default_game_dir(root: &Path) -> Option<PathBuf> {
+    let configured = async {
+        let text = polyio::read_to_string(root.join("settings").join("launcher.json"))
+            .await
+            .ok()?;
+        let json: Value = serde_json::from_str(&text).ok()?;
+        json["settings"]["gameDirectory"]
+            .as_str()
+            .filter(|dir| !dir.trim().is_empty())
+            .map(PathBuf::from)
+    }
+    .await;
+    configured
+        .filter(|dir| dir.is_dir())
+        .or_else(super::super::vanilla::old_root)
+}
+
+fn text(row: &SqliteRow, column: &str) -> Option<String> {
+    row.try_get::<Option<String>, _>(column)
+        .ok()
+        .flatten()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn json(row: &SqliteRow, column: &str) -> Value {
+    text(row, column)
+        .and_then(|value| serde_json::from_str(&value).ok())
+        .unwrap_or(Value::Null)
+}
+
+async fn read_profile(
+    root: &Path,
+    row: &SqliteRow,
+    default_game_dir: Option<&Path>,
+) -> Option<ExternalInstance> {
+    let id = text(row, "id")?;
+    let name = text(row, "name")?;
+    let path = text(row, "path")?;
+    let kind = text(row, "type").unwrap_or_else(|| "lunar".to_string());
+    let game_version = text(row, "game_version")?;
+
+    let profile_dir = root.join(PROFILES_DIR).join(&path);
+    if !profile_dir.is_dir() {
+        tracing::debug!(path, "lunar: profile was never launched, skipping");
+        return None;
+    }
+
+    let loaders: Vec<String> = json(row, "loaders")
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(|l| l.as_str().map(str::to_ascii_lowercase))
+                .collect()
+        })
+        .unwrap_or_default();
+    let client = CLIENT_TYPES.contains(&kind.as_str());
+
+    // Lunar's version profiles record `profiles/<path>/mods` but keep one
+    // folder per game version inside it, `fabric-1.21.11` and so on
+    let mods_root = text(row, "mods_directory")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_dir())
+        .unwrap_or_else(|| profile_dir.join("mods"));
+    let mods_dir = Some(mods_root.join(format!("fabric-{game_version}")))
+        .filter(|dir| client && dir.is_dir())
+        .unwrap_or(mods_root);
+
+    let modded_loader = [
+        ("fabric", GameLoader::Fabric),
+        ("neoforge", GameLoader::NeoForge),
+        ("forge", GameLoader::Forge),
+        ("quilt", GameLoader::Quilt),
+    ]
+    .into_iter()
+    .find(|(id, _)| loaders.iter().any(|l| l == id))
+    .map(|(_, loader)| loader);
+    // Lunar offers Fabric on every modern version; the profile only runs it
+    // when the player put mods of their own in
+    let loader = match modded_loader {
+        Some(loader) if !client || has_jars(&mods_dir).await => loader,
+        _ => GameLoader::Vanilla,
+    };
+
+    let shared_dir = text(row, "game_directory")
+        .map(PathBuf::from)
+        .or_else(|| {
+            client
+                .then(|| default_game_dir.map(Path::to_path_buf))
+                .flatten()
+        })
+        .filter(|dir| dir.is_dir() && *dir != profile_dir);
+
+    let shaders_dir = profile_dir.join("shaders");
+    let mut content_dirs = vec![(ContentType::Mod, mods_dir)];
+    if shaders_dir.is_dir() {
+        content_dirs.push((ContentType::Shader, shaders_dir));
+    }
+
+    let display_name = match kind.as_str() {
+        "vanilla" => format!("{name} (Vanilla)"),
+        "badlion" => format!("{name} (Badlion)"),
+        _ => name,
+    };
+
+    Some(ExternalInstance {
+        launcher: ExternalLauncher::Lunar,
+        id,
+        name: display_name,
+        mc_version: game_version,
+        loader,
+        loader_version: (loader != GameLoader::Vanilla)
+            .then(|| text(row, "loader_version"))
+            .flatten(),
+        icon: text(row, "icon_path")
+            .map(|icon| profile_dir.join(icon))
+            .filter(|icon| icon.is_file()),
+        notes: None,
+        groups: Vec::new(),
+        played_secs: 0,
+        settings: settings(row),
+        linked_pack: linked_pack(row),
+        unsupported_loader: None,
+        skipped_parts: Vec::new(),
+        layout: GameLayout {
+            content_dirs,
+            shared_dir,
+            exclude: PROFILE_EXCLUDE.iter().map(|s| (*s).to_string()).collect(),
+            fallback_files: Vec::new(),
+        },
+        hints: ImportHints {
+            client_profile: client,
+            last_played: newest_log(&profile_dir.join("logs")).await,
+            ..ImportHints::default()
+        },
+        game_dir: profile_dir,
+    })
+}
+
+async fn has_jars(dir: &Path) -> bool {
+    let Ok(mut entries) = polyio::read_dir(dir).await else {
+        return false;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name.ends_with(".jar") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Lunar records no play times; the newest game log is the next best thing
+async fn newest_log(logs: &Path) -> Option<i64> {
+    let mut entries = polyio::read_dir(logs).await.ok()?;
+    let mut newest = None;
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        if let Some(secs) = super::modified_secs(&entry.path()).await {
+            newest = newest.max(Some(secs));
+        }
+    }
+    newest
+}
+
+fn linked_pack(row: &SqliteRow) -> Option<LinkedPack> {
+    for (column, provider) in [
+        ("modrinth", ProviderId::Modrinth),
+        ("curseforge", ProviderId::CurseForge),
+    ] {
+        let pack = json(row, column);
+        let project = pack["projectId"]
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| pack["projectId"].as_u64().map(|id| id.to_string()));
+        let version = pack["selectedVersion"]["versionId"]
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| {
+                pack["selectedVersion"]["versionId"]
+                    .as_u64()
+                    .map(|id| id.to_string())
+            });
+        if let (Some(project_id), Some(version_id)) = (project, version) {
+            return Some(LinkedPack {
+                provider,
+                project_id,
+                version_id,
+            });
+        }
+    }
+    None
+}
+
+fn settings(row: &SqliteRow) -> ExternalSettings {
+    let mem_max = row
+        .try_get::<Option<i64>, _>("allocated_memory")
+        .ok()
+        .flatten()
+        .and_then(|mb| u32::try_from(mb).ok())
+        .filter(|mb| *mb >= 512);
+
+    let resolution = json(row, "game_resolution");
+    let size = match (
+        resolution["width"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok()),
+        resolution["height"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok()),
+    ) {
+        (Some(width), Some(height)) if width > 0 && height > 0 => Some((width, height)),
+        _ => None,
+    };
+
+    ExternalSettings {
+        mem_max,
+        jvm_args: text(row, "jvm_arguments"),
+        env: environment(row),
+        resolution: size,
+        fullscreen: resolution["fullscreen"].as_bool().filter(|f| *f),
+        hook_pre: text(row, "pre_launch_command"),
+        hook_wrapper: text(row, "wrapper_command"),
+        hook_post: text(row, "post_exit_command"),
+        java_major: None,
+    }
+}
+
+/// Stored either as a JSON object or as `KEY=value` lines
+fn environment(row: &SqliteRow) -> Vec<(String, String)> {
+    let Some(raw) = text(row, "environment_variables") else {
+        return Vec::new();
+    };
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) {
+        return map
+            .into_iter()
+            .filter_map(|(key, value)| Some((key, value.as_str()?.to_string())))
+            .collect();
+    }
+    raw.lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(key, value)| (key.trim().to_string(), value.trim().to_string()))
+        .filter(|(key, _)| !key.is_empty())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn fixture(root: &Path) {
+        polyio::create_dir_all(root.join("db")).await.unwrap();
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(root.join("db").join(DB_FILE))
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE profiles (id TEXT PRIMARY KEY, name TEXT, path TEXT, type TEXT, \
+             major_game_version TEXT, game_version TEXT, loaders TEXT, modrinth TEXT, \
+             curseforge TEXT, allocated_memory INTEGER, game_resolution TEXT, \
+             loader_version TEXT, game_directory TEXT, mods_directory TEXT, \
+             jvm_arguments TEXT, pre_launch_command TEXT, wrapper_command TEXT, \
+             post_exit_command TEXT, environment_variables TEXT, icon_path TEXT)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO profiles (id, name, path, type, major_game_version, game_version, loaders) VALUES \
+             ('a', 'Minecraft 1.8', '1.8', 'lunar', '1.8', '1.8.9', '[\"ichor\"]'), \
+             ('b', 'Minecraft 1.21', '1.21', 'lunar', '1.21', '1.21.11', '[\"ichor\",\"fabric\"]'), \
+             ('c', 'Hoplite', 'hoplite', 'modrinth', '1.21', '1.21.11', '[\"ichor\",\"fabric\"]'), \
+             ('d', 'Never opened', 'unused', 'lunar', '1.20', '1.20.1', '[\"ichor\"]')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE profiles SET modrinth = '{\"projectId\":\"oVn5uNcU\",\"selectedVersion\":{\"versionId\":\"Ensf9uf2\"}}', \
+             allocated_memory = 4096 WHERE id = 'c'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        for dir in [
+            "1.8",
+            "1.21/mods/fabric-1.21.11",
+            "1.21/shaders",
+            "hoplite/mods",
+        ] {
+            polyio::create_dir_all(root.join(PROFILES_DIR).join(dir))
+                .await
+                .unwrap();
+        }
+        polyio::write(
+            root.join("profiles/1.21/mods/fabric-1.21.11/sodium.jar"),
+            b"x".to_vec(),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn reads_profiles_from_the_database() {
+        let dir = polyio::tempdir().await.unwrap();
+        let root = dir.dir_path();
+        fixture(root).await;
+
+        let detection = detect_at(root).await.unwrap().unwrap();
+        let by_id = |id: &str| {
+            detection
+                .instances
+                .iter()
+                .find(|i| i.id == id)
+                .unwrap_or_else(|| panic!("{id} missing"))
+        };
+
+        assert!(detection.instances.iter().all(|i| i.id != "d"));
+
+        let legacy = by_id("a");
+        assert_eq!(legacy.loader, GameLoader::Vanilla);
+        assert!(legacy.hints.client_profile);
+
+        let modern = by_id("b");
+        assert_eq!(modern.loader, GameLoader::Fabric);
+        assert_eq!(
+            modern.content_dir(ContentType::Mod),
+            root.join("profiles/1.21/mods/fabric-1.21.11")
+        );
+        assert_eq!(
+            modern.content_dir(ContentType::Shader),
+            root.join("profiles/1.21/shaders")
+        );
+
+        let pack = by_id("c");
+        assert!(!pack.hints.client_profile);
+        assert_eq!(pack.loader, GameLoader::Fabric);
+        assert_eq!(pack.settings.mem_max, Some(4096));
+        assert_eq!(
+            pack.linked_pack.as_ref().map(|p| p.version_id.as_str()),
+            Some("Ensf9uf2")
+        );
+        assert!(pack.layout.shared_dir.is_none());
+    }
+}

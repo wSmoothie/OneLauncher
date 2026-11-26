@@ -2,8 +2,7 @@ use freya::prelude::*;
 
 use crate::components::{IconType, ScrollArea};
 use crate::hooks::{
-    Actions, has_migration_data, use_dispatch, use_migration, use_onboarding_selection,
-    use_settings_snapshot,
+    Actions, use_dispatch, use_onboarding_selection, use_settings_snapshot,
 };
 use crate::i18n::{t, tf};
 use crate::routes::Route;
@@ -11,7 +10,7 @@ use crate::theme::{colors, rounded, text_size};
 use crate::translations;
 use crate::ui::border_all_color;
 use crate::view::onboarding::{
-    onboarding_illustration, onboarding_nav, onboarding_page, step_heading,
+    onboarding_illustration, onboarding_nav, onboarding_page, step_heading, use_onboarding_flow,
 };
 
 const LIST_MAX_H: f32 = 360.;
@@ -24,8 +23,10 @@ impl Component for OnboardingLanguage {
         let current = use_settings_snapshot().settings.language;
         let dispatch = use_dispatch();
         let language = use_onboarding_selection().language;
-        let migration_query = use_migration();
-        let back = if has_migration_data(&migration_query) {
+        let flow = use_onboarding_flow();
+        let back = if flow.imports {
+            Route::OnboardingImport {}
+        } else if flow.migration {
             Route::OnboardingMigration {}
         } else {
             Route::OnboardingTerms {}

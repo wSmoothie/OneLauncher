@@ -18,6 +18,8 @@ pub(super) struct SummaryView<'a> {
     pub parallax: bool,
     pub account_name: String,
     pub migration: Option<(String, String, String)>,
+    /// `(profile, destination)` for every profile coming from another launcher
+    pub imports: Vec<(String, String)>,
     pub ready: bool,
     /// A run is in flight both buttons stay down until it settles
     pub finishing: bool,
@@ -38,6 +40,7 @@ pub(super) fn summary_view(
         parallax,
         account_name,
         migration,
+        imports,
         ready,
         finishing,
         failure,
@@ -84,6 +87,20 @@ pub(super) fn summary_view(
         None => rect().into_element(),
     };
 
+    let imports_section: Element = if imports.is_empty() {
+        rect().into_element()
+    } else {
+        summary_section(
+            t("oneclient.onboarding.summary.imports.title"),
+            Some(t("oneclient.onboarding.summary.imports.note")),
+            imports
+                .iter()
+                .map(|(name, destination)| summary_line(name, destination))
+                .collect(),
+        )
+        .into_element()
+    };
+
     let failed = failure.is_some();
 
     let content = rect()
@@ -113,6 +130,7 @@ pub(super) fn summary_view(
                     ],
                 ))
                 .child(migration_section)
+                .child(imports_section)
                 .child(summary_section(
                     t("oneclient.onboarding.summary.accessibility.title"),
                     None,

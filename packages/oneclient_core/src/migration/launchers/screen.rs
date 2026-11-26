@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use oneclient_common::domain::GameLoader;
+use oneclient_common::domain::{ContentType, GameLoader};
 use oneclient_content::ContentCtx;
 use oneclient_content::modpacks;
 use oneclient_content::packages::{
@@ -17,7 +17,7 @@ use crate::state::LauncherState;
 use crate::{LauncherError, LauncherResult};
 
 use super::ExternalInstance;
-use super::import::{ModJar, hash_mod_files, list_mod_files, mod_files_stamp, scan_mod_jars};
+use super::import::{ModJar, hash_mod_files, list_mods_in, mod_files_stamp};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlaggedImportMod {
@@ -79,7 +79,7 @@ async fn screen_instance(
     list: &BadModList,
     content: &ContentCtx,
 ) -> ScreenedInstance {
-    let files = list_mod_files(&instance.game_dir).await;
+    let files = list_mods_in(&instance.content_dir(ContentType::Mod)).await;
     let mut screened = ScreenedInstance {
         game_dir: instance.game_dir.clone(),
         name: instance.name.clone(),
@@ -251,7 +251,7 @@ pub async fn find_unpublished_mods(
     if !instance.loader.is_modded() {
         return UnpublishedCheck::default();
     }
-    let jars = scan_mod_jars(&instance.game_dir).await;
+    let jars = hash_mod_files(list_mods_in(&instance.content_dir(ContentType::Mod)).await).await;
     if jars.is_empty() {
         return UnpublishedCheck::default();
     }
@@ -261,7 +261,7 @@ pub async fn find_unpublished_mods(
 }
 
 pub async fn instance_mods_stamp(instance: &ExternalInstance) -> u64 {
-    mod_files_stamp(&list_mod_files(&instance.game_dir).await)
+    mod_files_stamp(&list_mods_in(&instance.content_dir(ContentType::Mod)).await)
 }
 
 fn check_result(

@@ -12,7 +12,10 @@ use oneclient_common::domain::{GameLoader, ProviderId};
 
 use super::ini::Ini;
 use super::java;
-use super::{ExternalDetection, ExternalInstance, ExternalLauncher, ExternalSettings, LinkedPack};
+use super::{
+    ExternalDetection, ExternalInstance, ExternalLauncher, ExternalSettings, GameLayout,
+    ImportHints, LinkedPack,
+};
 
 const ICON_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif"];
 
@@ -366,6 +369,14 @@ async fn read_instance(
         linked_pack: read_linked_pack(&cfg),
         unsupported_loader,
         skipped_parts,
+        layout: GameLayout::default(),
+        hints: ImportHints {
+            last_played: cfg
+                .number::<i64>("lastLaunchTime")
+                .filter(|ms| *ms > 0)
+                .map(|ms| ms / 1000),
+            ..ImportHints::default()
+        },
     }))
 }
 

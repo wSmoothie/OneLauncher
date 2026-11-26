@@ -50,6 +50,7 @@ pub use game::{
 pub use images::ImageCacheStore;
 pub use migration::launchers::{
     ExternalDetection, ExternalImportReport, ExternalInstance, ExternalLauncher, FlaggedImportMod,
+    GameLayout, ImportHints,
     ImportAlternative, ImportChoices, InstanceArchive, ScreenedInstance, UnpublishedCheck,
     UnpublishedFile, alternative_version_id, detect_all as detect_external_launchers,
     detect_folder as detect_external_folder, discard_instance_archive, find_unpublished_mods,

@@ -7,15 +7,18 @@ use oneclient_db::models::OverrideType;
 
 use crate::components::ART_PREVIEW_EDGE;
 use crate::hooks::{
-    Actions, ClusterBundles, cluster_art_url, invalidate_cluster_queries, migration_detection,
-    onboarding_bundles_items, try_default_account, use_current_account, use_dispatch,
-    use_migration, use_onboarding_bundles, use_onboarding_selection, use_settings_snapshot,
+    Actions, ClusterBundles, ExternalImportJob, cluster_art_url, external_launchers,
+    invalidate_cluster_queries, migration_detection, onboarding_bundles_items, try_default_account,
+    use_current_account, use_dispatch, use_external_launchers, use_migration,
+    use_onboarding_bundles, use_onboarding_selection, use_settings_snapshot,
 };
-use crate::i18n::t;
+use crate::i18n::{t, tf};
 use crate::routes::Route;
 use crate::theme::theme_display_name;
 use crate::utils::{home_cluster, sort_clusters_for_home};
-use crate::view::onboarding::{bundle_plan, matching_new_cluster_id};
+use crate::view::onboarding::{
+    bundle_plan, import_sources, matching_new_cluster_id, planned_imports, use_onboarding_flow,
+};
 
 mod view;
 use view::{SummaryView, summary_view};
@@ -36,6 +39,7 @@ impl Component for OnboardingSummary {
         let dispatch = use_dispatch();
         let bundles_query = use_onboarding_bundles();
         let migration_query = use_migration();
+        let imports_query = use_external_launchers();
         let selection = use_onboarding_selection();
         let settings = use_settings_snapshot().settings;
         let account_query = use_current_account();
@@ -58,7 +62,10 @@ impl Component for OnboardingSummary {
         let import_dispatch = dispatch.clone();
         let import_folder = selection.import_folder;
         let import_dedicated = selection.import_dedicated;
-        let import_detection = migration_detection(&migration_query);
+        // Only when this run showed the migration step; the import step
+        // covers a plain `.minecraft` otherwise
+        let flow = use_onboarding_flow();
+        let import_detection = migration_detection(&migration_query).filter(|_| flow.migration);
 
         let migration_summary = import_detection.as_ref().map(|detection| {
             let source_name = detection.source.display_name().to_string();
@@ -93,6 +100,31 @@ impl Component for OnboardingSummary {
             }
         });
 
+        let import_picks = selection.imports.read().clone().unwrap_or_default();
+        let import_sources = import_sources(external_launchers(&imports_query).unwrap_or_default());
+        let planned = planned_imports(&import_sources, &import_picks, &items);
+        let import_rows: Vec<(String, String)> = planned
+            .iter()
+            .map(|(instance, target)| {
+                let destination = match target {
+                    Some(target) => tf(
+                        "oneclient.onboarding.import.destination.merge",
+                        &[&target.cluster.mc_version],
+                    ),
+                    None => t("oneclient.onboarding.import.destination.instance").to_string(),
+                };
+                (instance.name.clone(), destination)
+            })
+            .collect();
+        let import_jobs: Vec<ExternalImportJob> = planned
+            .iter()
+            .map(|(instance, target)| {
+                let mut job = ExternalImportJob::as_is((*instance).clone());
+                job.choices.into_cluster = target.map(|cb| cb.cluster.id);
+                job
+            })
+            .collect();
+
         let finish_items = items.clone();
         let finish_versions = seen_versions(&items);
         let finish_dispatch = dispatch.clone();
@@ -109,6 +141,7 @@ impl Component for OnboardingSummary {
                 parallax: settings.dynamic_background_enabled,
                 account_name,
                 migration: migration_summary,
+                imports: import_rows,
                 ready,
                 finishing: *finishing.read(),
                 failure: failure.read().clone(),
@@ -137,6 +170,9 @@ impl Component for OnboardingSummary {
                         };
                         import_dispatch.import_launcher(detection.source, folder, target);
                     }
+                    // Runs in the background after setup, one profile at a
+                    // time, with its own progress and a note when done
+                    import_dispatch.import_external_instances(import_jobs.clone());
                     attempted.set(true);
                 }
 

@@ -192,6 +192,9 @@ impl Actions {
                 .jobs
                 .iter()
                 .flatten()
+                // A profile poured into one of OneClient's own versions
+                // leaves its mods behind, so there is nothing to warn about
+                .filter(|job| job.choices.into_cluster.is_none())
                 .map(|job| (job.instance.clone(), job.reviewed.clone()))
                 .collect();
             let found = off_ui(async move {

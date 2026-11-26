@@ -746,6 +746,8 @@ mod tests {
             linked_pack: None,
             unsupported_loader: None,
             skipped_parts: Vec::new(),
+            layout: Default::default(),
+            hints: Default::default(),
         }
     }
 
