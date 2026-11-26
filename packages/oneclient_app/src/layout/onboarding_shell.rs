@@ -30,6 +30,9 @@ impl Component for OnboardingShell {
         let imports = use_state(|| None::<ImportPicks>);
         // Starting fresh is the default; importing is something the player picks
         let import_from = use_state(|| Some(None::<oneclient_core::ExternalLauncher>));
+        let import_parts = use_state(oneclient_core::ImportParts::default);
+        let merge_targets = use_state(crate::hooks::MergeTargets::new);
+        let settings_profiles = use_state(|| None::<Vec<String>>);
         let import_extra = use_state(Vec::<oneclient_core::ExternalDetection>::new);
         let picks_location = use_state({
             let fresh = use_launcher().needs_location;
@@ -50,6 +53,9 @@ impl Component for OnboardingShell {
             import_dedicated,
             imports,
             import_from,
+            import_parts,
+            merge_targets,
+            settings_profiles,
             import_extra,
             picks_location,
             chrome_opacity,

@@ -98,11 +98,26 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
     instances.sort_by(|a, b| b.hints.last_played.cmp(&a.hints.last_played));
     tracing::info!(instances = instances.len(), "detected Dawn");
 
+    // The most recently played profile's settings are what the player
+    // knows; other sync groups usually hold the same file
+    let newest = instances
+        .iter()
+        .find_map(|instance| instance.layout.settings_dir.clone());
+    let settings = match newest {
+        Some(dir) => tokio::task::spawn_blocking(move || {
+            super::client_settings::read(ExternalLauncher::Dawn, &dir)
+        })
+        .await
+        .unwrap_or_default(),
+        None => Vec::new(),
+    };
+
     Ok(Some(ExternalDetection {
         launcher: ExternalLauncher::Dawn,
         root: root.to_path_buf(),
         instances,
         problem: None,
+        settings: super::client_settings::ClientSettingsSummary::of(&settings),
     }))
 }
 
@@ -174,6 +189,8 @@ async fn read_profile(
         })
         .unwrap_or_default();
 
+    let settings_dir = settings_dir(dir, shared_dir.as_deref(), &game_dir);
+
     let icon = ["assets/profile/icon.png", "icon.png"]
         .iter()
         .map(|icon| dir.join(icon))
@@ -202,6 +219,7 @@ async fn read_profile(
             shared_dir,
             exclude: vec![".dawn".to_string()],
             fallback_files,
+            settings_dir,
         },
         hints: ImportHints {
             client_profile: true,
@@ -209,6 +227,21 @@ async fn read_profile(
             ..ImportHints::default()
         },
     }
+}
+
+/// Where the profile's in-game settings live: its sync group's `feather`
+/// folder, its own game folder's, or the copy Dawn kept from before the
+/// profile joined a group
+fn settings_dir(dir: &Path, group: Option<&Path>, game_dir: &Path) -> Option<PathBuf> {
+    [
+        group.map(|group| group.join("feather")),
+        Some(game_dir.join("feather")),
+        Some(dir.join(".minecraft").join("feather")),
+        Some(dir.join("pre-auto-sync-game").join("feather")),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|feather| feather.join("configuration").join("profiles").is_dir())
 }
 
 async fn has_jars(dir: &Path) -> bool {

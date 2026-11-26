@@ -4810,6 +4810,7 @@ dependencies = [
  "directories",
  "discord-rich-presence",
  "dunce",
+ "flate2",
  "futures-lite",
  "futures-util",
  "htmd",
@@ -4857,6 +4858,7 @@ dependencies = [
  "trash",
  "url",
  "uuid 1.26.1",
+ "windows-registry",
 ]
 
 [[package]]

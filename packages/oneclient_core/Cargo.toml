@@ -81,6 +81,7 @@ bytes.workspace = true
 chrono.workspace = true
 directories.workspace = true
 dunce.workspace = true
+flate2.workspace = true
 htmd.workspace = true
 image.workspace = true
 indicatif.workspace = true
@@ -96,3 +97,6 @@ uuid.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-registry.workspace = true

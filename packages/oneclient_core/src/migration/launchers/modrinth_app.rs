@@ -75,6 +75,7 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
         root: root.to_path_buf(),
         instances,
         problem: None,
+        settings: None,
     }))
 }
 

@@ -48,9 +48,10 @@ pub use game::{
     launch_cluster_with,
 };
 pub use images::ImageCacheStore;
+pub use migration::launchers::client_settings::{AppliedSettings, ClientSettingsSummary};
 pub use migration::launchers::{
     ExternalDetection, ExternalImportReport, ExternalInstance, ExternalLauncher, FlaggedImportMod,
-    GameLayout, ImportHints,
+    GameLayout, ImportHints, ImportParts,
     ImportAlternative, ImportChoices, InstanceArchive, ScreenedInstance, UnpublishedCheck,
     UnpublishedFile, alternative_version_id, detect_all as detect_external_launchers,
     detect_folder as detect_external_folder, discard_instance_archive, find_unpublished_mods,

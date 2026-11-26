@@ -1,5 +1,6 @@
-//! Bring profiles over from the launchers already on this PC (Lunar Client,
-//! Dawn, the Modrinth App, Prism, the Minecraft Launcher)
+//! Bring profiles over from the launchers already on this PC: Lunar Client,
+//! Dawn, the Modrinth App, Prism and the Minecraft Launcher up front, every
+//! other supported launcher on the "Find your launcher" page
 //!
 //! Three short screens on one route:
 //! 1. where the player is coming from,
@@ -17,15 +18,18 @@ use freya::prelude::*;
 use freya::router::RouterContext;
 use oneclient_common::domain::GameLoader;
 use oneclient_core::{
-    ExternalDetection, ExternalInstance, ExternalLauncher, detect_external_folder,
-    same_external_folder,
+    ClientSettingsSummary, ExternalDetection, ExternalInstance, ExternalLauncher, ImportParts,
+    detect_external_folder, same_external_folder,
 };
 
 use crate::AppAssets;
-use crate::components::{ART_PREVIEW_EDGE, Button, DynamicArt, Icon, IconType, ScrollArea};
+use crate::components::{
+    ART_PREVIEW_EDGE, Button, Dropdown, DynamicArt, Icon, IconType, ScrollArea,
+};
 use crate::hooks::{
-    Actions, ClusterBundles, ImportMode, ImportPicks, external_launchers, onboarding_bundles_items,
-    use_dispatch, use_external_launchers, use_onboarding_bundles, use_onboarding_selection,
+    Actions, ClusterBundles, ImportMode, ImportPicks, MergeTargets, external_launchers,
+    onboarding_bundles_items, use_dispatch, use_external_launchers, use_onboarding_bundles,
+    use_onboarding_selection,
 };
 use crate::i18n::{t, tf};
 use crate::routes::Route;
@@ -44,6 +48,14 @@ const RECENT_SECS: i64 = 30 * 86_400;
 const CLIENT_CATEGORY: &str = "PvP";
 
 const GRID_GAP: f32 = 12.;
+const SUPPORTED_TILE_H: f32 = 36.;
+const SUPPORTED_GAP: f32 = 6.;
+const SUPPORTED_PAD: f32 = 10.;
+const SUPPORTED_HEADER_H: f32 = 34.;
+const SUPPORTED_TOP: f32 = 8.;
+/// What a picker page spends outside its body: the onboarding bar, the
+/// frame's padding, the heading and the Back/Next bar
+const PAGE_CHROME_H: f32 = 310.;
 
 pub(crate) fn import_key(instance: &ExternalInstance) -> String {
     format!(
@@ -54,16 +66,39 @@ pub(crate) fn import_key(instance: &ExternalInstance) -> String {
     )
 }
 
-/// The order players are offered launchers in
+/// The order players are offered launchers in: the featured ones, then
+/// the rest by how many players use them
 fn launcher_rank(launcher: ExternalLauncher) -> u8 {
     match launcher {
         ExternalLauncher::Lunar => 0,
         ExternalLauncher::Dawn => 1,
         ExternalLauncher::ModrinthApp => 2,
         ExternalLauncher::Prism => 3,
-        ExternalLauncher::PolyMc => 4,
-        ExternalLauncher::MultiMc => 5,
-        ExternalLauncher::MinecraftLauncher => 6,
+        ExternalLauncher::MinecraftLauncher => 4,
+        ExternalLauncher::CurseForge => 5,
+        ExternalLauncher::Badlion => 6,
+        ExternalLauncher::Feather => 7,
+        ExternalLauncher::LabyMod => 8,
+        ExternalLauncher::TLauncher => 9,
+        ExternalLauncher::AtLauncher => 10,
+        ExternalLauncher::GdLauncher => 11,
+        ExternalLauncher::FtbApp => 12,
+        ExternalLauncher::SkLauncher => 13,
+        ExternalLauncher::Technic => 14,
+        ExternalLauncher::Hmcl => 15,
+        ExternalLauncher::Pcl => 16,
+        ExternalLauncher::Xmcl => 17,
+        ExternalLauncher::LegacyLauncher => 18,
+        ExternalLauncher::NoRisk => 19,
+        ExternalLauncher::MultiMc => 20,
+        ExternalLauncher::PolyMc => 21,
+        ExternalLauncher::GdLauncherLegacy => 22,
+        ExternalLauncher::BakaXl => 23,
+        ExternalLauncher::Salwyrr => 24,
+        ExternalLauncher::PvpLounge => 25,
+        ExternalLauncher::Crystal => 26,
+        ExternalLauncher::Polymerium => 27,
+        ExternalLauncher::Pojav => 28,
     }
 }
 
@@ -135,6 +170,55 @@ pub(crate) fn merge_target<'a>(
         .max_by_key(|cb| version_parts(&cb.cluster.mc_version))
 }
 
+/// Whether a profile can go into one of OneClient's versions at all: it
+/// runs the client's own features rather than a mod list of its own
+pub(crate) fn can_merge(instance: &ExternalInstance) -> bool {
+    instance.hints.client_profile && instance.unsupported_loader.is_none()
+}
+
+/// The newest OneClient version not newer than the profile, or the oldest
+/// one there is, for a profile no version family matches
+fn closest_version<'a>(
+    instance: &ExternalInstance,
+    items: &'a [ClusterBundles],
+) -> Option<&'a ClusterBundles> {
+    let wanted = version_parts(&instance.mc_version);
+    items
+        .iter()
+        .filter(|cb| version_parts(&cb.cluster.mc_version) <= wanted)
+        .max_by_key(|cb| version_parts(&cb.cluster.mc_version))
+        .or_else(|| {
+            items
+                .iter()
+                .min_by_key(|cb| version_parts(&cb.cluster.mc_version))
+        })
+}
+
+/// Where a profile goes: the version the player picked, its automatic
+/// match, or the closest OneClient version
+pub(crate) fn chosen_target<'a>(
+    instance: &ExternalInstance,
+    items: &'a [ClusterBundles],
+    targets: &MergeTargets,
+) -> Option<&'a ClusterBundles> {
+    if !can_merge(instance) {
+        return None;
+    }
+    targets
+        .get(&import_key(instance))
+        .and_then(|id| items.iter().find(|cb| cb.cluster.id == *id))
+        .or_else(|| merge_target(instance, items))
+        .or_else(|| closest_version(instance, items))
+}
+
+/// Every profile of `main` that can go into OneClient's versions, played
+/// last first
+pub(crate) fn mergeable_profiles(main: &ExternalDetection) -> Vec<&ExternalInstance> {
+    let mut all: Vec<&ExternalInstance> = main.instances.iter().filter(|i| can_merge(i)).collect();
+    all.sort_by_key(|i| std::cmp::Reverse(i.hints.last_played));
+    all
+}
+
 /// The profiles of `main` that go into OneClient's versions: for each
 /// version, the one played on it most recently
 pub(crate) fn matched_profiles<'a>(
@@ -159,23 +243,17 @@ pub(crate) fn matched_profiles<'a>(
 }
 
 /// Whether a profile comes along as its own instance unless the player
-/// says otherwise: everything from Prism and the Modrinth App (their
-/// instances are what people keep there), and the modpacks and modded
-/// profiles of clients that were played lately
+/// says otherwise: everything from Prism, the Modrinth App and the other
+/// instance launchers (their instances are what people keep there), and
+/// the modpacks and modded profiles of clients that were played lately
 fn extra_by_default(instance: &ExternalInstance, now: i64) -> bool {
     if instance.unsupported_loader.is_some() {
         return false;
     }
-    match instance.launcher {
-        ExternalLauncher::Prism
-        | ExternalLauncher::PolyMc
-        | ExternalLauncher::MultiMc
-        | ExternalLauncher::ModrinthApp => true,
-        _ => {
-            !instance.hints.client_profile
-                && now - instance.hints.last_played.unwrap_or(0) <= RECENT_SECS
-        }
+    if instance.launcher.keeps_instances() {
+        return true;
     }
+    !instance.hints.client_profile && now - instance.hints.last_played.unwrap_or(0) <= RECENT_SECS
 }
 
 /// Everything the step starts with once the player says where they come
@@ -211,6 +289,7 @@ pub(crate) fn planned_imports<'a>(
     sources: &'a [ExternalDetection],
     picks: &ImportPicks,
     items: &'a [ClusterBundles],
+    targets: &MergeTargets,
 ) -> Vec<(&'a ExternalInstance, Option<&'a ClusterBundles>)> {
     let mut planned: Vec<(&ExternalInstance, Option<&ClusterBundles>)> = sources
         .iter()
@@ -218,7 +297,7 @@ pub(crate) fn planned_imports<'a>(
         .filter_map(|instance| {
             let mode = picks.get(&import_key(instance))?;
             let target = match mode {
-                ImportMode::Merge => merge_target(instance, items),
+                ImportMode::Merge => chosen_target(instance, items, targets),
                 ImportMode::Instance => None,
             };
             Some((instance, target))
@@ -253,6 +332,9 @@ impl Component for OnboardingImport {
         let mut picks = selection.imports;
         let from = selection.import_from;
         let mut categories = selection.migrated_categories;
+        let parts = selection.import_parts;
+        let settings_profiles = selection.settings_profiles;
+        let merge_targets = selection.merge_targets;
         let mut stage = use_state(|| Stage::Source);
         // Pages inside the step slide like steps do: forward from the right,
         // back from the left; the first one the way the step itself came in
@@ -271,7 +353,7 @@ impl Component for OnboardingImport {
 
         let chosen = from.read().flatten();
         let main = chosen.and_then(|l| sources.iter().find(|d| d.launcher == l));
-        let matchable = main.is_some_and(|d| !matched_profiles(d, &items).is_empty());
+        let matchable = main.is_some_and(|d| !mergeable_profiles(d).is_empty());
         let current = picks.read().clone().unwrap_or_default();
 
         let reset_picks = {
@@ -307,10 +389,20 @@ impl Component for OnboardingImport {
                     tf("oneclient.onboarding.import.match.title", &[&name]),
                     t("oneclient.onboarding.import.match.subtitle").to_string(),
                     match main {
-                        Some(main) => match_body(main, &items, &current, picks, apply, {
-                            let reset = reset_picks.clone();
-                            move |on| reset(chosen, on)
-                        }),
+                        Some(main) => match_body(
+                            main,
+                            &items,
+                            &current,
+                            picks,
+                            apply,
+                            parts,
+                            settings_profiles,
+                            merge_targets,
+                            {
+                                let reset = reset_picks.clone();
+                                move |on| reset(chosen, on)
+                            },
+                        ),
                         None => rect().into_element(),
                     },
                 )
@@ -318,11 +410,11 @@ impl Component for OnboardingImport {
             Stage::Extras => (
                 t("oneclient.onboarding.import.extras.title").to_string(),
                 t("oneclient.onboarding.import.extras.subtitle").to_string(),
-                extras_panel(&sources, &items, &current, picks),
+                extras_panel(&sources, &items, &current, picks, parts),
             ),
         };
 
-        let planned = planned_imports(&sources, &current, &items);
+        let planned = planned_imports(&sources, &current, &items, &merge_targets.read());
         let merged = planned.iter().filter(|(_, t)| t.is_some()).count();
         let separate = planned.len() - merged;
         let tally = match (merged, separate) {
@@ -423,6 +515,7 @@ impl Component for OnboardingImport {
                             body,
                             show_tally.then_some(tally),
                             matches!(current_stage, Stage::Source | Stage::More),
+                            current_stage != Stage::More || more_page_fits(&sources),
                         ),
                     }),
             )
@@ -431,23 +524,24 @@ impl Component for OnboardingImport {
     }
 }
 
-/// The launcher's own logo, bundled for the ones that ship a raster icon
+/// Where the launcher's own logo is bundled
+fn logo_asset(launcher: ExternalLauncher) -> String {
+    match launcher {
+        ExternalLauncher::MinecraftLauncher => "launchers/minecraft.png".to_string(),
+        other => format!("launchers/{}.png", other.id()),
+    }
+}
+
+/// The launcher's own logo
 fn launcher_logo(launcher: ExternalLauncher, size: f32) -> Element {
-    let asset = match launcher {
-        ExternalLauncher::Lunar => Some("launchers/lunar.png"),
-        ExternalLauncher::Dawn => Some("launchers/dawn.png"),
-        ExternalLauncher::Prism => Some("launchers/prism.png"),
-        ExternalLauncher::MinecraftLauncher => Some("launchers/minecraft.png"),
-        _ => None,
-    };
-    let bytes = asset.and_then(AppAssets::get_bytes);
-    match (asset, bytes) {
-        (Some(asset), Some(bytes)) => ImageViewer::new((asset.to_string(), bytes))
+    let asset = logo_asset(launcher);
+    match AppAssets::get_bytes(&asset) {
+        Some(bytes) => ImageViewer::new((asset, bytes))
             .width(Size::px(size))
             .height(Size::px(size))
             .aspect_ratio(AspectRatio::Min)
             .into_element(),
-        _ => {
+        None => {
             let icon = match launcher {
                 ExternalLauncher::ModrinthApp => IconType::Modrinth,
                 _ => IconType::Cube01,
@@ -470,7 +564,7 @@ fn played_ago(secs: Option<i64>) -> Option<String> {
     ))
 }
 
-fn profiles_text(n: usize) -> String {
+pub(crate) fn profiles_text(n: usize) -> String {
     if n == 1 {
         t("oneclient.onboarding.import.profiles.one").to_string()
     } else {
@@ -641,7 +735,10 @@ fn more_page(
         .filter(|d| !is_featured(d.launcher))
         .map(|d| launcher_card(d, chosen, None, from))
         .collect();
-    let none_found = cards.is_empty();
+    let pick_folder: EventHandler<()> = (move |()| {
+        pick_launcher_folder(dispatch.clone(), extra, from, listed.clone());
+    })
+    .into();
     cards.push(
         PickCard {
             logo: PickLogo::Icon(IconType::Folder),
@@ -650,10 +747,7 @@ fn more_page(
             trailing: Trailing::Chevron,
             badge: None,
             ghost: true,
-            on_press: (move |()| {
-                pick_launcher_folder(dispatch.clone(), extra, from, listed.clone());
-            })
-            .into(),
+            on_press: pick_folder.clone(),
         }
         .into_element(),
     );
@@ -662,17 +756,182 @@ fn more_page(
         .vertical()
         .width(Size::fill())
         .spacing(GRID_GAP)
-        .maybe_child(none_found.then(|| {
-            label()
-                .text(t("oneclient.onboarding.import.more.none_found"))
+        .children(card_rows(cards))
+        .maybe_child(supported_section(sources, pick_folder).map(|section| {
+            rect()
                 .width(Size::fill())
-                .text_align(TextAlign::Center)
-                .font_size(text_size(13.))
-                .color(colors::fg_secondary())
+                .padding(Gaps::new(SUPPORTED_TOP, 0., 0., 0.))
+                .child(section)
                 .into_element()
         }))
-        .children(card_rows(cards))
         .into_element()
+}
+
+/// The launchers OneClient reads that were not found on this PC
+fn missing_launchers(sources: &[ExternalDetection]) -> Vec<ExternalLauncher> {
+    let mut missing: Vec<ExternalLauncher> = ExternalLauncher::ALL
+        .iter()
+        .copied()
+        .filter(|l| !is_featured(*l) && !sources.iter().any(|d| d.launcher == *l))
+        .collect();
+    missing.sort_by_key(|l| launcher_rank(*l));
+    missing
+}
+
+/// Five across, three on narrow windows so launcher names fit
+fn supported_columns() -> usize {
+    if columns() < 3 { 3 } else { 5 }
+}
+
+/// Whether the "Find your launcher" page fits the window without
+/// scrolling: the found cards, the folder card and the supported grid
+fn more_page_fits(sources: &[ExternalDetection]) -> bool {
+    let found = sources.iter().filter(|d| !is_featured(d.launcher)).count() + 1;
+    let card_rows = found.div_ceil(columns()) as f32;
+    let tile_rows = missing_launchers(sources)
+        .len()
+        .div_ceil(supported_columns()) as f32;
+    let body = card_rows * (card_height() + GRID_GAP)
+        + SUPPORTED_TOP
+        + SUPPORTED_HEADER_H
+        + tile_rows * (SUPPORTED_TILE_H + SUPPORTED_GAP)
+        + SUPPORTED_PAD * 2.;
+    let window = Platform::get().current_window().root_size.read().height;
+    body + PAGE_CHROME_H <= window
+}
+
+/// The supported launchers that were not found, so a player can see theirs
+/// is supported before pointing at its folder. Grouped in one quiet panel
+/// under the cards; pressing one opens the folder picker
+fn supported_section(sources: &[ExternalDetection], on_pick: EventHandler<()>) -> Option<Element> {
+    let missing = missing_launchers(sources);
+    if missing.is_empty() {
+        return None;
+    }
+
+    let per_row = supported_columns();
+    let rows: Vec<Element> = missing
+        .chunks(per_row)
+        .map(|chunk| {
+            let mut line = rect()
+                .horizontal()
+                .width(Size::fill())
+                .height(Size::px(SUPPORTED_TILE_H))
+                .content(Content::Flex)
+                .spacing(SUPPORTED_GAP);
+            for launcher in chunk {
+                line = line.child(rect().width(Size::flex(1.)).height(Size::fill()).child(
+                    SupportedTile {
+                        launcher: *launcher,
+                        on_press: on_pick.clone(),
+                    },
+                ));
+            }
+            // A short last row keeps the columns of the rows above
+            for _ in chunk.len()..per_row {
+                line = line.child(rect().width(Size::flex(1.)));
+            }
+            line.into_element()
+        })
+        .collect();
+
+    Some(
+        rect()
+            .vertical()
+            .width(Size::fill())
+            .spacing(SUPPORTED_GAP)
+            .padding(Gaps::new_all(SUPPORTED_PAD))
+            .corner_radius(rounded(16.))
+            .background(colors::page_elevated().with_a(140))
+            .border(
+                border_all_color(1., colors::component_border()).alignment(BorderAlignment::Inner),
+            )
+            .child(
+                rect()
+                    .horizontal()
+                    .width(Size::fill())
+                    .height(Size::px(SUPPORTED_HEADER_H - SUPPORTED_GAP))
+                    .content(Content::Flex)
+                    .cross_align(Alignment::Center)
+                    .spacing(8.)
+                    .padding(Gaps::new_symmetric(0., 6.))
+                    .child(
+                        label()
+                            .text(t("oneclient.onboarding.import.more.supported.title"))
+                            .font_size(text_size(13.))
+                            .font_weight(FontWeight::SEMI_BOLD)
+                            .color(colors::fg_primary()),
+                    )
+                    .child(
+                        label()
+                            .text(t("oneclient.onboarding.import.more.supported.description"))
+                            .font_size(text_size(12.))
+                            .max_lines(1)
+                            .text_overflow(TextOverflow::Ellipsis)
+                            .width(Size::flex(1.))
+                            .color(colors::fg_secondary()),
+                    ),
+            )
+            .children(rows)
+            .into_element(),
+    )
+}
+
+/// A supported launcher that was not found: dimmed until pointed at
+#[derive(PartialEq)]
+struct SupportedTile {
+    launcher: ExternalLauncher,
+    on_press: EventHandler<()>,
+}
+
+impl Component for SupportedTile {
+    fn render(&self) -> impl IntoElement {
+        let mut hovering = use_state(|| false);
+        let on_press = self.on_press.clone();
+        let hovered = *hovering.read();
+
+        rect()
+            .horizontal()
+            .width(Size::fill())
+            .height(Size::fill())
+            .content(Content::Flex)
+            .cross_align(Alignment::Center)
+            .spacing(10.)
+            .padding(Gaps::new_symmetric(0., 6.))
+            .corner_radius(rounded(10.))
+            .background(if hovered {
+                colors::component_bg_hover()
+            } else {
+                Color::TRANSPARENT
+            })
+            .a11y_role(AccessibilityRole::Button)
+            .cursor(CursorIcon::Pointer)
+            .on_pointer_enter(move |_| hovering.set(true))
+            .on_pointer_leave(move |_| hovering.set(false))
+            .on_press(move |_| on_press.call(()))
+            .child(
+                rect()
+                    .opacity(match (hovered, colors::is_light()) {
+                        (true, _) => 1.,
+                        (false, true) => 0.7,
+                        (false, false) => 0.55,
+                    })
+                    .child(logo_tile(launcher_logo(self.launcher, 18.), 28.)),
+            )
+            .child(
+                label()
+                    .text(self.launcher.display_name())
+                    .font_size(text_size(13.))
+                    .max_lines(1)
+                    .text_overflow(TextOverflow::Ellipsis)
+                    .width(Size::flex(1.))
+                    .color(if hovered {
+                        colors::fg_primary()
+                    } else {
+                        colors::fg_secondary()
+                    }),
+            )
+    }
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -975,7 +1234,7 @@ impl Component for FreshChoice {
 
 /// Heading, body and an optional note in one column, capped in width and
 /// centred; the pickers also sit in the middle of the height when there is
-/// room for them
+/// room for them (`fits`), and scroll otherwise
 fn stage_frame(
     key: String,
     title: &str,
@@ -983,8 +1242,9 @@ fn stage_frame(
     body: Element,
     note: Option<String>,
     picker: bool,
+    fits: bool,
 ) -> Element {
-    let centre = picker && !onboarding_dense();
+    let centre = picker && fits && !onboarding_dense();
     let body = if picker {
         if centre {
             body
@@ -1144,12 +1404,16 @@ fn radio_dot(active: bool) -> Element {
 
 // ---------------------------------------------------------------- screen 2
 
+#[allow(clippy::too_many_arguments)]
 fn match_body(
     main: &ExternalDetection,
     items: &[ClusterBundles],
     current: &ImportPicks,
     picks: State<Option<ImportPicks>>,
     apply: State<bool>,
+    parts: State<ImportParts>,
+    settings_profiles: State<Option<Vec<String>>>,
+    merge_targets: State<MergeTargets>,
     on_answer: impl Fn(bool) + Clone + 'static,
 ) -> Element {
     let automatic = *apply.read();
@@ -1178,50 +1442,350 @@ fn match_body(
         })
     };
 
-    let rows: Vec<Element> = matched_profiles(main, items)
+    // Every OneClient version, newest first, for the picker on each row
+    let mut versions: Vec<(i64, String)> = items
+        .iter()
+        .map(|cb| (cb.cluster.id, cb.cluster.mc_version.clone()))
+        .collect();
+    versions.sort_by_key(|(_, version)| std::cmp::Reverse(version_parts(version)));
+    let chosen = merge_targets.read().clone();
+    let rows: Vec<Element> = mergeable_profiles(main)
         .into_iter()
         .filter_map(|instance| {
-            let target = merge_target(instance, items)?;
+            let target = chosen_target(instance, items, &chosen)?;
             let key = import_key(instance);
             Some(
                 MatchRow {
                     instance: instance.clone(),
                     version: target.cluster.mc_version.clone(),
+                    versions: versions.clone(),
                     on: current.get(&key) == Some(&ImportMode::Merge),
                     key,
                     picks,
+                    targets: merge_targets,
                 }
                 .into_element(),
             )
         })
         .collect();
 
+    let answers = rect()
+        .horizontal()
+        .width(Size::fill())
+        .content(Content::Flex)
+        .spacing(12.)
+        .child(rect().width(Size::flex(1.0)).child(choice(true)))
+        .child(rect().width(Size::flex(1.0)).child(choice(false)))
+        .into_element();
+
+    // The whole step scrolls together, so on a short window the profiles
+    // are never squeezed out by what sits above them
+    let mut body = vec![answers];
+    if automatic {
+        if let Some(settings) = &main.settings {
+            body.push(settings_note(name, settings, settings_profiles));
+        }
+        body.push(parts_bar(parts, false));
+        body.push(
+            rect()
+                .vertical()
+                .width(Size::fill())
+                .spacing(8.)
+                .padding(Gaps::new_all(12.))
+                .corner_radius(rounded(12.))
+                .background(colors::page_elevated())
+                .border(border_all_color(1., colors::component_border()))
+                .children(rows)
+                .into_element(),
+        );
+    }
+
+    ScrollArea::new()
+        .width(Size::fill())
+        .height(Size::fill())
+        .child(
+            // Room for the scrollbar beside the cards rather than over them
+            rect()
+                .vertical()
+                .width(Size::fill())
+                .spacing(14.)
+                .padding(Gaps::new(0., 16., 4., 0.))
+                .children(body),
+        )
+        .into_element()
+}
+
+/// What happens to the client's own setup: each settings profile becomes a
+/// OneConfig profile, and the mods OneClient has nothing for are named
+pub(crate) fn settings_note(
+    launcher: &str,
+    settings: &ClientSettingsSummary,
+    picked: State<Option<Vec<String>>>,
+) -> Element {
+    let chosen = chosen_profiles(settings, &picked.read());
+    // The active profile opens first; without it, the first one kept does
+    let opens = settings
+        .profiles
+        .iter()
+        .find(|name| chosen.contains(name))
+        .cloned();
+    let profiles = match &opens {
+        Some(opens) => tf("oneclient.onboarding.import.settings.pick", &[opens]),
+        None => t("oneclient.onboarding.import.settings.none").to_string(),
+    };
+    let chips: Vec<Element> = settings
+        .profiles
+        .iter()
+        .map(|name| {
+            let on = chosen.contains(name);
+            let all = settings.profiles.clone();
+            let name = name.clone();
+            let mut picked = picked;
+            chip(name.clone(), on, move || {
+                let mut now = chosen_profiles_of(&all, &picked.peek());
+                if now.contains(&name) {
+                    now.retain(|n| *n != name);
+                } else {
+                    now.push(name.clone());
+                }
+                picked.set(Some(now));
+            })
+        })
+        .collect();
+    let unmatched = if settings.unmatched.is_empty() {
+        tf(
+            "oneclient.onboarding.import.settings.all_matched",
+            &[&launcher],
+        )
+    } else {
+        tf(
+            "oneclient.onboarding.import.settings.unmatched",
+            &[&launcher, &settings.unmatched.join(", ")],
+        )
+    };
+    let unmatched_icon = if settings.unmatched.is_empty() {
+        IconType::CheckCircle
+    } else {
+        IconType::AlertTriangle
+    };
+
+    rect()
+        .horizontal()
+        .width(Size::fill())
+        .spacing(14.)
+        .padding(Gaps::new(12., 14., 12., 12.))
+        .corner_radius(rounded(12.))
+        .background(colors::component_bg())
+        .border(border_all_color(1., colors::component_border()).alignment(BorderAlignment::Inner))
+        .child(
+            rect()
+                .center()
+                .width(Size::px(40.))
+                .height(Size::px(40.))
+                .corner_radius(rounded(10.))
+                .background(colors::brand().with_a(36))
+                .child(
+                    Icon::new(IconType::LayoutTop)
+                        .size(18.)
+                        .color(colors::fg_primary()),
+                ),
+        )
+        .child(
+            rect()
+                .vertical()
+                .width(Size::flex(1.0))
+                .spacing(4.)
+                .child(
+                    label()
+                        .text(t("oneclient.onboarding.import.settings.title"))
+                        .font_size(text_size(14.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .color(colors::fg_primary()),
+                )
+                .child(
+                    label()
+                        .text(profiles)
+                        .font_size(text_size(12.))
+                        .width(Size::fill())
+                        .color(colors::fg_secondary()),
+                )
+                .child(
+                    rect()
+                        .horizontal()
+                        .width(Size::fill())
+                        .content(Content::wrap_spacing(6.))
+                        .spacing(6.)
+                        .margin(Gaps::new(4., 0., 2., 0.))
+                        .children(chips),
+                )
+                .child(
+                    rect()
+                        .horizontal()
+                        .width(Size::fill())
+                        .spacing(6.)
+                        .margin(Gaps::new(2., 0., 0., 0.))
+                        .child(
+                            Icon::new(unmatched_icon)
+                                .size(13.)
+                                .color(colors::fg_secondary()),
+                        )
+                        .child(
+                            label()
+                                .text(unmatched)
+                                .font_size(text_size(12.))
+                                .width(Size::flex(1.0))
+                                .color(colors::fg_secondary()),
+                        ),
+                ),
+        )
+        .into_element()
+}
+
+/// The settings profiles that come along: all of them until the player
+/// says otherwise
+pub(crate) fn chosen_profiles(
+    settings: &ClientSettingsSummary,
+    picked: &Option<Vec<String>>,
+) -> Vec<String> {
+    chosen_profiles_of(&settings.profiles, picked)
+}
+
+fn chosen_profiles_of(all: &[String], picked: &Option<Vec<String>>) -> Vec<String> {
+    match picked {
+        Some(picked) => all.iter().filter(|n| picked.contains(n)).cloned().collect(),
+        None => all.to_vec(),
+    }
+}
+
+/// A pill that switches one thing on or off
+fn chip(text: String, on: bool, mut on_press: impl FnMut() + 'static) -> Element {
+    let (bg, border, fg) = if on {
+        (
+            colors::brand().with_a(36),
+            colors::brand(),
+            colors::fg_primary(),
+        )
+    } else {
+        (
+            colors::component_bg(),
+            colors::component_border(),
+            colors::fg_secondary(),
+        )
+    };
+    rect()
+        .horizontal()
+        .cross_align(Alignment::Center)
+        .spacing(6.)
+        .padding(Gaps::new_symmetric(5., 11.))
+        .corner_radius(rounded(999.))
+        .background(bg)
+        .border(border_all_color(1., border).alignment(BorderAlignment::Inner))
+        .a11y_role(AccessibilityRole::CheckBox)
+        .cursor(CursorIcon::Pointer)
+        .on_press(move |_| on_press())
+        .child(
+            Icon::new(if on { IconType::Check } else { IconType::Plus })
+                .size(12.)
+                .color(fg),
+        )
+        .child(
+            label()
+                .text(text)
+                .font_size(text_size(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .max_lines(1)
+                .color(fg),
+        )
+        .into_element()
+}
+
+/// The parts of every imported profile, as (label key, getter, setter)
+type PartField = (
+    &'static str,
+    fn(&ImportParts) -> bool,
+    fn(&mut ImportParts, bool),
+);
+
+const PARTS: [PartField; 6] = [
+    (
+        "oneclient.onboarding.import.parts.worlds",
+        |p| p.worlds,
+        |p, v| p.worlds = v,
+    ),
+    (
+        "oneclient.onboarding.import.parts.game_settings",
+        |p| p.game_settings,
+        |p, v| p.game_settings = v,
+    ),
+    (
+        "oneclient.onboarding.import.parts.servers",
+        |p| p.servers,
+        |p, v| p.servers = v,
+    ),
+    (
+        "oneclient.onboarding.import.parts.packs",
+        |p| p.packs,
+        |p, v| p.packs = v,
+    ),
+    (
+        "oneclient.onboarding.import.parts.screenshots",
+        |p| p.screenshots,
+        |p, v| p.screenshots = v,
+    ),
+    (
+        "oneclient.onboarding.import.parts.mods",
+        |p| p.mods,
+        |p, v| p.mods = v,
+    ),
+];
+
+/// Labels of the parts left behind, for the summary
+pub(crate) fn parts_left_behind(parts: &ImportParts, with_mods: bool) -> Vec<String> {
+    PARTS
+        .iter()
+        .filter(|(key, get, _)| (with_mods || !key.ends_with(".mods")) && !get(parts))
+        .map(|(key, _, _)| t(key).to_string())
+        .collect()
+}
+
+/// "What comes along": a chip per part. Mods only matter for profiles that
+/// become their own instances
+fn parts_bar(parts: State<ImportParts>, with_mods: bool) -> Element {
+    let now = *parts.read();
+    let chips: Vec<Element> = PARTS
+        .iter()
+        .filter(|(key, _, _)| with_mods || !key.ends_with(".mods"))
+        .map(|(key, get, put)| {
+            let on = get(&now);
+            let put = *put;
+            let mut parts = parts;
+            chip(t(key).to_string(), on, move || {
+                let mut next = *parts.peek();
+                put(&mut next, !on);
+                parts.set(next);
+            })
+        })
+        .collect();
     rect()
         .vertical()
         .width(Size::fill())
-        .height(Size::fill())
-        .content(Content::Flex)
-        .spacing(16.)
+        .spacing(8.)
+        .padding(Gaps::new(4., 2., 6., 2.))
+        .child(
+            label()
+                .text(t("oneclient.onboarding.import.parts.title"))
+                .font_size(text_size(12.))
+                .font_weight(FontWeight::SEMI_BOLD)
+                .color(colors::fg_secondary()),
+        )
         .child(
             rect()
                 .horizontal()
                 .width(Size::fill())
-                .content(Content::Flex)
-                .spacing(12.)
-                .child(rect().width(Size::flex(1.0)).child(choice(true)))
-                .child(rect().width(Size::flex(1.0)).child(choice(false))),
+                .content(Content::wrap_spacing(6.))
+                .spacing(6.)
+                .children(chips),
         )
-        .maybe_child(automatic.then(|| {
-            panel(
-                None,
-                ScrollArea::new()
-                    .width(Size::fill())
-                    .height(Size::fill())
-                    .spacing(8.)
-                    .children(rows)
-                    .into_element(),
-            )
-        }))
         .into_element()
 }
 
@@ -1259,7 +1823,11 @@ fn answer_card(
                 .child(
                     rect()
                         .horizontal()
+                        .width(Size::fill())
                         .cross_align(Alignment::Center)
+                        // On a narrow window the badge drops under the title
+                        // instead of being squeezed beside it
+                        .content(Content::wrap_spacing(4.))
                         .spacing(8.)
                         .child(
                             label()
@@ -1294,14 +1862,18 @@ fn answer_card(
         .into_element()
 }
 
-/// "Minecraft 1.8 → OneClient 1.8.9"
+/// "Minecraft 1.8 → OneClient 1.8.9", with the OneClient version open to
+/// change
 #[derive(PartialEq)]
 struct MatchRow {
     instance: ExternalInstance,
     version: String,
+    /// Every OneClient version, `(cluster id, version)`
+    versions: Vec<(i64, String)>,
     key: String,
     on: bool,
     picks: State<Option<ImportPicks>>,
+    targets: State<MergeTargets>,
 }
 
 impl Component for MatchRow {
@@ -1330,6 +1902,37 @@ impl Component for MatchRow {
             details.push(note);
         }
 
+        let labels: Vec<String> = self
+            .versions
+            .iter()
+            .map(|(_, version)| tf("oneclient.onboarding.import.destination.merge", &[version]))
+            .collect();
+        let selected = tf(
+            "oneclient.onboarding.import.destination.merge",
+            &[&self.version],
+        );
+        let picker = {
+            let versions = self.versions.clone();
+            let mut targets = self.targets;
+            let mut picks = self.picks;
+            let key = key.clone();
+            Dropdown::new(selected, labels)
+                .outlined()
+                .width(Size::px(190.))
+                .height(Size::px(28.))
+                .on_select(move |index: usize| {
+                    let Some((id, _)) = versions.get(index) else {
+                        return;
+                    };
+                    targets.write().insert(key.clone(), *id);
+                    // Choosing where it goes means it comes along
+                    picks
+                        .write()
+                        .get_or_insert_with(ImportPicks::new)
+                        .insert(key.clone(), ImportMode::Merge);
+                })
+        };
+
         let target = rect()
             .horizontal()
             .cross_align(Alignment::Center)
@@ -1343,32 +1946,25 @@ impl Component for MatchRow {
                     .child(version_art(&self.version, None)),
             )
             .child(
-                rect()
-                    .vertical()
-                    .spacing(3.)
-                    .child(
-                        label()
-                            .text(tf(
-                                "oneclient.onboarding.import.destination.merge",
-                                &[&self.version],
-                            ))
-                            .font_size(text_size(14.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .color(colors::fg_primary()),
-                    )
-                    .child(
-                        label()
-                            .text(t("oneclient.onboarding.import.match.target_note"))
-                            .font_size(text_size(12.))
-                            .max_lines(1)
-                            .text_overflow(TextOverflow::Ellipsis)
-                            .color(colors::fg_secondary()),
-                    ),
+                rect().vertical().spacing(4.).child(picker).child(
+                    label()
+                        .text(t("oneclient.onboarding.import.match.target_note"))
+                        .font_size(text_size(11.))
+                        .max_lines(1)
+                        .text_overflow(TextOverflow::Ellipsis)
+                        .color(colors::fg_secondary()),
+                ),
             );
 
-        row_frame(on, *hovering.read())
-            .on_pointer_enter(move |_| hovering.set(true))
-            .on_pointer_leave(move |_| hovering.set(false))
+        // Only the profile side toggles; the version picker is its own control
+        let profile = rect()
+            .horizontal()
+            .width(Size::flex(1.0))
+            .height(Size::fill())
+            .cross_align(Alignment::Center)
+            .content(Content::Flex)
+            .spacing(14.)
+            .cursor(CursorIcon::Pointer)
             .on_press(move |_| {
                 let mut guard = picks.write();
                 let map = guard.get_or_insert_with(ImportPicks::new);
@@ -1397,10 +1993,16 @@ impl Component for MatchRow {
                 Icon::new(IconType::ArrowRight)
                     .size(18.)
                     .color(colors::fg_secondary()),
-            )
+            );
+
+        row_frame(on, *hovering.read())
+            .height(Size::px(64.))
+            .on_pointer_enter(move |_| hovering.set(true))
+            .on_pointer_leave(move |_| hovering.set(false))
+            .child(profile)
             .child(
                 rect()
-                    .width(Size::px(260.))
+                    .width(Size::px(270.))
                     .padding(Gaps::new(0., 0., 0., 12.))
                     .child(target),
             )
@@ -1414,8 +2016,9 @@ fn extras_panel(
     items: &[ClusterBundles],
     current: &ImportPicks,
     picks: State<Option<ImportPicks>>,
+    parts: State<ImportParts>,
 ) -> Element {
-    let mut children: Vec<Element> = Vec::new();
+    let mut children: Vec<Element> = vec![parts_bar(parts, true)];
     for detection in sources {
         // Profiles already going into OneClient's versions are not repeated
         let rest: Vec<&ExternalInstance> = detection
@@ -1643,7 +2246,9 @@ fn version_art(version: &str, icon: Option<std::path::PathBuf>) -> DynamicArt {
         Some(parsed) => DynamicArt::for_version(parsed.major, parsed.key(), None),
         None => DynamicArt::fallback(),
     }
-    .cover(icon)
+    // The icon sits in the other launcher's folder, which the screenshot
+    // loader behind a plain cover refuses
+    .picked_cover(icon)
     .max_edge(ART_PREVIEW_EDGE)
 }
 
@@ -1832,6 +2437,7 @@ mod tests {
             root: PathBuf::from(launcher.id()),
             instances,
             problem: None,
+            settings: None,
         }
     }
 
@@ -1855,6 +2461,40 @@ mod tests {
             merge_target(&modded, &items).is_none(),
             "modded profiles stay whole"
         );
+    }
+
+    #[test]
+    fn the_player_can_send_a_profile_to_another_version() {
+        let items = vec![item(1, "1.8.9"), item(2, "1.21.10"), item(3, "1.21.11")];
+        let lunar = |v| instance(ExternalLauncher::Lunar, v, v, true);
+        let none = MergeTargets::new();
+
+        // No family match: the newest version not newer than the profile
+        let old = lunar("1.20.1");
+        assert_eq!(
+            chosen_target(&old, &items, &none).map(|c| c.cluster.id),
+            Some(1)
+        );
+        // Older than everything: the oldest version there is
+        assert_eq!(
+            chosen_target(&lunar("1.7.10"), &items, &none).map(|c| c.cluster.id),
+            Some(1)
+        );
+
+        let picked = MergeTargets::from([(import_key(&old), 2)]);
+        assert_eq!(
+            chosen_target(&old, &items, &picked).map(|c| c.cluster.id),
+            Some(2)
+        );
+        // A pick of a version that is gone falls back to the automatic one
+        let gone = MergeTargets::from([(import_key(&old), 99)]);
+        assert_eq!(
+            chosen_target(&old, &items, &gone).map(|c| c.cluster.id),
+            Some(1)
+        );
+
+        let modded = instance(ExternalLauncher::Prism, "p", "1.21.11", false);
+        assert!(chosen_target(&modded, &items, &picked).is_none());
     }
 
     #[test]
@@ -1905,11 +2545,22 @@ mod tests {
         let manual = default_picks(&sources, Some(ExternalLauncher::Lunar), false, &items, now);
         assert!(manual.values().all(|mode| *mode == ImportMode::Instance));
 
-        let planned = planned_imports(&sources, &picks, &items);
+        let planned = planned_imports(&sources, &picks, &items, &MergeTargets::new());
         assert!(
             planned.last().is_some_and(|(_, target)| target.is_some()),
             "merges run last"
         );
+    }
+
+    #[test]
+    fn every_launcher_has_its_logo() {
+        for launcher in ExternalLauncher::ALL {
+            assert!(
+                AppAssets::get_bytes(&logo_asset(*launcher)).is_some(),
+                "{} has no logo",
+                launcher.display_name()
+            );
+        }
     }
 
     #[test]

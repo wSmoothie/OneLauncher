@@ -195,6 +195,10 @@ pub enum ImportMode {
 
 pub type ImportPicks = HashMap<String, ImportMode>;
 
+/// The OneClient version the player sent a profile to instead of its
+/// automatic match: import key -> cluster id
+pub type MergeTargets = HashMap<String, i64>;
+
 #[derive(Clone)]
 pub struct OnboardingSelectionState {
     pub selected: State<HashSet<String>>,
@@ -214,6 +218,12 @@ pub struct OnboardingSelectionState {
     /// The launcher the player said they come from; `Some(None)`, starting
     /// fresh, until they pick one
     pub import_from: State<Option<Option<oneclient_core::ExternalLauncher>>>,
+    /// What comes along with every imported profile
+    pub import_parts: State<oneclient_core::ImportParts>,
+    /// Profiles the player sent to another OneClient version
+    pub merge_targets: State<MergeTargets>,
+    /// The client's settings profiles to bring, by name; `None` for all
+    pub settings_profiles: State<Option<Vec<String>>>,
     /// Installs the player pointed at by hand, on top of the ones found
     pub import_extra: State<Vec<oneclient_core::ExternalDetection>>,
     pub picks_location: State<bool>,

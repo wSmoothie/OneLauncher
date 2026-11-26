@@ -17,7 +17,8 @@ use crate::routes::Route;
 use crate::theme::theme_display_name;
 use crate::utils::{home_cluster, sort_clusters_for_home};
 use crate::view::onboarding::{
-    bundle_plan, matching_new_cluster_id, onboarding_sources, planned_imports, use_onboarding_flow,
+    bundle_plan, chosen_profiles, matching_new_cluster_id, onboarding_sources,
+    parts_left_behind, planned_imports, profiles_text, use_onboarding_flow,
 };
 
 mod view;
@@ -105,7 +106,8 @@ impl Component for OnboardingSummary {
             external_launchers(&imports_query),
             &selection.import_extra.read(),
         );
-        let planned = planned_imports(&import_sources, &import_picks, &items);
+        let merge_targets = selection.merge_targets.read().clone();
+        let planned = planned_imports(&import_sources, &import_picks, &items, &merge_targets);
         let import_rows: Vec<(String, String)> = planned
             .iter()
             .map(|(instance, target)| {
@@ -119,14 +121,83 @@ impl Component for OnboardingSummary {
                 (instance.name.clone(), destination)
             })
             .collect();
-        let import_jobs: Vec<ExternalImportJob> = planned
+        // A client whose profiles go into OneClient's versions brings its
+        // HUD layout and mod settings along with them
+        let mut settings_rows: Vec<(String, String)> = Vec::new();
+        let mut settings_notes: Vec<String> = Vec::new();
+        for detection in &import_sources {
+            let Some(settings) = &detection.settings else {
+                continue;
+            };
+            let poured = planned.iter().any(|(instance, target)| {
+                target.is_some() && instance.launcher == detection.launcher
+            });
+            if !poured {
+                continue;
+            }
+            let name = detection.launcher.display_name();
+            let chosen = chosen_profiles(settings, &selection.settings_profiles.read());
+            if chosen.is_empty() {
+                continue;
+            }
+            settings_rows.push((
+                tf("oneclient.onboarding.summary.imports.settings", &[&name]),
+                if chosen.len() == settings.profiles.len() {
+                    profiles_text(chosen.len())
+                } else {
+                    tf(
+                        "oneclient.onboarding.summary.imports.settings_some",
+                        &[&chosen.len(), &settings.profiles.len()],
+                    )
+                },
+            ));
+            if !settings.unmatched.is_empty() {
+                settings_notes.push(tf(
+                    "oneclient.onboarding.import.settings.unmatched",
+                    &[&name, &settings.unmatched.join(", ")],
+                ));
+            }
+        }
+        let mut import_rows = import_rows;
+        import_rows.extend(settings_rows);
+        let parts = *selection.import_parts.read();
+        let any_own = planned.iter().any(|(_, target)| target.is_none());
+        let behind = parts_left_behind(&parts, any_own);
+        if !planned.is_empty() && !behind.is_empty() {
+            import_rows.push((
+                t("oneclient.onboarding.summary.imports.left_behind").to_string(),
+                behind.join(", "),
+            ));
+        }
+        let picked_profiles = selection.settings_profiles.read().clone();
+        let mut import_jobs: Vec<ExternalImportJob> = planned
             .iter()
             .map(|(instance, target)| {
                 let mut job = ExternalImportJob::as_is((*instance).clone());
                 job.choices.into_cluster = target.map(|cb| cb.cluster.id);
+                job.choices.parts = parts;
+                job.choices.settings_profiles = picked_profiles.clone();
                 job
             })
             .collect();
+        // One profile per client carries its settings over: they are the
+        // client's, not the profile's, and OneClient's versions share one
+        // game folder. The last one goes last, after the worlds and options
+        let mut settled: Vec<(oneclient_core::ExternalLauncher, std::path::PathBuf)> = Vec::new();
+        for job in import_jobs.iter_mut().rev() {
+            let Some(dir) = job.instance.layout.settings_dir.clone() else {
+                continue;
+            };
+            if job.choices.into_cluster.is_none()
+                || settled
+                    .iter()
+                    .any(|(l, d)| *l == job.instance.launcher && *d == dir)
+            {
+                continue;
+            }
+            job.choices.client_settings = true;
+            settled.push((job.instance.launcher, dir));
+        }
 
         let finish_items = items.clone();
         let finish_versions = seen_versions(&items);
@@ -145,6 +216,7 @@ impl Component for OnboardingSummary {
                 account_name,
                 migration: migration_summary,
                 imports: import_rows,
+                import_notes: settings_notes,
                 ready,
                 finishing: *finishing.read(),
                 failure: failure.read().clone(),
