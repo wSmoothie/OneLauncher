@@ -36,7 +36,8 @@ use crate::routes::Route;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::{border_all_color, relative_since};
 use crate::view::onboarding::{
-    StageSlide, onboarding_dense, step_heading, use_onboarding_flow, use_step_direction,
+    StageSlide, onboarding_compact, onboarding_dense, step_heading, use_onboarding_flow,
+    use_step_direction,
 };
 
 /// Recently played client modpacks come along by default; older ones wait
@@ -434,15 +435,6 @@ impl Component for OnboardingImport {
             Route::OnboardingTerms {}
         };
 
-        let on_fresh: Option<Box<dyn FnMut()>> = (current_stage == Stage::Source).then(|| {
-            let mut fresh_from = from;
-            let mut fresh_picks = picks;
-            Box::new(move || {
-                fresh_from.set(Some(None));
-                fresh_picks.set(Some(ImportPicks::new()));
-                let _ = RouterContext::get().replace(Route::OnboardingLanguage {});
-            }) as Box<dyn FnMut()>
-        });
         let on_back = move || {
             stage_direction.set(Some(-1.));
             let at = *stage.peek();
@@ -528,7 +520,7 @@ impl Component for OnboardingImport {
                         ),
                     }),
             )
-            .child(import_nav(ready, on_back, on_next, on_fresh))
+            .child(import_nav(ready, on_back, on_next))
             .into_element()
     }
 }
@@ -717,11 +709,16 @@ fn source_grid(
         .into_element(),
     );
 
+    let mut fresh_from = from;
     rect()
         .vertical()
         .width(Size::fill())
         .spacing(GRID_GAP)
         .children(card_rows(cards))
+        .child(FreshChoice {
+            active: from.read().is_some_and(|f| f.is_none()),
+            on_press: (move |()| fresh_from.set(Some(None))).into(),
+        })
         .into_element()
 }
 
@@ -1111,6 +1108,126 @@ fn trailing_mark(trailing: Trailing) -> Element {
                     .color(colors::fg_secondary()),
             )
             .into_element(),
+    }
+}
+
+/// Not importing anything: under an "or" rule, a centred card in the same
+/// style as the launchers, so it is a real answer and clearly a separate one
+#[derive(PartialEq)]
+struct FreshChoice {
+    active: bool,
+    on_press: EventHandler<()>,
+}
+
+impl Component for FreshChoice {
+    fn render(&self) -> impl IntoElement {
+        let mut hovering = use_state(|| false);
+        let on_press = self.on_press.clone();
+        let hovered = *hovering.read();
+        let compact = onboarding_dense();
+        let (bg, border) = if self.active {
+            (colors::brand().with_a(36), colors::brand())
+        } else if hovered {
+            (
+                colors::component_bg_hover(),
+                colors::component_border_hover(),
+            )
+        } else {
+            (colors::component_bg(), colors::component_border())
+        };
+        let rule = || {
+            rect()
+                .width(Size::flex(1.))
+                .height(Size::px(1.))
+                .background(colors::component_border())
+                .into_element()
+        };
+
+        rect()
+            .vertical()
+            .width(Size::fill())
+            .spacing(if compact { 12. } else { 18. })
+            .padding(Gaps::new(if compact { 4. } else { 12. }, 0., 0., 0.))
+            .child(
+                rect()
+                    .horizontal()
+                    .width(Size::fill())
+                    .content(Content::Flex)
+                    .cross_align(Alignment::Center)
+                    .spacing(16.)
+                    .child(rule())
+                    .child(
+                        label()
+                            .text(t("oneclient.onboarding.import.source.or"))
+                            .font_size(text_size(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .color(colors::fg_secondary()),
+                    )
+                    .child(rule()),
+            )
+            .child(
+                rect()
+                    .horizontal()
+                    .width(Size::fill())
+                    .main_align(Alignment::Center)
+                    .child(
+                        rect()
+                            .horizontal()
+                            .width(if onboarding_compact() {
+                                Size::fill()
+                            } else {
+                                Size::percent(50.)
+                            })
+                            .height(Size::px(if compact { 64. } else { 80. }))
+                            .content(Content::Flex)
+                            .cross_align(Alignment::Center)
+                            .spacing(14.)
+                            .padding(Gaps::new_symmetric(0., 18.))
+                            .corner_radius(rounded(16.))
+                            .background(bg)
+                            .border(
+                                border_all_color(1.5, border).alignment(BorderAlignment::Inner),
+                            )
+                            .a11y_role(AccessibilityRole::RadioButton)
+                            .cursor(CursorIcon::Pointer)
+                            .on_pointer_enter(move |_| hovering.set(true))
+                            .on_pointer_leave(move |_| hovering.set(false))
+                            .on_press(move |_| on_press.call(()))
+                            .child(logo_tile(
+                                Icon::new(IconType::IconLogo)
+                                    .size(if compact { 18. } else { 22. })
+                                    .color(colors::fg_primary())
+                                    .into_element(),
+                                if compact { 40. } else { 48. },
+                            ))
+                            .child(
+                                rect()
+                                    .vertical()
+                                    .width(Size::flex(1.))
+                                    .spacing(3.)
+                                    .child(
+                                        label()
+                                            .text(t("oneclient.onboarding.import.source.fresh.title"))
+                                            .font_size(text_size(if compact { 14. } else { 17. }))
+                                            .font_weight(FontWeight::SEMI_BOLD)
+                                            .max_lines(1)
+                                            .color(colors::fg_primary()),
+                                    )
+                                    .child(
+                                        label()
+                                            .text(t(
+                                                "oneclient.onboarding.import.source.fresh.description",
+                                            ))
+                                            .font_size(text_size(if compact { 11. } else { 12. }))
+                                            .max_lines(1)
+                                            .text_overflow(TextOverflow::Ellipsis)
+                                            .width(Size::fill())
+                                            .color(colors::fg_secondary()),
+                                    ),
+                            )
+                            .child(radio_dot(self.active)),
+                    ),
+            )
     }
 }
 
@@ -2232,33 +2349,20 @@ fn details_line(instance: &ExternalInstance) -> String {
     parts.join("  ·  ")
 }
 
-/// Back and Next on the right; on the launcher picker, Start fresh on the
-/// left, the usual place to skip a setup step
 fn import_nav(
     next_enabled: bool,
     on_back: impl FnMut() + 'static,
     on_next: impl FnMut() + 'static,
-    on_fresh: Option<Box<dyn FnMut()>>,
 ) -> Element {
     let mut on_back = on_back;
     let mut on_next = on_next;
     rect()
         .horizontal()
         .width(Size::fill())
-        .content(Content::Flex)
+        .main_align(Alignment::End)
         .cross_align(Alignment::Center)
         .spacing(12.)
         .padding(Gaps::new(0., 40., 32., 40.))
-        .maybe_child(on_fresh.map(|mut on_fresh| {
-            Button::new()
-                .secondary()
-                .width(Size::px(150.))
-                .on_press(move |_| on_fresh())
-                .child(Icon::new(IconType::IconLogo).size(15.))
-                .text(t("oneclient.onboarding.import.source.fresh.title"))
-                .into_element()
-        }))
-        .child(rect().width(Size::flex(1.)))
         .child(
             Button::new()
                 .secondary()
