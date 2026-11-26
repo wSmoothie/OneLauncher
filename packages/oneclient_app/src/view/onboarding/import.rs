@@ -434,6 +434,15 @@ impl Component for OnboardingImport {
             Route::OnboardingTerms {}
         };
 
+        let on_fresh: Option<Box<dyn FnMut()>> = (current_stage == Stage::Source).then(|| {
+            let mut fresh_from = from;
+            let mut fresh_picks = picks;
+            Box::new(move || {
+                fresh_from.set(Some(None));
+                fresh_picks.set(Some(ImportPicks::new()));
+                let _ = RouterContext::get().replace(Route::OnboardingLanguage {});
+            }) as Box<dyn FnMut()>
+        });
         let on_back = move || {
             stage_direction.set(Some(-1.));
             let at = *stage.peek();
@@ -519,7 +528,7 @@ impl Component for OnboardingImport {
                         ),
                     }),
             )
-            .child(import_nav(ready, on_back, on_next))
+            .child(import_nav(ready, on_back, on_next, on_fresh))
             .into_element()
     }
 }
@@ -670,7 +679,7 @@ fn launcher_card(
 fn source_grid(
     sources: &[ExternalDetection],
     chosen: Option<ExternalLauncher>,
-    mut from: State<Option<Option<ExternalLauncher>>>,
+    from: State<Option<Option<ExternalLauncher>>>,
     mut stage: State<Stage>,
     mut stage_direction: State<Option<f32>>,
 ) -> Element {
@@ -708,17 +717,11 @@ fn source_grid(
         .into_element(),
     );
 
-    let fresh = FreshChoice {
-        active: from.read().is_some_and(|f| f.is_none()),
-        on_press: (move |()| from.set(Some(None))).into(),
-    };
-
     rect()
         .vertical()
         .width(Size::fill())
         .spacing(GRID_GAP)
         .children(card_rows(cards))
-        .child(fresh)
         .into_element()
 }
 
@@ -1108,81 +1111,6 @@ fn trailing_mark(trailing: Trailing) -> Element {
                     .color(colors::fg_secondary()),
             )
             .into_element(),
-    }
-}
-
-/// Not importing anything: a full-width card under the launchers, as much
-/// a real answer as any of them
-#[derive(PartialEq)]
-struct FreshChoice {
-    active: bool,
-    on_press: EventHandler<()>,
-}
-
-impl Component for FreshChoice {
-    fn render(&self) -> impl IntoElement {
-        let mut hovering = use_state(|| false);
-        let on_press = self.on_press.clone();
-        let hovered = *hovering.read();
-        let compact = onboarding_dense();
-        let (bg, border) = if self.active {
-            (colors::brand().with_a(36), colors::brand())
-        } else if hovered {
-            (
-                colors::component_bg_hover(),
-                colors::component_border_hover(),
-            )
-        } else {
-            (colors::component_bg(), colors::component_border())
-        };
-
-        rect()
-            .horizontal()
-            .width(Size::fill())
-            .height(Size::px(if compact { 68. } else { 84. }))
-            .content(Content::Flex)
-            .cross_align(Alignment::Center)
-            .spacing(16.)
-            .padding(Gaps::new_symmetric(0., 18.))
-            .corner_radius(rounded(16.))
-            .background(bg)
-            .border(border_all_color(1.5, border).alignment(BorderAlignment::Inner))
-            .a11y_role(AccessibilityRole::RadioButton)
-            .cursor(CursorIcon::Pointer)
-            .on_pointer_enter(move |_| hovering.set(true))
-            .on_pointer_leave(move |_| hovering.set(false))
-            .on_press(move |_| on_press.call(()))
-            .child(logo_tile(
-                Icon::new(IconType::IconLogo)
-                    .size(if compact { 18. } else { 24. })
-                    .color(colors::fg_primary())
-                    .into_element(),
-                if compact { 42. } else { 52. },
-            ))
-            .child(
-                rect()
-                    .vertical()
-                    .width(Size::flex(1.))
-                    .spacing(3.)
-                    .child(
-                        label()
-                            .text(t("oneclient.onboarding.import.source.fresh.title"))
-                            .font_size(text_size(if compact { 14. } else { 17. }))
-                            .font_weight(FontWeight::SEMI_BOLD)
-                            .max_lines(1)
-                            .color(colors::fg_primary()),
-                    )
-                    .child(
-                        label()
-                            .text(t("oneclient.onboarding.import.source.fresh.description"))
-                            .font_size(text_size(if compact { 11. } else { 12. }))
-                            .max_lines(1)
-                            .text_overflow(TextOverflow::Ellipsis)
-                            .width(Size::fill())
-                            .color(colors::fg_secondary()),
-                    ),
-            )
-            .child(radio_dot(self.active))
     }
 }
 
@@ -2304,20 +2232,33 @@ fn details_line(instance: &ExternalInstance) -> String {
     parts.join("  ·  ")
 }
 
+/// Back and Next on the right; on the launcher picker, Start fresh on the
+/// left, the usual place to skip a setup step
 fn import_nav(
     next_enabled: bool,
     on_back: impl FnMut() + 'static,
     on_next: impl FnMut() + 'static,
+    on_fresh: Option<Box<dyn FnMut()>>,
 ) -> Element {
     let mut on_back = on_back;
     let mut on_next = on_next;
     rect()
         .horizontal()
         .width(Size::fill())
-        .main_align(Alignment::End)
+        .content(Content::Flex)
         .cross_align(Alignment::Center)
         .spacing(12.)
         .padding(Gaps::new(0., 40., 32., 40.))
+        .maybe_child(on_fresh.map(|mut on_fresh| {
+            Button::new()
+                .secondary()
+                .width(Size::px(150.))
+                .on_press(move |_| on_fresh())
+                .child(Icon::new(IconType::IconLogo).size(15.))
+                .text(t("oneclient.onboarding.import.source.fresh.title"))
+                .into_element()
+        }))
+        .child(rect().width(Size::flex(1.)))
         .child(
             Button::new()
                 .secondary()
