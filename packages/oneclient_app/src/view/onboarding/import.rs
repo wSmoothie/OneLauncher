@@ -2837,14 +2837,15 @@ fn check_box(checked: bool) -> Element {
 }
 
 fn loader_text(instance: &ExternalInstance) -> String {
+    // Lunar runs Badlion and plain vanilla profiles too
+    let client = instance.hints.badge.unwrap_or(instance.launcher);
     match instance.loader {
         GameLoader::Vanilla
-            if instance.hints.client_profile
-                && instance.launcher != ExternalLauncher::MinecraftLauncher =>
+            if instance.hints.client_profile && client != ExternalLauncher::MinecraftLauncher =>
         {
             tf(
                 "oneclient.onboarding.import.client_features",
-                &[&instance.launcher.display_name()],
+                &[&client.display_name()],
             )
         }
         GameLoader::Vanilla => t("oneclient.onboarding.import.vanilla").to_string(),
