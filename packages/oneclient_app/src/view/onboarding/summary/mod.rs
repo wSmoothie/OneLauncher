@@ -17,8 +17,8 @@ use crate::routes::Route;
 use crate::theme::theme_display_name;
 use crate::utils::{home_cluster, sort_clusters_for_home};
 use crate::view::onboarding::{
-    bundle_plan, chosen_profiles, import_sources, matching_new_cluster_id, parts_left_behind,
-    planned_imports, profiles_text, use_onboarding_flow,
+    bundle_plan, chosen_profiles, matching_new_cluster_id, onboarding_sources,
+    parts_left_behind, planned_imports, profiles_text, use_onboarding_flow,
 };
 
 mod view;
@@ -102,7 +102,10 @@ impl Component for OnboardingSummary {
         });
 
         let import_picks = selection.imports.read().clone().unwrap_or_default();
-        let import_sources = import_sources(external_launchers(&imports_query).unwrap_or_default());
+        let import_sources = onboarding_sources(
+            external_launchers(&imports_query),
+            &selection.import_extra.read(),
+        );
         let merge_targets = selection.merge_targets.read().clone();
         let planned = planned_imports(&import_sources, &import_picks, &items, &merge_targets);
         let import_rows: Vec<(String, String)> = planned

@@ -224,6 +224,8 @@ pub struct OnboardingSelectionState {
     pub merge_targets: State<MergeTargets>,
     /// The client's settings profiles to bring, by name; `None` for all
     pub settings_profiles: State<Option<Vec<String>>>,
+    /// Installs the player pointed at by hand, on top of the ones found
+    pub import_extra: State<Vec<oneclient_core::ExternalDetection>>,
     pub picks_location: State<bool>,
     pub chrome_opacity: State<f32>,
 }

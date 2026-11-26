@@ -64,6 +64,19 @@ const LAUNCHER_PRIVATE: &[&str] = &[
     "launcher_*",
     "accounts.json",
     "accounts.local.json",
+    "accounts.dat",
+    "accounts.bin",
+    "account.txt",
+    "cmp.json",
+    "login_cache.dat",
+    ".auth_cache.json",
+    "TlauncherProfiles.json",
+    "tlauncher_profiles.json",
+    "launcher-tokens.json",
+    "tokens.json",
+    "user-accounts.json",
+    "authlib-injector-servers.json",
+    "hmcl.json",
     "backend-account-links.local.json",
     "cheatbreaker_accounts.json",
     "client-id.json",
@@ -1957,6 +1970,48 @@ mod tests {
         assert!(!parts.wants(ContentType::Shader));
         assert!(parts.wants(ContentType::DataPack));
         assert!(ImportParts::default().left_out().is_empty());
+    }
+
+    #[tokio::test]
+    async fn other_launchers_sign_ins_never_come_along() {
+        let tmp = polyio::tempdir().await.unwrap();
+        let root = tmp.dir_path();
+        let game = root.join("game");
+        for file in [
+            "options.txt",
+            "saves/World/level.dat",
+            "TlauncherProfiles.json",
+            "tlauncher_profiles.json",
+            "account.txt",
+            "accounts.dat",
+            "launcher_profile.dat",
+            ".auth_cache.json",
+            "launcher-tokens.json",
+            "hmcl.json",
+            "labymod-neo/tokens.json",
+            "BLClient-Mod-Profiles/a.json",
+        ] {
+            touch(game.join(file)).await;
+        }
+        let mut instance = ExternalInstance::blank(
+            super::super::ExternalLauncher::TLauncher,
+            "v",
+            "v",
+            game,
+            "1.21.4",
+        );
+        instance.layout.exclude = vec!["labymod-neo".into(), "BLClient-*".into()];
+        let dest = root.join("dest");
+
+        let mut skipped = Vec::new();
+        copy_game(&instance, &dest, None, &[], false, &mut skipped).await;
+
+        let mut copied: Vec<String> = std::fs::read_dir(&dest)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        copied.sort();
+        assert_eq!(copied, ["options.txt", "saves"]);
     }
 
     #[tokio::test]

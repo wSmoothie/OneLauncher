@@ -215,16 +215,16 @@ async fn inherits_from(root: &Path, version_id: &str) -> Option<String> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct ParsedVersion {
-    mc_version: String,
-    loader: GameLoader,
-    loader_version: Option<String>,
+pub(super) struct ParsedVersion {
+    pub mc_version: String,
+    pub loader: GameLoader,
+    pub loader_version: Option<String>,
 }
 
 /// Loader installers name the version they add after the loader; the
 /// version's own json (`inheritsFrom`) is the surest source of the game
 /// version when it is there
-fn parse_version_id(id: &str, inherits: Option<&str>) -> ParsedVersion {
+pub(super) fn parse_version_id(id: &str, inherits: Option<&str>) -> ParsedVersion {
     let lower = id.to_ascii_lowercase();
     let plain = |mc: &str, loader: GameLoader, version: Option<&str>| ParsedVersion {
         mc_version: inherits.unwrap_or(mc).to_string(),
@@ -285,7 +285,7 @@ fn neoforge_mc_version(version: &str) -> String {
 }
 
 /// `-Xmx4G`, `-Xmx4096M` and `-Xmx4096m` in megabytes
-fn max_memory_mb(args: &str) -> Option<u32> {
+pub(super) fn max_memory_mb(args: &str) -> Option<u32> {
     let value = args
         .split_whitespace()
         .find_map(|arg| arg.strip_prefix("-Xmx"))?;

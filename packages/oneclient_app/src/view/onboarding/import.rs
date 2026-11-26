@@ -1,5 +1,6 @@
-//! Bring profiles over from the launchers already on this PC (Lunar Client,
-//! Dawn, the Modrinth App, Prism, the Minecraft Launcher)
+//! Bring profiles over from the launchers already on this PC: Lunar Client,
+//! Dawn, the Modrinth App, Prism and the Minecraft Launcher up front, every
+//! other supported launcher on the "Find your launcher" page
 //!
 //! Three short screens on one route:
 //! 1. where the player is coming from,
@@ -18,6 +19,7 @@ use freya::router::RouterContext;
 use oneclient_common::domain::GameLoader;
 use oneclient_core::{
     ClientSettingsSummary, ExternalDetection, ExternalInstance, ExternalLauncher, ImportParts,
+    detect_external_folder, same_external_folder,
 };
 
 use crate::AppAssets;
@@ -25,15 +27,17 @@ use crate::components::{
     ART_PREVIEW_EDGE, Button, Dropdown, DynamicArt, Icon, IconType, ScrollArea,
 };
 use crate::hooks::{
-    ClusterBundles, ImportMode, ImportPicks, MergeTargets, external_launchers,
-    onboarding_bundles_items, use_external_launchers, use_onboarding_bundles,
+    Actions, ClusterBundles, ImportMode, ImportPicks, MergeTargets, external_launchers,
+    onboarding_bundles_items, use_dispatch, use_external_launchers, use_onboarding_bundles,
     use_onboarding_selection,
 };
 use crate::i18n::{t, tf};
 use crate::routes::Route;
 use crate::theme::{colors, rounded, text_size};
-use crate::ui::{border_all_color, fixed_grid, relative_since};
-use crate::view::onboarding::{onboarding_slide, step_heading, use_onboarding_flow};
+use crate::ui::{border_all_color, relative_since};
+use crate::view::onboarding::{
+    onboarding_dense, onboarding_slide, step_heading, use_onboarding_flow,
+};
 
 /// Recently played client modpacks come along by default; older ones wait
 /// to be asked for
@@ -43,9 +47,15 @@ const RECENT_SECS: i64 = 30 * 86_400;
 /// keystrokes, toggle sprint) players coming from Lunar or Dawn expect
 const CLIENT_CATEGORY: &str = "PvP";
 
-const SOURCE_COLUMNS: usize = 3;
-const SOURCE_CARD_H: f32 = 132.;
 const GRID_GAP: f32 = 12.;
+const SUPPORTED_TILE_H: f32 = 36.;
+const SUPPORTED_GAP: f32 = 6.;
+const SUPPORTED_PAD: f32 = 10.;
+const SUPPORTED_HEADER_H: f32 = 34.;
+const SUPPORTED_TOP: f32 = 8.;
+/// What a picker page spends outside its body: the onboarding bar, the
+/// frame's padding, the heading and the Back/Next bar
+const PAGE_CHROME_H: f32 = 310.;
 
 pub(crate) fn import_key(instance: &ExternalInstance) -> String {
     format!(
@@ -56,16 +66,39 @@ pub(crate) fn import_key(instance: &ExternalInstance) -> String {
     )
 }
 
-/// The order players are offered launchers in
+/// The order players are offered launchers in: the featured ones, then
+/// the rest by how many players use them
 fn launcher_rank(launcher: ExternalLauncher) -> u8 {
     match launcher {
         ExternalLauncher::Lunar => 0,
         ExternalLauncher::Dawn => 1,
         ExternalLauncher::ModrinthApp => 2,
         ExternalLauncher::Prism => 3,
-        ExternalLauncher::PolyMc => 4,
-        ExternalLauncher::MultiMc => 5,
-        ExternalLauncher::MinecraftLauncher => 6,
+        ExternalLauncher::MinecraftLauncher => 4,
+        ExternalLauncher::CurseForge => 5,
+        ExternalLauncher::Badlion => 6,
+        ExternalLauncher::Feather => 7,
+        ExternalLauncher::LabyMod => 8,
+        ExternalLauncher::TLauncher => 9,
+        ExternalLauncher::AtLauncher => 10,
+        ExternalLauncher::GdLauncher => 11,
+        ExternalLauncher::FtbApp => 12,
+        ExternalLauncher::SkLauncher => 13,
+        ExternalLauncher::Technic => 14,
+        ExternalLauncher::Hmcl => 15,
+        ExternalLauncher::Pcl => 16,
+        ExternalLauncher::Xmcl => 17,
+        ExternalLauncher::LegacyLauncher => 18,
+        ExternalLauncher::NoRisk => 19,
+        ExternalLauncher::MultiMc => 20,
+        ExternalLauncher::PolyMc => 21,
+        ExternalLauncher::GdLauncherLegacy => 22,
+        ExternalLauncher::BakaXl => 23,
+        ExternalLauncher::Salwyrr => 24,
+        ExternalLauncher::PvpLounge => 25,
+        ExternalLauncher::Crystal => 26,
+        ExternalLauncher::Polymerium => 27,
+        ExternalLauncher::Pojav => 28,
     }
 }
 
@@ -83,6 +116,24 @@ pub(crate) fn import_sources(found: Vec<ExternalDetection>) -> Vec<ExternalDetec
     }
     found.sort_by_key(|d| launcher_rank(d.launcher));
     found
+}
+
+/// What the step lists: the installs found on this PC plus any the player
+/// pointed at by hand, each install once
+pub(crate) fn onboarding_sources(
+    found: Option<Vec<ExternalDetection>>,
+    extra: &[ExternalDetection],
+) -> Vec<ExternalDetection> {
+    let mut all = found.unwrap_or_default();
+    for added in extra {
+        if !all
+            .iter()
+            .any(|d| same_external_folder(&d.root, &added.root))
+        {
+            all.push(added.clone());
+        }
+    }
+    import_sources(all)
 }
 
 fn version_parts(version: &str) -> Vec<u32> {
@@ -192,23 +243,17 @@ pub(crate) fn matched_profiles<'a>(
 }
 
 /// Whether a profile comes along as its own instance unless the player
-/// says otherwise: everything from Prism and the Modrinth App (their
-/// instances are what people keep there), and the modpacks and modded
-/// profiles of clients that were played lately
+/// says otherwise: everything from Prism, the Modrinth App and the other
+/// instance launchers (their instances are what people keep there), and
+/// the modpacks and modded profiles of clients that were played lately
 fn extra_by_default(instance: &ExternalInstance, now: i64) -> bool {
     if instance.unsupported_loader.is_some() {
         return false;
     }
-    match instance.launcher {
-        ExternalLauncher::Prism
-        | ExternalLauncher::PolyMc
-        | ExternalLauncher::MultiMc
-        | ExternalLauncher::ModrinthApp => true,
-        _ => {
-            !instance.hints.client_profile
-                && now - instance.hints.last_played.unwrap_or(0) <= RECENT_SECS
-        }
+    if instance.launcher.keeps_instances() {
+        return true;
     }
+    !instance.hints.client_profile && now - instance.hints.last_played.unwrap_or(0) <= RECENT_SECS
 }
 
 /// Everything the step starts with once the player says where they come
@@ -269,6 +314,8 @@ fn now_secs() -> i64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stage {
     Source,
+    /// "Don't see your launcher?": the less common launchers and a folder picker
+    More,
     Match,
     Extras,
 }
@@ -291,9 +338,14 @@ impl Component for OnboardingImport {
         let mut stage = use_state(|| Stage::Source);
         let apply = use_state(|| true);
 
-        let sources = import_sources(external_launchers(&query).unwrap_or_default());
+        let extra = selection.import_extra;
+        let dispatch = use_dispatch();
+        let sources = onboarding_sources(external_launchers(&query), &extra.read());
         let items = onboarding_bundles_items(&bundles_query).unwrap_or_default();
-        let ready = !items.is_empty() && external_launchers(&query).is_some();
+        // Starting fresh needs nothing loaded; matching profiles needs
+        // OneClient's versions to match them to
+        let fresh_picked = from.read().is_some_and(|f| f.is_none());
+        let ready = external_launchers(&query).is_some() && (fresh_picked || !items.is_empty());
 
         // Until the player answers, the launcher played most recently is
         // the suggested answer
@@ -336,11 +388,17 @@ impl Component for OnboardingImport {
             }
         };
 
-        let (title, subtitle, body): (String, String, Element) = match *stage.read() {
+        let current_stage = *stage.read();
+        let (title, subtitle, body): (String, String, Element) = match current_stage {
             Stage::Source => (
                 t("oneclient.onboarding.import.source.title").to_string(),
                 t("oneclient.onboarding.import.source.subtitle").to_string(),
-                source_grid(&sources, chosen, from),
+                source_grid(&sources, chosen, from, stage),
+            ),
+            Stage::More => (
+                t("oneclient.onboarding.import.more.title").to_string(),
+                t("oneclient.onboarding.import.more.subtitle").to_string(),
+                more_page(&sources, chosen, from, extra, dispatch.clone()),
             ),
             Stage::Match => {
                 let name = chosen.map(|l| l.display_name()).unwrap_or_default();
@@ -382,7 +440,7 @@ impl Component for OnboardingImport {
             (0, s) => tf("oneclient.onboarding.import.tally.separate", &[&s]),
             (m, s) => tf("oneclient.onboarding.import.tally.both", &[&m, &s]),
         };
-        let show_tally = *stage.read() != Stage::Source;
+        let show_tally = matches!(current_stage, Stage::Match | Stage::Extras);
 
         let any_client_picked = planned
             .iter()
@@ -399,9 +457,18 @@ impl Component for OnboardingImport {
                 Stage::Source => {
                     let _ = RouterContext::get().replace(leave_back.clone());
                 }
-                Stage::Match => stage.set(Stage::Source),
-                Stage::Extras if matchable => stage.set(Stage::Match),
-                Stage::Extras => stage.set(Stage::Source),
+                Stage::More => stage.set(Stage::Source),
+                Stage::Match | Stage::Extras if at == Stage::Extras && matchable => {
+                    stage.set(Stage::Match);
+                }
+                // Back to the page the launcher was picked on
+                Stage::Match | Stage::Extras => {
+                    stage.set(if chosen.is_some_and(|l| !is_featured(l)) {
+                        Stage::More
+                    } else {
+                        Stage::Source
+                    });
+                }
             }
         };
         let on_next = {
@@ -409,7 +476,7 @@ impl Component for OnboardingImport {
             move || {
                 let at = *stage.peek();
                 match at {
-                    Stage::Source => {
+                    Stage::Source | Stage::More => {
                         let main = from.peek().flatten();
                         reset(main, *apply.peek());
                         match main {
@@ -447,65 +514,38 @@ impl Component for OnboardingImport {
             .width(Size::fill())
             .height(Size::fill())
             .content(Content::Flex)
-            .child(onboarding_slide(
-                rect()
-                    .key(format!("{:?}", *stage.read()))
-                    .vertical()
-                    .width(Size::fill())
-                    .height(Size::fill())
-                    .content(Content::Flex)
-                    .padding(Gaps::new(40., 80., 12., 80.))
-                    .spacing(20.)
-                    .child(step_heading(&title, &subtitle))
-                    .child(
-                        rect()
-                            .vertical()
-                            .width(Size::fill())
-                            .height(Size::flex(1.0))
-                            .child(body),
-                    )
-                    .maybe_child(show_tally.then(|| {
-                        rect()
-                            .horizontal()
-                            .width(Size::fill())
-                            .cross_align(Alignment::Center)
-                            .spacing(8.)
-                            .child(
-                                Icon::new(IconType::InfoCircle)
-                                    .size(14.)
-                                    .color(colors::fg_secondary()),
-                            )
-                            .child(
-                                label()
-                                    .text(tally)
-                                    .font_size(text_size(12.))
-                                    .color(colors::fg_secondary()),
-                            )
-                            .into_element()
-                    })),
-            ))
+            .child(onboarding_slide(stage_frame(
+                format!("{:?}", current_stage),
+                &title,
+                &subtitle,
+                body,
+                show_tally.then_some(tally),
+                matches!(current_stage, Stage::Source | Stage::More),
+                current_stage != Stage::More || more_page_fits(&sources),
+            )))
             .child(import_nav(ready, on_back, on_next))
             .into_element()
     }
 }
 
-/// The launcher's own logo, bundled for the ones that ship a raster icon
+/// Where the launcher's own logo is bundled
+fn logo_asset(launcher: ExternalLauncher) -> String {
+    match launcher {
+        ExternalLauncher::MinecraftLauncher => "launchers/minecraft.png".to_string(),
+        other => format!("launchers/{}.png", other.id()),
+    }
+}
+
+/// The launcher's own logo
 fn launcher_logo(launcher: ExternalLauncher, size: f32) -> Element {
-    let asset = match launcher {
-        ExternalLauncher::Lunar => Some("launchers/lunar.png"),
-        ExternalLauncher::Dawn => Some("launchers/dawn.png"),
-        ExternalLauncher::Prism => Some("launchers/prism.png"),
-        ExternalLauncher::MinecraftLauncher => Some("launchers/minecraft.png"),
-        _ => None,
-    };
-    let bytes = asset.and_then(AppAssets::get_bytes);
-    match (asset, bytes) {
-        (Some(asset), Some(bytes)) => ImageViewer::new((asset.to_string(), bytes))
+    let asset = logo_asset(launcher);
+    match AppAssets::get_bytes(&asset) {
+        Some(bytes) => ImageViewer::new((asset, bytes))
             .width(Size::px(size))
             .height(Size::px(size))
             .aspect_ratio(AspectRatio::Min)
             .into_element(),
-        _ => {
+        None => {
             let icon = match launcher {
                 ExternalLauncher::ModrinthApp => IconType::Modrinth,
                 _ => IconType::Cube01,
@@ -538,118 +578,781 @@ pub(crate) fn profiles_text(n: usize) -> String {
 
 // ---------------------------------------------------------------- screen 1
 
-fn source_grid(
-    sources: &[ExternalDetection],
-    chosen: Option<ExternalLauncher>,
-    from: State<Option<Option<ExternalLauncher>>>,
-) -> Element {
-    let mut cards: Vec<Element> = sources
+/// The launchers most players come from; everything else waits on the
+/// "Don't see your launcher?" page
+pub(crate) fn is_featured(launcher: ExternalLauncher) -> bool {
+    matches!(
+        launcher,
+        ExternalLauncher::Lunar
+            | ExternalLauncher::Dawn
+            | ExternalLauncher::ModrinthApp
+            | ExternalLauncher::Prism
+            | ExternalLauncher::MinecraftLauncher
+    )
+}
+
+fn newest_of(detection: &ExternalDetection) -> Option<i64> {
+    detection
+        .instances
         .iter()
-        .map(|detection| {
-            let launcher = detection.launcher;
-            let newest = detection
-                .instances
-                .iter()
-                .filter_map(|i| i.hints.last_played)
-                .max();
-            let mut meta = profiles_text(detection.instances.len());
-            if let Some(played) = played_ago(newest) {
-                meta = format!("{meta}  ·  {played}");
-            }
-            let mut from = from;
-            source_card(
-                launcher_logo(launcher, 44.),
-                launcher.display_name().to_string(),
-                meta,
-                chosen == Some(launcher),
-                move |()| from.set(Some(Some(launcher))),
-            )
-        })
-        .collect();
+        .filter_map(|i| i.hints.last_played)
+        .max()
+}
 
-    let mut fresh = from;
-    cards.push(source_card(
-        rect()
-            .center()
-            .width(Size::px(44.))
-            .height(Size::px(44.))
-            .corner_radius(rounded(10.))
-            .background(colors::component_bg())
-            .child(
-                Icon::new(IconType::IconLogo)
-                    .size(24.)
-                    .color(colors::fg_primary()),
-            )
-            .into_element(),
-        t("oneclient.onboarding.import.source.fresh.title").to_string(),
-        t("oneclient.onboarding.import.source.fresh.description").to_string(),
-        from.read().is_some_and(|f| f.is_none()),
-        move |()| fresh.set(Some(None)),
-    ));
+/// Wide windows keep the step in a comfortable column instead of
+/// stretching cards across the screen
+const STAGE_MAX_WIDTH: f32 = 1080.;
 
-    ScrollArea::new()
+/// Three across, two on narrow windows so launcher names fit
+fn columns() -> usize {
+    let width = Platform::get().current_window().root_size.read().width;
+    if width < 1000. { 2 } else { 3 }
+}
+
+fn card_height() -> f32 {
+    if onboarding_dense() { 76. } else { 152. }
+}
+
+/// Cards in rows of three; a shorter last row sits in the middle
+fn card_rows(cards: Vec<Element>) -> Vec<Element> {
+    let height = card_height();
+    let per_row = columns();
+    let mut rows: Vec<Element> = Vec::new();
+    let mut cards = cards.into_iter().peekable();
+    while cards.peek().is_some() {
+        let row: Vec<Element> = cards.by_ref().take(per_row).collect();
+        let gap = (per_row - row.len()) as f32 / 2.;
+        let mut line = rect()
+            .horizontal()
+            .width(Size::fill())
+            .height(Size::px(height))
+            .content(Content::Flex)
+            .spacing(GRID_GAP);
+        if gap > 0. {
+            line = line.child(rect().width(Size::flex(gap)));
+        }
+        for card in row {
+            line = line.child(
+                rect()
+                    .width(Size::flex(1.))
+                    .height(Size::fill())
+                    .child(card),
+            );
+        }
+        if gap > 0. {
+            line = line.child(rect().width(Size::flex(gap)));
+        }
+        rows.push(line.into_element());
+    }
+    rows
+}
+
+/// One card wide, centred under the grid
+fn middle_column(child: Element) -> Element {
+    let side = (columns() as f32 - 1.) / 2.;
+    rect()
+        .horizontal()
         .width(Size::fill())
-        .height(Size::fill())
-        .child(fixed_grid(cards, SOURCE_COLUMNS, SOURCE_CARD_H, GRID_GAP))
+        .content(Content::Flex)
+        .spacing(GRID_GAP)
+        .child(rect().width(Size::flex(side)))
+        .child(rect().width(Size::flex(1.)).child(child))
+        .child(rect().width(Size::flex(side)))
         .into_element()
 }
 
-fn source_card(
-    logo: Element,
-    title: String,
-    meta: String,
-    active: bool,
-    on_press: impl FnMut(()) + 'static,
+fn launcher_card(
+    detection: &ExternalDetection,
+    chosen: Option<ExternalLauncher>,
+    latest: Option<ExternalLauncher>,
+    mut from: State<Option<Option<ExternalLauncher>>>,
 ) -> Element {
-    let mut on_press = on_press;
-    let (bg, border) = if active {
-        (colors::brand().with_a(36), colors::brand())
-    } else {
-        (colors::component_bg(), colors::component_border())
+    let launcher = detection.launcher;
+    let mut meta = profiles_text(detection.instances.len());
+    if let Some(played) = played_ago(newest_of(detection)) {
+        meta = format!("{meta}  ·  {played}");
+    }
+    PickCard {
+        logo: PickLogo::Launcher(launcher),
+        title: launcher.display_name().to_string(),
+        meta,
+        trailing: Trailing::Radio(chosen == Some(launcher)),
+        badge: (latest == Some(launcher))
+            .then(|| t("oneclient.onboarding.import.source.recent").to_string()),
+        ghost: false,
+        on_press: (move |()| from.set(Some(Some(launcher)))).into(),
+    }
+    .into_element()
+}
+
+fn source_grid(
+    sources: &[ExternalDetection],
+    chosen: Option<ExternalLauncher>,
+    mut from: State<Option<Option<ExternalLauncher>>>,
+    mut stage: State<Stage>,
+) -> Element {
+    let featured: Vec<&ExternalDetection> =
+        sources.iter().filter(|d| is_featured(d.launcher)).collect();
+    let latest = sources
+        .iter()
+        .filter_map(|d| newest_of(d).map(|at| (at, d.launcher)))
+        .max_by_key(|(at, _)| *at)
+        .map(|(_, launcher)| launcher);
+    let others = sources.len() - featured.len();
+
+    let mut cards: Vec<Element> = featured
+        .iter()
+        .map(|d| launcher_card(d, chosen, latest, from))
+        .collect();
+    cards.push(
+        PickCard {
+            logo: PickLogo::Icon(IconType::SearchMd),
+            title: t("oneclient.onboarding.import.source.other.title").to_string(),
+            meta: if others == 0 {
+                t("oneclient.onboarding.import.source.other.description").to_string()
+            } else {
+                tf("oneclient.onboarding.import.source.other.found", &[&others])
+            },
+            trailing: Trailing::Chevron,
+            badge: None,
+            ghost: true,
+            on_press: (move |()| stage.set(Stage::More)).into(),
+        }
+        .into_element(),
+    );
+
+    let fresh = SlimOption {
+        icon: IconType::IconLogo,
+        title: t("oneclient.onboarding.import.source.fresh.title").to_string(),
+        description: t("oneclient.onboarding.import.source.fresh.description").to_string(),
+        trailing: Trailing::Radio(from.read().is_some_and(|f| f.is_none())),
+        on_press: (move |()| from.set(Some(None))).into(),
     };
+
     rect()
         .vertical()
         .width(Size::fill())
-        .height(Size::fill())
-        .padding(Gaps::new_all(18.))
-        .spacing(12.)
-        .corner_radius(rounded(14.))
-        .background(bg)
-        .border(border_all_color(1.5, border).alignment(BorderAlignment::Inner))
-        .a11y_role(AccessibilityRole::RadioButton)
-        .cursor(CursorIcon::Pointer)
-        .on_press(move |_| on_press(()))
+        .spacing(GRID_GAP)
+        .children(card_rows(cards))
         .child(
             rect()
+                .width(Size::fill())
+                .padding(Gaps::new(8., 0., 0., 0.))
+                .child(middle_column(fresh.into_element())),
+        )
+        .into_element()
+}
+
+fn more_page(
+    sources: &[ExternalDetection],
+    chosen: Option<ExternalLauncher>,
+    from: State<Option<Option<ExternalLauncher>>>,
+    extra: State<Vec<ExternalDetection>>,
+    dispatch: Actions,
+) -> Element {
+    let listed: Vec<std::path::PathBuf> = sources.iter().map(|d| d.root.clone()).collect();
+    let mut cards: Vec<Element> = sources
+        .iter()
+        .filter(|d| !is_featured(d.launcher))
+        .map(|d| launcher_card(d, chosen, None, from))
+        .collect();
+    let pick_folder: EventHandler<()> = (move |()| {
+        pick_launcher_folder(dispatch.clone(), extra, from, listed.clone());
+    })
+    .into();
+    cards.push(
+        PickCard {
+            logo: PickLogo::Icon(IconType::Folder),
+            title: t("oneclient.onboarding.import.more.folder.title").to_string(),
+            meta: t("oneclient.onboarding.import.more.folder.description").to_string(),
+            trailing: Trailing::Chevron,
+            badge: None,
+            ghost: true,
+            on_press: pick_folder.clone(),
+        }
+        .into_element(),
+    );
+
+    rect()
+        .vertical()
+        .width(Size::fill())
+        .spacing(GRID_GAP)
+        .children(card_rows(cards))
+        .maybe_child(supported_section(sources, pick_folder).map(|section| {
+            rect()
+                .width(Size::fill())
+                .padding(Gaps::new(SUPPORTED_TOP, 0., 0., 0.))
+                .child(section)
+                .into_element()
+        }))
+        .into_element()
+}
+
+/// The launchers OneClient reads that were not found on this PC
+fn missing_launchers(sources: &[ExternalDetection]) -> Vec<ExternalLauncher> {
+    let mut missing: Vec<ExternalLauncher> = ExternalLauncher::ALL
+        .iter()
+        .copied()
+        .filter(|l| !is_featured(*l) && !sources.iter().any(|d| d.launcher == *l))
+        .collect();
+    missing.sort_by_key(|l| launcher_rank(*l));
+    missing
+}
+
+/// Five across, three on narrow windows so launcher names fit
+fn supported_columns() -> usize {
+    if columns() < 3 { 3 } else { 5 }
+}
+
+/// Whether the "Find your launcher" page fits the window without
+/// scrolling: the found cards, the folder card and the supported grid
+fn more_page_fits(sources: &[ExternalDetection]) -> bool {
+    let found = sources.iter().filter(|d| !is_featured(d.launcher)).count() + 1;
+    let card_rows = found.div_ceil(columns()) as f32;
+    let tile_rows = missing_launchers(sources)
+        .len()
+        .div_ceil(supported_columns()) as f32;
+    let body = card_rows * (card_height() + GRID_GAP)
+        + SUPPORTED_TOP
+        + SUPPORTED_HEADER_H
+        + tile_rows * (SUPPORTED_TILE_H + SUPPORTED_GAP)
+        + SUPPORTED_PAD * 2.;
+    let window = Platform::get().current_window().root_size.read().height;
+    body + PAGE_CHROME_H <= window
+}
+
+/// The supported launchers that were not found, so a player can see theirs
+/// is supported before pointing at its folder. Grouped in one quiet panel
+/// under the cards; pressing one opens the folder picker
+fn supported_section(sources: &[ExternalDetection], on_pick: EventHandler<()>) -> Option<Element> {
+    let missing = missing_launchers(sources);
+    if missing.is_empty() {
+        return None;
+    }
+
+    let per_row = supported_columns();
+    let rows: Vec<Element> = missing
+        .chunks(per_row)
+        .map(|chunk| {
+            let mut line = rect()
                 .horizontal()
                 .width(Size::fill())
+                .height(Size::px(SUPPORTED_TILE_H))
                 .content(Content::Flex)
-                .child(rect().width(Size::flex(1.0)).child(logo))
-                .child(radio_dot(active)),
-        )
-        .child(
+                .spacing(SUPPORTED_GAP);
+            for launcher in chunk {
+                line = line.child(rect().width(Size::flex(1.)).height(Size::fill()).child(
+                    SupportedTile {
+                        launcher: *launcher,
+                        on_press: on_pick.clone(),
+                    },
+                ));
+            }
+            // A short last row keeps the columns of the rows above
+            for _ in chunk.len()..per_row {
+                line = line.child(rect().width(Size::flex(1.)));
+            }
+            line.into_element()
+        })
+        .collect();
+
+    Some(
+        rect()
+            .vertical()
+            .width(Size::fill())
+            .spacing(SUPPORTED_GAP)
+            .padding(Gaps::new_all(SUPPORTED_PAD))
+            .corner_radius(rounded(16.))
+            .background(colors::page_elevated().with_a(140))
+            .border(
+                border_all_color(1., colors::component_border()).alignment(BorderAlignment::Inner),
+            )
+            .child(
+                rect()
+                    .horizontal()
+                    .width(Size::fill())
+                    .height(Size::px(SUPPORTED_HEADER_H - SUPPORTED_GAP))
+                    .content(Content::Flex)
+                    .cross_align(Alignment::Center)
+                    .spacing(8.)
+                    .padding(Gaps::new_symmetric(0., 6.))
+                    .child(
+                        label()
+                            .text(t("oneclient.onboarding.import.more.supported.title"))
+                            .font_size(text_size(13.))
+                            .font_weight(FontWeight::SEMI_BOLD)
+                            .color(colors::fg_primary()),
+                    )
+                    .child(
+                        label()
+                            .text(t("oneclient.onboarding.import.more.supported.description"))
+                            .font_size(text_size(12.))
+                            .max_lines(1)
+                            .text_overflow(TextOverflow::Ellipsis)
+                            .width(Size::flex(1.))
+                            .color(colors::fg_secondary()),
+                    ),
+            )
+            .children(rows)
+            .into_element(),
+    )
+}
+
+/// A supported launcher that was not found: dimmed until pointed at
+#[derive(PartialEq)]
+struct SupportedTile {
+    launcher: ExternalLauncher,
+    on_press: EventHandler<()>,
+}
+
+impl Component for SupportedTile {
+    fn render(&self) -> impl IntoElement {
+        let mut hovering = use_state(|| false);
+        let on_press = self.on_press.clone();
+        let hovered = *hovering.read();
+
+        rect()
+            .horizontal()
+            .width(Size::fill())
+            .height(Size::fill())
+            .content(Content::Flex)
+            .cross_align(Alignment::Center)
+            .spacing(10.)
+            .padding(Gaps::new_symmetric(0., 6.))
+            .corner_radius(rounded(10.))
+            .background(if hovered {
+                colors::component_bg_hover()
+            } else {
+                Color::TRANSPARENT
+            })
+            .a11y_role(AccessibilityRole::Button)
+            .cursor(CursorIcon::Pointer)
+            .on_pointer_enter(move |_| hovering.set(true))
+            .on_pointer_leave(move |_| hovering.set(false))
+            .on_press(move |_| on_press.call(()))
+            .child(
+                rect()
+                    .opacity(match (hovered, colors::is_light()) {
+                        (true, _) => 1.,
+                        (false, true) => 0.7,
+                        (false, false) => 0.55,
+                    })
+                    .child(logo_tile(launcher_logo(self.launcher, 18.), 28.)),
+            )
+            .child(
+                label()
+                    .text(self.launcher.display_name())
+                    .font_size(text_size(13.))
+                    .max_lines(1)
+                    .text_overflow(TextOverflow::Ellipsis)
+                    .width(Size::flex(1.))
+                    .color(if hovered {
+                        colors::fg_primary()
+                    } else {
+                        colors::fg_secondary()
+                    }),
+            )
+    }
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum PickLogo {
+    Launcher(ExternalLauncher),
+    Icon(IconType),
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Trailing {
+    Chevron,
+    Radio(bool),
+}
+
+/// One choice on the "where are you coming from" pages
+#[derive(PartialEq)]
+struct PickCard {
+    logo: PickLogo,
+    title: String,
+    meta: String,
+    trailing: Trailing,
+    badge: Option<String>,
+    /// A way onward rather than a launcher: drawn quieter
+    ghost: bool,
+    on_press: EventHandler<()>,
+}
+
+impl Component for PickCard {
+    fn render(&self) -> impl IntoElement {
+        let mut hovering = use_state(|| false);
+        let on_press = self.on_press.clone();
+        let hovered = *hovering.read();
+        let active = self.trailing == Trailing::Radio(true);
+        let (bg, border) = if active {
+            (colors::brand().with_a(36), colors::brand())
+        } else if hovered {
+            (
+                colors::component_bg_hover(),
+                colors::component_border_hover(),
+            )
+        } else if self.ghost {
+            (Color::TRANSPARENT, colors::component_border())
+        } else {
+            (colors::component_bg(), colors::component_border())
+        };
+        // Small windows lay each card out in one line so two rows still fit
+        let compact = onboarding_dense();
+        let logo = match self.logo {
+            PickLogo::Launcher(launcher) => {
+                launcher_logo(launcher, if compact { 26. } else { 34. })
+            }
+            PickLogo::Icon(icon) => Icon::new(icon)
+                .size(if compact { 18. } else { 22. })
+                .color(colors::fg_primary())
+                .into_element(),
+        };
+
+        let card = rect()
+            .width(Size::fill())
+            .height(Size::fill())
+            .content(Content::Flex)
+            .corner_radius(rounded(if compact { 14. } else { 16. }))
+            .background(bg)
+            .border(border_all_color(1.5, border).alignment(BorderAlignment::Inner))
+            .a11y_role(match self.trailing {
+                Trailing::Radio(_) => AccessibilityRole::RadioButton,
+                Trailing::Chevron => AccessibilityRole::Button,
+            })
+            .cursor(CursorIcon::Pointer)
+            .on_pointer_enter(move |_| hovering.set(true))
+            .on_pointer_leave(move |_| hovering.set(false))
+            .on_press(move |_| on_press.call(()));
+
+        if compact {
+            return card
+                .horizontal()
+                .cross_align(Alignment::Center)
+                .spacing(12.)
+                .padding(Gaps::new_symmetric(0., 14.))
+                .child(logo_tile(logo, 42.))
+                .child(
+                    rect()
+                        .vertical()
+                        .width(Size::flex(1.))
+                        .spacing(2.)
+                        .child(
+                            label()
+                                .text(self.title.clone())
+                                .font_size(text_size(14.))
+                                .font_weight(FontWeight::SEMI_BOLD)
+                                .max_lines(1)
+                                .text_overflow(TextOverflow::Ellipsis)
+                                .width(Size::fill())
+                                .color(colors::fg_primary()),
+                        )
+                        .child(
+                            label()
+                                .text(self.meta.clone())
+                                .font_size(text_size(11.))
+                                .max_lines(1)
+                                .text_overflow(TextOverflow::Ellipsis)
+                                .width(Size::fill())
+                                .color(colors::fg_secondary()),
+                        ),
+                )
+                .child(trailing_mark(self.trailing));
+        }
+
+        card.vertical()
+            .padding(Gaps::new_all(18.))
+            .child(
+                rect()
+                    .horizontal()
+                    .width(Size::fill())
+                    .content(Content::Flex)
+                    .cross_align(Alignment::Start)
+                    .spacing(8.)
+                    .child(rect().width(Size::flex(1.)).child(logo_tile(logo, 52.)))
+                    .maybe_child(self.badge.clone().map(|badge| {
+                        rect()
+                            .padding(Gaps::new_symmetric(3., 9.))
+                            .corner_radius(rounded(999.))
+                            .background(colors::brand().with_a(56))
+                            .child(
+                                label()
+                                    .text(badge)
+                                    .font_size(text_size(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .color(colors::fg_primary()),
+                            )
+                            .into_element()
+                    }))
+                    .child(trailing_mark(self.trailing)),
+            )
+            .child(rect().height(Size::flex(1.)))
+            .child(
+                rect()
+                    .vertical()
+                    .width(Size::fill())
+                    .spacing(3.)
+                    .child(
+                        label()
+                            .text(self.title.clone())
+                            .font_size(text_size(17.))
+                            .font_weight(FontWeight::SEMI_BOLD)
+                            .max_lines(1)
+                            .text_overflow(TextOverflow::Ellipsis)
+                            .width(Size::fill())
+                            .color(colors::fg_primary()),
+                    )
+                    .child(
+                        label()
+                            .text(self.meta.clone())
+                            .font_size(text_size(12.))
+                            .max_lines(1)
+                            .text_overflow(TextOverflow::Ellipsis)
+                            .width(Size::fill())
+                            .color(colors::fg_secondary()),
+                    ),
+            )
+    }
+}
+
+fn trailing_mark(trailing: Trailing) -> Element {
+    match trailing {
+        Trailing::Radio(on) => radio_dot(on),
+        Trailing::Chevron => rect()
+            .center()
+            .width(Size::px(20.))
+            .height(Size::px(20.))
+            .child(
+                Icon::new(IconType::ChevronRight)
+                    .size(18.)
+                    .color(colors::fg_secondary()),
+            )
+            .into_element(),
+    }
+}
+
+/// The quiet way out, under the cards
+#[derive(PartialEq)]
+struct SlimOption {
+    icon: IconType,
+    title: String,
+    description: String,
+    trailing: Trailing,
+    on_press: EventHandler<()>,
+}
+
+impl Component for SlimOption {
+    fn render(&self) -> impl IntoElement {
+        let mut hovering = use_state(|| false);
+        let on_press = self.on_press.clone();
+        let hovered = *hovering.read();
+        let active = self.trailing == Trailing::Radio(true);
+        let (bg, border) = if active {
+            (colors::brand().with_a(36), colors::brand())
+        } else if hovered {
+            (
+                colors::component_bg_hover(),
+                colors::component_border_hover(),
+            )
+        } else {
+            (Color::TRANSPARENT, colors::component_border())
+        };
+
+        rect()
+            .horizontal()
+            .width(Size::fill())
+            .height(Size::px(60.))
+            .content(Content::Flex)
+            .cross_align(Alignment::Center)
+            .spacing(12.)
+            .padding(Gaps::new_symmetric(0., 14.))
+            .corner_radius(rounded(14.))
+            .background(bg)
+            .border(border_all_color(1.5, border).alignment(BorderAlignment::Inner))
+            .a11y_role(AccessibilityRole::RadioButton)
+            .cursor(CursorIcon::Pointer)
+            .on_pointer_enter(move |_| hovering.set(true))
+            .on_pointer_leave(move |_| hovering.set(false))
+            .on_press(move |_| on_press.call(()))
+            .child(logo_tile(
+                Icon::new(self.icon)
+                    .size(16.)
+                    .color(colors::fg_primary())
+                    .into_element(),
+                34.,
+            ))
+            .child(
+                rect()
+                    .vertical()
+                    .width(Size::flex(1.))
+                    .spacing(1.)
+                    .child(
+                        label()
+                            .text(self.title.clone())
+                            .font_size(text_size(14.))
+                            .font_weight(FontWeight::SEMI_BOLD)
+                            .max_lines(1)
+                            .text_overflow(TextOverflow::Ellipsis)
+                            .width(Size::fill())
+                            .color(colors::fg_primary()),
+                    )
+                    .child(
+                        label()
+                            .text(self.description.clone())
+                            .font_size(text_size(11.))
+                            .max_lines(1)
+                            .text_overflow(TextOverflow::Ellipsis)
+                            .width(Size::fill())
+                            .color(colors::fg_secondary()),
+                    ),
+            )
+            .child(trailing_mark(self.trailing))
+    }
+}
+
+/// Heading, body and an optional note in one column, capped in width and
+/// centred; the pickers also sit in the middle of the height when there is
+/// room for them (`fits`), and scroll otherwise
+fn stage_frame(
+    key: String,
+    title: &str,
+    subtitle: &str,
+    body: Element,
+    note: Option<String>,
+    picker: bool,
+    fits: bool,
+) -> Element {
+    let centre = picker && fits && !onboarding_dense();
+    let body = if picker {
+        if centre {
+            body
+        } else {
+            // A gutter keeps the scrollbar off the cards
+            ScrollArea::new()
+                .width(Size::fill())
+                .height(Size::fill())
+                .child(
+                    rect()
+                        .width(Size::fill())
+                        .padding(Gaps::new(0., 16., 4., 0.))
+                        .child(body),
+                )
+                .into_element()
+        }
+    } else {
+        body
+    };
+
+    let mut column = rect()
+        .vertical()
+        .width(Size::fill())
+        .max_width(Size::px(STAGE_MAX_WIDTH))
+        .height(Size::fill())
+        .content(Content::Flex)
+        .spacing(20.);
+    if centre {
+        column = column.child(rect().height(Size::flex(1.)));
+    }
+    column = column
+        .child(step_heading(title, subtitle))
+        .child(if centre {
+            rect().width(Size::fill()).child(body).into_element()
+        } else {
             rect()
                 .vertical()
                 .width(Size::fill())
-                .spacing(3.)
+                .height(Size::flex(1.0))
+                .child(body)
+                .into_element()
+        })
+        .maybe_child(note.map(|note| {
+            rect()
+                .horizontal()
+                .width(Size::fill())
+                .cross_align(Alignment::Center)
+                .spacing(8.)
                 .child(
-                    label()
-                        .text(title)
-                        .font_size(text_size(16.))
-                        .font_weight(FontWeight::SEMI_BOLD)
-                        .max_lines(1)
-                        .color(colors::fg_primary()),
+                    Icon::new(IconType::InfoCircle)
+                        .size(14.)
+                        .color(colors::fg_secondary()),
                 )
                 .child(
                     label()
-                        .text(meta)
+                        .text(note)
                         .font_size(text_size(12.))
-                        .max_lines(1)
-                        .text_overflow(TextOverflow::Ellipsis)
-                        .width(Size::fill())
                         .color(colors::fg_secondary()),
-                ),
-        )
+                )
+                .into_element()
+        }));
+    if centre {
+        // A little more room below than above reads as centred
+        column = column.child(rect().height(Size::flex(1.3)));
+    }
+
+    rect()
+        .key(key)
+        .horizontal()
+        .width(Size::fill())
+        .height(Size::fill())
+        .main_align(Alignment::Center)
+        .padding(Gaps::new(32., 48., 12., 48.))
+        .child(column)
+        .into_element()
+}
+
+/// Reads a launcher install the player picked; a recognised one joins the
+/// list and becomes the answer
+fn pick_launcher_folder(
+    dispatch: Actions,
+    mut extra: State<Vec<ExternalDetection>>,
+    mut from: State<Option<Option<ExternalLauncher>>>,
+    listed: Vec<std::path::PathBuf>,
+) {
+    spawn(async move {
+        let Some(handle) = rfd::AsyncFileDialog::new()
+            .set_title(t("oneclient.clusters.instance.import.dialog.title"))
+            .pick_folder()
+            .await
+        else {
+            return;
+        };
+        let root = handle.path().to_path_buf();
+        let found = crate::launcher::off_ui(detect_external_folder(root)).await;
+        match found {
+            Ok(Some(detection)) if !detection.instances.is_empty() => {
+                let launcher = detection.launcher;
+                let known = listed
+                    .iter()
+                    .any(|root| same_external_folder(root, &detection.root));
+                if !known {
+                    extra.write().push(detection);
+                }
+                from.set(Some(Some(launcher)));
+            }
+            Ok(_) => dispatch
+                .notify(t("oneclient.clusters.instance.import.no_instances.title"))
+                .body(t("oneclient.clusters.instance.import.no_instances.body"))
+                .error()
+                .send(),
+            Err(err) => dispatch
+                .notify(t("oneclient.clusters.instance.import.read_failed"))
+                .body(err.to_string())
+                .error()
+                .send(),
+        }
+    });
+}
+
+fn logo_tile(logo: Element, size: f32) -> Element {
+    rect()
+        .center()
+        .width(Size::px(size))
+        .height(Size::px(size))
+        .corner_radius(rounded(size * 0.26))
+        .background(colors::page_elevated())
+        .border(border_all_color(1., colors::component_border()))
+        .child(logo)
         .into_element()
 }
 
@@ -1826,6 +2529,17 @@ mod tests {
             planned.last().is_some_and(|(_, target)| target.is_some()),
             "merges run last"
         );
+    }
+
+    #[test]
+    fn every_launcher_has_its_logo() {
+        for launcher in ExternalLauncher::ALL {
+            assert!(
+                AppAssets::get_bytes(&logo_asset(*launcher)).is_some(),
+                "{} has no logo",
+                launcher.display_name()
+            );
+        }
     }
 
     #[test]

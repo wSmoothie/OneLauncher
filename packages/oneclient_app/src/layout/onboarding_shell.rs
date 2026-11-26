@@ -32,6 +32,7 @@ impl Component for OnboardingShell {
         let import_parts = use_state(oneclient_core::ImportParts::default);
         let merge_targets = use_state(crate::hooks::MergeTargets::new);
         let settings_profiles = use_state(|| None::<Vec<String>>);
+        let import_extra = use_state(Vec::<oneclient_core::ExternalDetection>::new);
         let picks_location = use_state({
             let fresh = use_launcher().needs_location;
             move || fresh
@@ -54,6 +55,7 @@ impl Component for OnboardingShell {
             import_parts,
             merge_targets,
             settings_profiles,
+            import_extra,
             picks_location,
             chrome_opacity,
         });

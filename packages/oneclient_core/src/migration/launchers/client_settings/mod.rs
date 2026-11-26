@@ -58,7 +58,8 @@ impl ClientSettingsSummary {
 pub fn read(launcher: ExternalLauncher, dir: &Path) -> Vec<SettingsProfile> {
     match launcher {
         ExternalLauncher::Lunar => lunar::read_all(dir),
-        ExternalLauncher::Dawn => dawn::read_all(dir),
+        // Dawn kept the Feather Client's settings files as they were
+        ExternalLauncher::Dawn | ExternalLauncher::Feather => dawn::read_all(dir),
         _ => Vec::new(),
     }
 }
