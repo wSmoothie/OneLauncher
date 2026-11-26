@@ -1111,8 +1111,8 @@ fn trailing_mark(trailing: Trailing) -> Element {
     }
 }
 
-/// Not importing anything: a quieter action under the cards, set apart by an
-/// "or" divider so it never reads as a seventh launcher
+/// Not importing anything: a full-width card under the launchers, as much
+/// a real answer as any of them
 #[derive(PartialEq)]
 struct FreshChoice {
     active: bool,
@@ -1124,6 +1124,7 @@ impl Component for FreshChoice {
         let mut hovering = use_state(|| false);
         let on_press = self.on_press.clone();
         let hovered = *hovering.read();
+        let compact = onboarding_dense();
         let (bg, border) = if self.active {
             (colors::brand().with_a(36), colors::brand())
         } else if hovered {
@@ -1134,101 +1135,54 @@ impl Component for FreshChoice {
         } else {
             (colors::component_bg(), colors::component_border())
         };
-        let rule = || {
-            rect()
-                .width(Size::flex(1.))
-                .height(Size::px(1.))
-                .background(colors::component_border())
-                .into_element()
-        };
 
         rect()
-            .vertical()
+            .horizontal()
             .width(Size::fill())
+            .height(Size::px(if compact { 68. } else { 84. }))
+            .content(Content::Flex)
+            .cross_align(Alignment::Center)
             .spacing(16.)
-            .padding(Gaps::new(10., 0., 0., 0.))
+            .padding(Gaps::new_symmetric(0., 18.))
+            .corner_radius(rounded(16.))
+            .background(bg)
+            .border(border_all_color(1.5, border).alignment(BorderAlignment::Inner))
+            .a11y_role(AccessibilityRole::RadioButton)
+            .cursor(CursorIcon::Pointer)
+            .on_pointer_enter(move |_| hovering.set(true))
+            .on_pointer_leave(move |_| hovering.set(false))
+            .on_press(move |_| on_press.call(()))
+            .child(logo_tile(
+                Icon::new(IconType::IconLogo)
+                    .size(if compact { 18. } else { 24. })
+                    .color(colors::fg_primary())
+                    .into_element(),
+                if compact { 42. } else { 52. },
+            ))
             .child(
                 rect()
-                    .horizontal()
-                    .width(Size::fill())
-                    .content(Content::Flex)
-                    .cross_align(Alignment::Center)
-                    .spacing(14.)
-                    .child(rule())
+                    .vertical()
+                    .width(Size::flex(1.))
+                    .spacing(3.)
                     .child(
                         label()
-                            .text(t("oneclient.onboarding.import.source.or"))
-                            .font_size(text_size(12.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .color(colors::fg_secondary()),
+                            .text(t("oneclient.onboarding.import.source.fresh.title"))
+                            .font_size(text_size(if compact { 14. } else { 17. }))
+                            .font_weight(FontWeight::SEMI_BOLD)
+                            .max_lines(1)
+                            .color(colors::fg_primary()),
                     )
-                    .child(rule()),
-            )
-            .child(
-                rect()
-                    .horizontal()
-                    .width(Size::fill())
-                    .main_align(Alignment::Center)
                     .child(
-                        rect()
-                            .horizontal()
-                            .height(Size::px(46.))
-                            .cross_align(Alignment::Center)
-                            .spacing(10.)
-                            .padding(Gaps::new(0., 22., 0., 16.))
-                            .corner_radius(rounded(999.))
-                            .background(bg)
-                            .border(border_all_color(1.5, border).alignment(BorderAlignment::Inner))
-                            .a11y_role(AccessibilityRole::RadioButton)
-                            .cursor(CursorIcon::Pointer)
-                            .on_pointer_enter(move |_| hovering.set(true))
-                            .on_pointer_leave(move |_| hovering.set(false))
-                            .on_press(move |_| on_press.call(()))
-                            .child(
-                                rect()
-                                    .center()
-                                    .width(Size::px(26.))
-                                    .height(Size::px(26.))
-                                    .corner_radius(rounded(999.))
-                                    .background(if self.active {
-                                        colors::brand()
-                                    } else {
-                                        colors::page_elevated()
-                                    })
-                                    .child(if self.active {
-                                        Icon::new(IconType::Check)
-                                            .size(14.)
-                                            .color(colors::on_brand())
-                                            .into_element()
-                                    } else {
-                                        Icon::new(IconType::IconLogo)
-                                            .size(14.)
-                                            .color(colors::fg_primary())
-                                            .into_element()
-                                    }),
-                            )
-                            .child(
-                                label()
-                                    .text(t("oneclient.onboarding.import.source.fresh.title"))
-                                    .font_size(text_size(14.))
-                                    .font_weight(FontWeight::SEMI_BOLD)
-                                    .color(colors::fg_primary()),
-                            )
-                            .child(
-                                rect()
-                                    .width(Size::px(4.))
-                                    .height(Size::px(4.))
-                                    .corner_radius(rounded(999.))
-                                    .background(colors::fg_secondary()),
-                            )
-                            .child(
-                                label()
-                                    .text(t("oneclient.onboarding.import.source.fresh.description"))
-                                    .font_size(text_size(13.))
-                                    .color(colors::fg_secondary()),
-                            ),
+                        label()
+                            .text(t("oneclient.onboarding.import.source.fresh.description"))
+                            .font_size(text_size(if compact { 11. } else { 12. }))
+                            .max_lines(1)
+                            .text_overflow(TextOverflow::Ellipsis)
+                            .width(Size::fill())
+                            .color(colors::fg_secondary()),
                     ),
             )
+            .child(radio_dot(self.active))
     }
 }
 
