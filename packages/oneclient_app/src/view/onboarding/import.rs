@@ -1,5 +1,6 @@
-//! Bring profiles over from the launchers already on this PC (Lunar Client,
-//! Dawn, the Modrinth App, Prism, the Minecraft Launcher)
+//! Bring profiles over from the launchers already on this PC: Lunar Client,
+//! Dawn, the Modrinth App, Prism and the Minecraft Launcher up front, every
+//! other supported launcher on the "Find your launcher" page
 //!
 //! Three short screens on one route:
 //! 1. where the player is coming from,
@@ -44,6 +45,10 @@ const RECENT_SECS: i64 = 30 * 86_400;
 const CLIENT_CATEGORY: &str = "PvP";
 
 const GRID_GAP: f32 = 12.;
+const SUPPORTED_TILE_H: f32 = 36.;
+const SUPPORTED_GAP: f32 = 6.;
+const SUPPORTED_PAD: f32 = 10.;
+const SUPPORTED_HEADER_H: f32 = 34.;
 
 pub(crate) fn import_key(instance: &ExternalInstance) -> String {
     format!(
@@ -54,16 +59,39 @@ pub(crate) fn import_key(instance: &ExternalInstance) -> String {
     )
 }
 
-/// The order players are offered launchers in
+/// The order players are offered launchers in: the featured ones, then
+/// the rest by how many players use them
 fn launcher_rank(launcher: ExternalLauncher) -> u8 {
     match launcher {
         ExternalLauncher::Lunar => 0,
         ExternalLauncher::Dawn => 1,
         ExternalLauncher::ModrinthApp => 2,
         ExternalLauncher::Prism => 3,
-        ExternalLauncher::PolyMc => 4,
-        ExternalLauncher::MultiMc => 5,
-        ExternalLauncher::MinecraftLauncher => 6,
+        ExternalLauncher::MinecraftLauncher => 4,
+        ExternalLauncher::CurseForge => 5,
+        ExternalLauncher::Badlion => 6,
+        ExternalLauncher::Feather => 7,
+        ExternalLauncher::LabyMod => 8,
+        ExternalLauncher::TLauncher => 9,
+        ExternalLauncher::AtLauncher => 10,
+        ExternalLauncher::GdLauncher => 11,
+        ExternalLauncher::FtbApp => 12,
+        ExternalLauncher::SkLauncher => 13,
+        ExternalLauncher::Technic => 14,
+        ExternalLauncher::Hmcl => 15,
+        ExternalLauncher::Pcl => 16,
+        ExternalLauncher::Xmcl => 17,
+        ExternalLauncher::LegacyLauncher => 18,
+        ExternalLauncher::NoRisk => 19,
+        ExternalLauncher::MultiMc => 20,
+        ExternalLauncher::PolyMc => 21,
+        ExternalLauncher::GdLauncherLegacy => 22,
+        ExternalLauncher::BakaXl => 23,
+        ExternalLauncher::Salwyrr => 24,
+        ExternalLauncher::PvpLounge => 25,
+        ExternalLauncher::Crystal => 26,
+        ExternalLauncher::Polymerium => 27,
+        ExternalLauncher::Pojav => 28,
     }
 }
 
@@ -159,23 +187,17 @@ pub(crate) fn matched_profiles<'a>(
 }
 
 /// Whether a profile comes along as its own instance unless the player
-/// says otherwise: everything from Prism and the Modrinth App (their
-/// instances are what people keep there), and the modpacks and modded
-/// profiles of clients that were played lately
+/// says otherwise: everything from Prism, the Modrinth App and the other
+/// instance launchers (their instances are what people keep there), and
+/// the modpacks and modded profiles of clients that were played lately
 fn extra_by_default(instance: &ExternalInstance, now: i64) -> bool {
     if instance.unsupported_loader.is_some() {
         return false;
     }
-    match instance.launcher {
-        ExternalLauncher::Prism
-        | ExternalLauncher::PolyMc
-        | ExternalLauncher::MultiMc
-        | ExternalLauncher::ModrinthApp => true,
-        _ => {
-            !instance.hints.client_profile
-                && now - instance.hints.last_played.unwrap_or(0) <= RECENT_SECS
-        }
+    if instance.launcher.keeps_instances() {
+        return true;
     }
+    !instance.hints.client_profile && now - instance.hints.last_played.unwrap_or(0) <= RECENT_SECS
 }
 
 /// Everything the step starts with once the player says where they come
@@ -429,29 +451,31 @@ impl Component for OnboardingImport {
                 body,
                 show_tally.then_some(tally),
                 matches!(current_stage, Stage::Source | Stage::More),
+                current_stage != Stage::More || more_page_fits(&sources),
             )))
             .child(import_nav(ready, on_back, on_next))
             .into_element()
     }
 }
 
-/// The launcher's own logo, bundled for the ones that ship a raster icon
+/// Where the launcher's own logo is bundled
+fn logo_asset(launcher: ExternalLauncher) -> String {
+    match launcher {
+        ExternalLauncher::MinecraftLauncher => "launchers/minecraft.png".to_string(),
+        other => format!("launchers/{}.png", other.id()),
+    }
+}
+
+/// The launcher's own logo
 fn launcher_logo(launcher: ExternalLauncher, size: f32) -> Element {
-    let asset = match launcher {
-        ExternalLauncher::Lunar => Some("launchers/lunar.png"),
-        ExternalLauncher::Dawn => Some("launchers/dawn.png"),
-        ExternalLauncher::Prism => Some("launchers/prism.png"),
-        ExternalLauncher::MinecraftLauncher => Some("launchers/minecraft.png"),
-        _ => None,
-    };
-    let bytes = asset.and_then(AppAssets::get_bytes);
-    match (asset, bytes) {
-        (Some(asset), Some(bytes)) => ImageViewer::new((asset.to_string(), bytes))
+    let asset = logo_asset(launcher);
+    match AppAssets::get_bytes(&asset) {
+        Some(bytes) => ImageViewer::new((asset, bytes))
             .width(Size::px(size))
             .height(Size::px(size))
             .aspect_ratio(AspectRatio::Min)
             .into_element(),
-        _ => {
+        None => {
             let icon = match launcher {
                 ExternalLauncher::ModrinthApp => IconType::Modrinth,
                 _ => IconType::Cube01,
@@ -663,6 +687,10 @@ fn more_page(
         .map(|d| launcher_card(d, chosen, None, from))
         .collect();
     let none_found = cards.is_empty();
+    let pick_folder: EventHandler<()> = (move |()| {
+        pick_launcher_folder(dispatch.clone(), extra, from, listed.clone());
+    })
+    .into();
     cards.push(
         PickCard {
             logo: PickLogo::Icon(IconType::Folder),
@@ -671,10 +699,7 @@ fn more_page(
             trailing: Trailing::Chevron,
             badge: None,
             ghost: true,
-            on_press: (move |()| {
-                pick_launcher_folder(dispatch.clone(), extra, from, listed.clone());
-            })
-            .into(),
+            on_press: pick_folder.clone(),
         }
         .into_element(),
     );
@@ -693,7 +718,177 @@ fn more_page(
                 .into_element()
         }))
         .children(card_rows(cards))
+        .maybe_child(supported_section(sources, pick_folder).map(|section| {
+            rect()
+                .width(Size::fill())
+                .padding(Gaps::new(8., 0., 0., 0.))
+                .child(section)
+                .into_element()
+        }))
         .into_element()
+}
+
+/// The launchers OneClient reads that were not found on this PC
+fn missing_launchers(sources: &[ExternalDetection]) -> Vec<ExternalLauncher> {
+    let mut missing: Vec<ExternalLauncher> = ExternalLauncher::ALL
+        .iter()
+        .copied()
+        .filter(|l| !is_featured(*l) && !sources.iter().any(|d| d.launcher == *l))
+        .collect();
+    missing.sort_by_key(|l| launcher_rank(*l));
+    missing
+}
+
+/// Five across, three on narrow windows so launcher names fit
+fn supported_columns() -> usize {
+    if columns() < 3 { 3 } else { 5 }
+}
+
+/// Whether the "Find your launcher" page fits the window without
+/// scrolling: the found cards, the folder card and the supported grid
+fn more_page_fits(sources: &[ExternalDetection]) -> bool {
+    let found = sources.iter().filter(|d| !is_featured(d.launcher)).count() + 1;
+    let card_rows = found.div_ceil(columns()) as f32;
+    let tile_rows = missing_launchers(sources)
+        .len()
+        .div_ceil(supported_columns()) as f32;
+    let body = card_rows * (card_height() + GRID_GAP)
+        + SUPPORTED_HEADER_H
+        + tile_rows * (SUPPORTED_TILE_H + SUPPORTED_GAP)
+        + SUPPORTED_PAD * 2.;
+    let window = Platform::get().current_window().root_size.read().height;
+    // Heading, frame padding and the navigation bar under the step
+    body + 260. <= window
+}
+
+/// The supported launchers that were not found, so a player can see theirs
+/// is supported before pointing at its folder. Grouped in one quiet panel
+/// under the cards; pressing one opens the folder picker
+fn supported_section(sources: &[ExternalDetection], on_pick: EventHandler<()>) -> Option<Element> {
+    let missing = missing_launchers(sources);
+    if missing.is_empty() {
+        return None;
+    }
+
+    let per_row = supported_columns();
+    let rows: Vec<Element> = missing
+        .chunks(per_row)
+        .map(|chunk| {
+            let mut line = rect()
+                .horizontal()
+                .width(Size::fill())
+                .height(Size::px(SUPPORTED_TILE_H))
+                .content(Content::Flex)
+                .spacing(SUPPORTED_GAP);
+            for launcher in chunk {
+                line = line.child(rect().width(Size::flex(1.)).height(Size::fill()).child(
+                    SupportedTile {
+                        launcher: *launcher,
+                        on_press: on_pick.clone(),
+                    },
+                ));
+            }
+            // A short last row keeps the columns of the rows above
+            for _ in chunk.len()..per_row {
+                line = line.child(rect().width(Size::flex(1.)));
+            }
+            line.into_element()
+        })
+        .collect();
+
+    Some(
+        rect()
+            .vertical()
+            .width(Size::fill())
+            .spacing(SUPPORTED_GAP)
+            .padding(Gaps::new_all(SUPPORTED_PAD))
+            .corner_radius(rounded(16.))
+            .background(colors::page_elevated().with_a(140))
+            .border(
+                border_all_color(1., colors::component_border()).alignment(BorderAlignment::Inner),
+            )
+            .child(
+                rect()
+                    .horizontal()
+                    .width(Size::fill())
+                    .height(Size::px(SUPPORTED_HEADER_H - SUPPORTED_GAP))
+                    .content(Content::Flex)
+                    .cross_align(Alignment::Center)
+                    .spacing(8.)
+                    .padding(Gaps::new_symmetric(0., 6.))
+                    .child(
+                        label()
+                            .text(t("oneclient.onboarding.import.more.supported.title"))
+                            .font_size(text_size(13.))
+                            .font_weight(FontWeight::SEMI_BOLD)
+                            .color(colors::fg_primary()),
+                    )
+                    .child(
+                        label()
+                            .text(t("oneclient.onboarding.import.more.supported.description"))
+                            .font_size(text_size(12.))
+                            .max_lines(1)
+                            .text_overflow(TextOverflow::Ellipsis)
+                            .width(Size::flex(1.))
+                            .color(colors::fg_secondary()),
+                    ),
+            )
+            .children(rows)
+            .into_element(),
+    )
+}
+
+/// A supported launcher that was not found: dimmed until pointed at
+#[derive(PartialEq)]
+struct SupportedTile {
+    launcher: ExternalLauncher,
+    on_press: EventHandler<()>,
+}
+
+impl Component for SupportedTile {
+    fn render(&self) -> impl IntoElement {
+        let mut hovering = use_state(|| false);
+        let on_press = self.on_press.clone();
+        let hovered = *hovering.read();
+
+        rect()
+            .horizontal()
+            .width(Size::fill())
+            .height(Size::fill())
+            .content(Content::Flex)
+            .cross_align(Alignment::Center)
+            .spacing(10.)
+            .padding(Gaps::new_symmetric(0., 6.))
+            .corner_radius(rounded(10.))
+            .background(if hovered {
+                colors::component_bg_hover()
+            } else {
+                Color::TRANSPARENT
+            })
+            .a11y_role(AccessibilityRole::Button)
+            .cursor(CursorIcon::Pointer)
+            .on_pointer_enter(move |_| hovering.set(true))
+            .on_pointer_leave(move |_| hovering.set(false))
+            .on_press(move |_| on_press.call(()))
+            .child(
+                rect()
+                    .opacity(if hovered { 1. } else { 0.55 })
+                    .child(logo_tile(launcher_logo(self.launcher, 18.), 28.)),
+            )
+            .child(
+                label()
+                    .text(self.launcher.display_name())
+                    .font_size(text_size(13.))
+                    .max_lines(1)
+                    .text_overflow(TextOverflow::Ellipsis)
+                    .width(Size::flex(1.))
+                    .color(if hovered {
+                        colors::fg_primary()
+                    } else {
+                        colors::fg_secondary()
+                    }),
+            )
+    }
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -954,7 +1149,7 @@ impl Component for SlimOption {
 
 /// Heading, body and an optional note in one column, capped in width and
 /// centred; the pickers also sit in the middle of the height when there is
-/// room for them
+/// room for them (`fits`), and scroll otherwise
 fn stage_frame(
     key: String,
     title: &str,
@@ -962,8 +1157,9 @@ fn stage_frame(
     body: Element,
     note: Option<String>,
     picker: bool,
+    fits: bool,
 ) -> Element {
-    let centre = picker && !onboarding_dense();
+    let centre = picker && fits && !onboarding_dense();
     let body = if picker {
         if centre {
             body
@@ -1889,6 +2085,17 @@ mod tests {
             planned.last().is_some_and(|(_, target)| target.is_some()),
             "merges run last"
         );
+    }
+
+    #[test]
+    fn every_launcher_has_its_logo() {
+        for launcher in ExternalLauncher::ALL {
+            assert!(
+                AppAssets::get_bytes(&logo_asset(*launcher)).is_some(),
+                "{} has no logo",
+                launcher.display_name()
+            );
+        }
     }
 
     #[test]

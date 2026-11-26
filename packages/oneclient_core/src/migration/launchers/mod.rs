@@ -1,5 +1,6 @@
-//! Imports instances from third-party launchers (Prism and its MultiMC
-//! relatives, the Modrinth App, the Minecraft Launcher, Lunar Client and Dawn)
+//! Imports instances from third-party launchers: Prism and its MultiMC
+//! relatives, the Modrinth App, the Minecraft Launcher, Lunar Client, Dawn
+//! and the rest of [`ExternalLauncher::ALL`]
 //!
 //! An imported instance normally becomes its own isolated cluster with its
 //! content registered in the package store. A profile that only ran the
@@ -7,15 +8,34 @@
 //! OneClient's own clusters (see [`ImportChoices::into_cluster`])
 
 mod archive;
+pub mod atlauncher;
+pub mod badlion;
+pub mod crystal;
+pub mod curseforge;
 pub mod dawn;
+pub mod feather;
+pub mod ftb_app;
+pub mod gdlauncher;
+pub mod hmcl;
 mod import;
 mod ini;
 mod java;
+pub mod labymod;
 pub mod lunar;
 pub mod minecraft_launcher;
 pub mod modrinth_app;
+pub mod norisk;
+pub mod pcl;
+pub mod pojav;
+pub mod polymerium;
 pub mod prism;
+pub mod retired_clients;
 mod screen;
+pub mod sklauncher;
+pub mod technic;
+pub mod tlauncher;
+mod version_json;
+pub mod xmcl;
 
 use std::path::{Path, PathBuf};
 
@@ -43,9 +63,64 @@ pub enum ExternalLauncher {
     MinecraftLauncher,
     Lunar,
     Dawn,
+    CurseForge,
+    AtLauncher,
+    GdLauncher,
+    GdLauncherLegacy,
+    FtbApp,
+    Technic,
+    Xmcl,
+    Polymerium,
+    Hmcl,
+    Pcl,
+    BakaXl,
+    TLauncher,
+    LegacyLauncher,
+    SkLauncher,
+    Pojav,
+    Badlion,
+    Feather,
+    LabyMod,
+    NoRisk,
+    Salwyrr,
+    PvpLounge,
+    Crystal,
 }
 
 impl ExternalLauncher {
+    /// Every launcher OneClient can import from
+    pub const ALL: &[Self] = &[
+        Self::Prism,
+        Self::PolyMc,
+        Self::MultiMc,
+        Self::ModrinthApp,
+        Self::MinecraftLauncher,
+        Self::Lunar,
+        Self::Dawn,
+        Self::CurseForge,
+        Self::AtLauncher,
+        Self::GdLauncher,
+        Self::GdLauncherLegacy,
+        Self::FtbApp,
+        Self::Technic,
+        Self::Xmcl,
+        Self::Polymerium,
+        Self::Hmcl,
+        Self::Pcl,
+        Self::BakaXl,
+        Self::TLauncher,
+        Self::LegacyLauncher,
+        Self::SkLauncher,
+        Self::Pojav,
+        Self::Badlion,
+        Self::Feather,
+        Self::LabyMod,
+        Self::NoRisk,
+        Self::Salwyrr,
+        Self::PvpLounge,
+        Self::Crystal,
+    ];
+
     pub fn id(self) -> &'static str {
         match self {
             Self::Prism => "prism",
@@ -55,6 +130,28 @@ impl ExternalLauncher {
             Self::MinecraftLauncher => "minecraft_launcher",
             Self::Lunar => "lunar",
             Self::Dawn => "dawn",
+            Self::CurseForge => "curseforge",
+            Self::AtLauncher => "atlauncher",
+            Self::GdLauncher => "gdlauncher",
+            Self::GdLauncherLegacy => "gdlauncher_legacy",
+            Self::FtbApp => "ftb_app",
+            Self::Technic => "technic",
+            Self::Xmcl => "xmcl",
+            Self::Polymerium => "polymerium",
+            Self::Hmcl => "hmcl",
+            Self::Pcl => "pcl",
+            Self::BakaXl => "bakaxl",
+            Self::TLauncher => "tlauncher",
+            Self::LegacyLauncher => "legacy_launcher",
+            Self::SkLauncher => "sklauncher",
+            Self::Pojav => "pojav",
+            Self::Badlion => "badlion",
+            Self::Feather => "feather",
+            Self::LabyMod => "labymod",
+            Self::NoRisk => "norisk",
+            Self::Salwyrr => "salwyrr",
+            Self::PvpLounge => "pvplounge",
+            Self::Crystal => "crystal",
         }
     }
 
@@ -67,6 +164,28 @@ impl ExternalLauncher {
             Self::MinecraftLauncher => "Minecraft Launcher",
             Self::Lunar => "Lunar Client",
             Self::Dawn => "Dawn",
+            Self::CurseForge => "CurseForge",
+            Self::AtLauncher => "ATLauncher",
+            Self::GdLauncher => "GDLauncher",
+            Self::GdLauncherLegacy => "GDLauncher (legacy)",
+            Self::FtbApp => "FTB App",
+            Self::Technic => "Technic Launcher",
+            Self::Xmcl => "X Minecraft Launcher",
+            Self::Polymerium => "Polymerium",
+            Self::Hmcl => "HMCL",
+            Self::Pcl => "PCL",
+            Self::BakaXl => "BakaXL",
+            Self::TLauncher => "TLauncher",
+            Self::LegacyLauncher => "Legacy Launcher",
+            Self::SkLauncher => "SKLauncher",
+            Self::Pojav => "PojavLauncher",
+            Self::Badlion => "Badlion Client",
+            Self::Feather => "Feather Client",
+            Self::LabyMod => "LabyMod",
+            Self::NoRisk => "NoRisk Client",
+            Self::Salwyrr => "Salwyrr",
+            Self::PvpLounge => "PvPLounge",
+            Self::Crystal => "Crystal Launcher",
         }
     }
 
@@ -74,7 +193,42 @@ impl ExternalLauncher {
     /// their own mod lists, so their profiles are offered a place in
     /// OneClient's own versions first
     pub fn is_client(self) -> bool {
-        matches!(self, Self::MinecraftLauncher | Self::Lunar | Self::Dawn)
+        matches!(
+            self,
+            Self::MinecraftLauncher
+                | Self::Lunar
+                | Self::Dawn
+                | Self::TLauncher
+                | Self::LegacyLauncher
+                | Self::SkLauncher
+                | Self::Badlion
+                | Self::Feather
+                | Self::LabyMod
+                | Self::NoRisk
+                | Self::Salwyrr
+                | Self::PvpLounge
+        )
+    }
+
+    /// Launchers whose instances are what players keep there, so every one
+    /// of them comes along unless the player says otherwise
+    pub fn keeps_instances(self) -> bool {
+        matches!(
+            self,
+            Self::Prism
+                | Self::PolyMc
+                | Self::MultiMc
+                | Self::ModrinthApp
+                | Self::CurseForge
+                | Self::AtLauncher
+                | Self::GdLauncher
+                | Self::GdLauncherLegacy
+                | Self::FtbApp
+                | Self::Technic
+                | Self::Xmcl
+                | Self::Polymerium
+                | Self::Crystal
+        )
     }
 }
 
@@ -321,6 +475,120 @@ pub async fn detect_all() -> Vec<ExternalDetection> {
         push_detection(&mut found, ExternalLauncher::Dawn, root, detected);
     }
 
+    // Each install once, however many ways its folder was found
+    macro_rules! detect {
+        ($launcher:expr, $roots:expr, $detect:path) => {
+            for root in $roots {
+                if found
+                    .iter()
+                    .any(|d| d.launcher == $launcher && same_folder(&d.root, &root))
+                {
+                    continue;
+                }
+                let detected = $detect(&root).await;
+                push_detection(&mut found, $launcher, root, detected);
+            }
+        };
+    }
+
+    detect!(
+        ExternalLauncher::Badlion,
+        badlion::default_root(),
+        badlion::detect_at
+    );
+    detect!(
+        ExternalLauncher::Feather,
+        feather::default_root(),
+        feather::detect_at
+    );
+    detect!(
+        ExternalLauncher::CurseForge,
+        curseforge::default_roots(),
+        curseforge::detect_at
+    );
+    detect!(
+        ExternalLauncher::AtLauncher,
+        atlauncher::default_roots(),
+        atlauncher::detect_at
+    );
+    detect!(
+        ExternalLauncher::GdLauncher,
+        gdlauncher::default_root(),
+        gdlauncher::detect_at
+    );
+    detect!(
+        ExternalLauncher::GdLauncherLegacy,
+        gdlauncher::default_legacy_root(),
+        gdlauncher::detect_legacy_at
+    );
+    detect!(
+        ExternalLauncher::FtbApp,
+        ftb_app::default_roots(),
+        ftb_app::detect_at
+    );
+    detect!(
+        ExternalLauncher::Technic,
+        technic::default_root(),
+        technic::detect_at
+    );
+    detect!(
+        ExternalLauncher::LabyMod,
+        labymod::default_roots(),
+        labymod::detect_at
+    );
+    detect!(
+        ExternalLauncher::NoRisk,
+        norisk::default_root(),
+        norisk::detect_at
+    );
+    detect!(
+        ExternalLauncher::Xmcl,
+        xmcl::default_root(),
+        xmcl::detect_at
+    );
+    detect!(
+        ExternalLauncher::Polymerium,
+        polymerium::default_roots(),
+        polymerium::detect_at
+    );
+    detect!(
+        ExternalLauncher::Crystal,
+        crystal::default_roots(),
+        crystal::detect_at
+    );
+    detect!(
+        ExternalLauncher::TLauncher,
+        tlauncher::default_root(),
+        tlauncher::detect_at
+    );
+    detect!(
+        ExternalLauncher::LegacyLauncher,
+        tlauncher::default_legacy_roots(),
+        tlauncher::detect_legacy_at
+    );
+    detect!(
+        ExternalLauncher::SkLauncher,
+        sklauncher::default_roots(),
+        sklauncher::detect_at
+    );
+    detect!(
+        ExternalLauncher::Hmcl,
+        hmcl::default_roots(),
+        hmcl::detect_at
+    );
+    detect!(ExternalLauncher::Pcl, pcl::default_roots(), pcl::detect_at);
+    detect!(
+        ExternalLauncher::Salwyrr,
+        retired_clients::default_salwyrr_root(),
+        retired_clients::detect_salwyrr_at
+    );
+    detect!(
+        ExternalLauncher::PvpLounge,
+        retired_clients::default_pvplounge_root(),
+        retired_clients::detect_pvplounge_at
+    );
+    drop_borrowed_profiles(&mut found);
+
     for detection in &mut found {
         for instance in &mut detection.instances {
             instance.fill_hints().await;
@@ -328,6 +596,35 @@ pub async fn detect_all() -> Vec<ExternalDetection> {
     }
 
     found
+}
+
+/// SKLauncher 3 writes its profiles into the Minecraft Launcher's
+/// `launcher_profiles.json`; unless that launcher was signed in to there as
+/// well, those profiles are SKLauncher's and listed once, under it
+fn drop_borrowed_profiles(found: &mut Vec<ExternalDetection>) {
+    let borrowed: Vec<PathBuf> = found
+        .iter()
+        .filter(|d| d.launcher == ExternalLauncher::SkLauncher)
+        .filter_map(|d| d.root.parent().map(Path::to_path_buf))
+        .collect();
+    found.retain(|d| {
+        d.launcher != ExternalLauncher::MinecraftLauncher
+            || !borrowed.iter().any(|mc| same_folder(mc, &d.root))
+            || mojang_signed_in(&d.root)
+    });
+}
+
+/// The Minecraft Launcher leaves its account files behind once used
+fn mojang_signed_in(game_dir: &Path) -> bool {
+    std::fs::read_dir(game_dir).is_ok_and(|mut entries| {
+        entries.any(|entry| {
+            entry.is_ok_and(|e| {
+                let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+                name.starts_with("launcher_accounts")
+                    || name.starts_with("launcher_msa_credentials")
+            })
+        })
+    })
 }
 
 fn push_detection(
@@ -357,6 +654,50 @@ pub async fn detect_folder(root: PathBuf) -> LauncherResult<Option<ExternalDetec
         lunar::detect_at(&root).await?
     } else if dawn::looks_like_root(&root) {
         dawn::detect_at(&root).await?
+    } else if badlion::looks_like_root(&root) {
+        badlion::detect_at(&root).await?
+    } else if feather::looks_like_root(&root) {
+        feather::detect_at(&root).await?
+    } else if gdlauncher::looks_like_root(&root) {
+        gdlauncher::detect_at(&root).await?
+    } else if atlauncher::looks_like_root(&root) {
+        atlauncher::detect_at(&root).await?
+    } else if ftb_app::looks_like_root(&root) {
+        ftb_app::detect_at(&root).await?
+    } else if technic::looks_like_root(&root) {
+        technic::detect_at(&root).await?
+    } else if curseforge::looks_like_root(&root) {
+        curseforge::detect_at(&root).await?
+    } else if gdlauncher::looks_like_legacy_root(&root) {
+        gdlauncher::detect_legacy_at(&root).await?
+    } else if norisk::looks_like_root(&root) {
+        norisk::detect_at(&root).await?
+    } else if xmcl::looks_like_root(&root) {
+        xmcl::detect_at(&root).await?
+    } else if labymod::looks_like_root(&root) {
+        labymod::detect_at(&root).await?
+    } else if polymerium::looks_like_root(&root) {
+        polymerium::detect_at(&root).await?
+    } else if crystal::looks_like_root(&root) {
+        crystal::detect_at(&root).await?
+    } else if tlauncher::looks_like_root(&root) {
+        tlauncher::detect_at(&root).await?
+    } else if tlauncher::looks_like_legacy_root(&root) {
+        tlauncher::detect_legacy_at(&root).await?
+    } else if sklauncher::looks_like_root(&root) {
+        sklauncher::detect_at(&root).await?
+    } else if pojav::looks_like_root(&root) {
+        pojav::detect_at(&root).await?
+    } else if pcl::looks_like_bakaxl_root(&root) {
+        pcl::detect_bakaxl_at(&root).await?
+    } else if hmcl::looks_like_root(&root) {
+        hmcl::detect_at(&root).await?
+    } else if pcl::looks_like_root(&root) {
+        pcl::detect_at(&root).await?
+    } else if retired_clients::looks_like_salwyrr(&root) {
+        retired_clients::detect_salwyrr_at(&root).await?
+    } else if retired_clients::looks_like_pvplounge(&root) {
+        retired_clients::detect_pvplounge_at(&root).await?
     } else if minecraft_launcher::looks_like_root(&root) {
         minecraft_launcher::detect_at(&root).await?
     } else {
@@ -380,9 +721,159 @@ pub fn same_folder(a: &Path, b: &Path) -> bool {
     }
 }
 
+impl ExternalInstance {
+    /// A profile with nothing but its identity filled in, for readers to
+    /// build on
+    pub(super) fn blank(
+        launcher: ExternalLauncher,
+        id: impl Into<String>,
+        name: impl Into<String>,
+        game_dir: PathBuf,
+        mc_version: impl Into<String>,
+    ) -> Self {
+        Self {
+            launcher,
+            id: id.into(),
+            name: name.into(),
+            game_dir,
+            mc_version: mc_version.into(),
+            loader: GameLoader::Vanilla,
+            loader_version: None,
+            icon: None,
+            notes: None,
+            groups: Vec::new(),
+            played_secs: 0,
+            settings: ExternalSettings::default(),
+            linked_pack: None,
+            unsupported_loader: None,
+            skipped_parts: Vec::new(),
+            layout: GameLayout::default(),
+            hints: ImportHints::default(),
+        }
+    }
+}
+
+/// A JSON file, read leniently: .NET writers put a byte-order mark first
+pub(super) async fn read_json_file(path: &Path) -> Option<serde_json::Value> {
+    let text = polyio::read_to_string(path).await.ok()?;
+    serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
+}
+
+/// An id launchers write either as a number or as a string
+pub(super) fn json_id(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(id) if !id.trim().is_empty() => Some(id.trim().to_string()),
+        serde_json::Value::Number(id) => Some(id.to_string()).filter(|id| id != "0"),
+        _ => None,
+    }
+}
+
+/// A point in time as launchers record it, in Unix seconds: epoch
+/// milliseconds or seconds, RFC 3339, or a .NET timestamp without a zone.
+/// Placeholders for "never" (`0`, `0001-01-01T00:00:00`) read as `None`
+pub(super) fn parse_time(value: &serde_json::Value) -> Option<i64> {
+    let secs = match value {
+        serde_json::Value::Number(n) => {
+            let n = n.as_i64()?;
+            // Anything past the year 5138 in seconds is milliseconds
+            if n > 100_000_000_000 { n / 1000 } else { n }
+        }
+        serde_json::Value::String(text) => {
+            let text = text.trim();
+            chrono::DateTime::parse_from_rfc3339(text)
+                .map(|at| at.timestamp())
+                .or_else(|_| {
+                    chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%.f")
+                        .map(|at| at.and_utc().timestamp())
+                })
+                .ok()?
+        }
+        _ => return None,
+    };
+    // Before 2009 no launcher here existed; it is a placeholder
+    (secs > 1_230_000_000).then_some(secs)
+}
+
+/// `forge`, `NeoForge`, `fabric`, ... as launchers spell their loaders
+pub(super) fn loader_named(name: &str) -> Option<GameLoader> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "forge" | "minecraftforge" => Some(GameLoader::Forge),
+        "neoforge" | "neoforged" => Some(GameLoader::NeoForge),
+        "fabric" | "fabricloader" | "fabric-loader" => Some(GameLoader::Fabric),
+        "quilt" | "quiltloader" | "quilt-loader" => Some(GameLoader::Quilt),
+        "vanilla" | "minecraft" | "" => Some(GameLoader::Vanilla),
+        _ => None,
+    }
+}
+
+/// `1.20.1-47.3.0` written where only `47.3.0` belongs
+pub(super) fn strip_mc_prefix(version: &str, mc_version: &str) -> String {
+    version
+        .strip_prefix(&format!("{mc_version}-"))
+        .unwrap_or(version)
+        .to_string()
+}
+
+/// Every folder directly inside `dir`
+pub(super) async fn subfolders(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let Ok(mut entries) = polyio::read_dir(dir).await else {
+        return found;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        if path.is_dir() {
+            found.push(path);
+        }
+    }
+    found.sort();
+    found
+}
+
+/// What clients leave in a `.minecraft` they share with other launchers;
+/// none of it is the player's game, whichever launcher is being imported
+const CLIENT_LEFTOVERS: &[&str] = &[
+    "feather",
+    "feather-mods",
+    "feather-versions",
+    "BLClient-*",
+    "badlion_settings.json",
+    "labymod-neo",
+    "sklauncher",
+    ".ichor",
+    "optionsLC.txt",
+    "GPUCache",
+];
+
+/// The top-level entries to leave behind when a profile runs in a shared
+/// `.minecraft`
+pub(super) fn shared_game_exclude() -> Vec<String> {
+    CLIENT_LEFTOVERS.iter().map(|s| (*s).to_string()).collect()
+}
+
+/// Whether `dir` holds a mod jar, enabled or not
+pub(super) async fn has_jars(dir: &Path) -> bool {
+    let Ok(mut entries) = polyio::read_dir(dir).await else {
+        return false;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name.ends_with(".jar") || name.ends_with(".jar.disabled") {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(target_os = "linux")]
 fn home_relative(path: &str) -> Option<PathBuf> {
     directories::BaseDirs::new().map(|dirs| dirs.home_dir().join(path))
+}
+
+/// A path a launcher wrote by hand (`C:\Users\me\AppData\Roaming/.minecraft`,
+/// a trailing slash) in the platform's own spelling
+pub(super) fn tidy_path(path: &str) -> PathBuf {
+    Path::new(path.trim()).components().collect()
 }
 
 fn env_dir(var: &str) -> Option<PathBuf> {
