@@ -28,7 +28,8 @@ impl Component for OnboardingShell {
         let import_folder = use_state(|| None::<String>);
         let import_dedicated = use_state(|| false);
         let imports = use_state(|| None::<ImportPicks>);
-        let import_from = use_state(|| None::<Option<oneclient_core::ExternalLauncher>>);
+        // Starting fresh is the default; importing is something the player picks
+        let import_from = use_state(|| Some(None::<oneclient_core::ExternalLauncher>));
         let import_extra = use_state(Vec::<oneclient_core::ExternalDetection>::new);
         let picks_location = use_state({
             let fresh = use_launcher().needs_location;

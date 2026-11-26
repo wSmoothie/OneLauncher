@@ -251,7 +251,7 @@ impl Component for OnboardingImport {
         let selection = use_onboarding_selection();
         let flow = use_onboarding_flow();
         let mut picks = selection.imports;
-        let mut from = selection.import_from;
+        let from = selection.import_from;
         let mut categories = selection.migrated_categories;
         let mut stage = use_state(|| Stage::Source);
         let apply = use_state(|| true);
@@ -265,26 +265,6 @@ impl Component for OnboardingImport {
         let fresh_picked = from.read().is_some_and(|f| f.is_none());
         let ready = external_launchers(&query).is_some() && (fresh_picked || !items.is_empty());
 
-        // Until the player answers, the launcher played most recently is
-        // the suggested answer
-        use_side_effect(move || {
-            if from.peek().is_some() {
-                return;
-            }
-            let Some(found) = external_launchers(&query) else {
-                return;
-            };
-            let found = import_sources(found);
-            let newest = found
-                .iter()
-                .filter(|d| d.launcher.is_client())
-                .max_by_key(|d| d.instances.iter().filter_map(|i| i.hints.last_played).max())
-                .or_else(|| found.first())
-                .map(|d| Some(d.launcher));
-            if let Some(newest) = newest {
-                from.set(Some(newest));
-            }
-        });
 
         let chosen = from.read().flatten();
         let main = chosen.and_then(|l| sources.iter().find(|d| d.launcher == l));
