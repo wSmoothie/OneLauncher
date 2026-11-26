@@ -2085,7 +2085,6 @@
   "oneclient.onboarding.import.mods.other": "%s mods",
   "oneclient.onboarding.import.more.folder.description": "Portable or custom installs",
   "oneclient.onboarding.import.more.folder.title": "Choose its folder",
-  "oneclient.onboarding.import.more.none_found": "No other launchers were found on this PC.",
   "oneclient.onboarding.import.more.subtitle": "Pick it below, or point us at the folder it's installed in.",
   "oneclient.onboarding.import.more.supported.description": "Not found on this PC. Pick yours to choose where it's installed.",
   "oneclient.onboarding.import.more.supported.title": "Also supported",

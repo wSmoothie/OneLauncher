@@ -49,6 +49,10 @@ const SUPPORTED_TILE_H: f32 = 36.;
 const SUPPORTED_GAP: f32 = 6.;
 const SUPPORTED_PAD: f32 = 10.;
 const SUPPORTED_HEADER_H: f32 = 34.;
+const SUPPORTED_TOP: f32 = 8.;
+/// What a picker page spends outside its body: the onboarding bar, the
+/// frame's padding, the heading and the Back/Next bar
+const PAGE_CHROME_H: f32 = 310.;
 
 pub(crate) fn import_key(instance: &ExternalInstance) -> String {
     format!(
@@ -686,7 +690,6 @@ fn more_page(
         .filter(|d| !is_featured(d.launcher))
         .map(|d| launcher_card(d, chosen, None, from))
         .collect();
-    let none_found = cards.is_empty();
     let pick_folder: EventHandler<()> = (move |()| {
         pick_launcher_folder(dispatch.clone(), extra, from, listed.clone());
     })
@@ -708,20 +711,11 @@ fn more_page(
         .vertical()
         .width(Size::fill())
         .spacing(GRID_GAP)
-        .maybe_child(none_found.then(|| {
-            label()
-                .text(t("oneclient.onboarding.import.more.none_found"))
-                .width(Size::fill())
-                .text_align(TextAlign::Center)
-                .font_size(text_size(13.))
-                .color(colors::fg_secondary())
-                .into_element()
-        }))
         .children(card_rows(cards))
         .maybe_child(supported_section(sources, pick_folder).map(|section| {
             rect()
                 .width(Size::fill())
-                .padding(Gaps::new(8., 0., 0., 0.))
+                .padding(Gaps::new(SUPPORTED_TOP, 0., 0., 0.))
                 .child(section)
                 .into_element()
         }))
@@ -753,12 +747,12 @@ fn more_page_fits(sources: &[ExternalDetection]) -> bool {
         .len()
         .div_ceil(supported_columns()) as f32;
     let body = card_rows * (card_height() + GRID_GAP)
+        + SUPPORTED_TOP
         + SUPPORTED_HEADER_H
         + tile_rows * (SUPPORTED_TILE_H + SUPPORTED_GAP)
         + SUPPORTED_PAD * 2.;
     let window = Platform::get().current_window().root_size.read().height;
-    // Heading, frame padding and the navigation bar under the step
-    body + 260. <= window
+    body + PAGE_CHROME_H <= window
 }
 
 /// The supported launchers that were not found, so a player can see theirs
@@ -872,7 +866,11 @@ impl Component for SupportedTile {
             .on_press(move |_| on_press.call(()))
             .child(
                 rect()
-                    .opacity(if hovered { 1. } else { 0.55 })
+                    .opacity(match (hovered, colors::is_light()) {
+                        (true, _) => 1.,
+                        (false, true) => 0.7,
+                        (false, false) => 0.55,
+                    })
                     .child(logo_tile(launcher_logo(self.launcher, 18.), 28.)),
             )
             .child(
