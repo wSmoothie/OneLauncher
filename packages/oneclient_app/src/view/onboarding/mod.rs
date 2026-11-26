@@ -23,7 +23,7 @@ pub use account::OnboardingAccount;
 pub use bundle_picker::OnboardingBundlePicker;
 pub use bundles::OnboardingBundles;
 pub use import::OnboardingImport;
-pub(crate) use import::{import_sources, planned_imports};
+pub(crate) use import::{import_sources, onboarding_sources, planned_imports};
 pub use language::OnboardingLanguage;
 pub use location::OnboardingLocation;
 pub use migration::OnboardingMigration;

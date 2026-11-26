@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use super::bundles::{
     BundleOverridesQuery, BundleUpdatesQuery, BundlesWithStatusQuery, ImportedModpacksQuery,
-    ModpackSourcesQuery, UNCREATED_CLUSTER, bundle_plan,
+    ModpackSourcesQuery, OnboardingBundlesQuery, UNCREATED_CLUSTER, bundle_plan,
 };
 use super::cluster_content::{
     ClusterContentQuery, FolderPacksQuery, MigratableRoutesQuery, ShadowedModsQuery,
@@ -54,6 +54,13 @@ pub async fn invalidate_cluster_queries() {
     timed(
         "bundles_with_status",
         QueriesStorage::<BundlesWithStatusQuery>::invalidate_all(),
+    )
+    .await;
+    // Onboarding can open before OneClient's own versions are created; without
+    // this its list stays empty and nothing can be matched to them
+    timed(
+        "onboarding_bundles",
+        QueriesStorage::<OnboardingBundlesQuery>::invalidate_all(),
     )
     .await;
     timed(

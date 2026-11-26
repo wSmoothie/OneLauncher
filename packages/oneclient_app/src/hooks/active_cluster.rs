@@ -214,6 +214,8 @@ pub struct OnboardingSelectionState {
     /// The launcher the player said they come from: `None` until answered,
     /// `Some(None)` for starting fresh
     pub import_from: State<Option<Option<oneclient_core::ExternalLauncher>>>,
+    /// Installs the player pointed at by hand, on top of the ones found
+    pub import_extra: State<Vec<oneclient_core::ExternalDetection>>,
     pub picks_location: State<bool>,
     pub chrome_opacity: State<f32>,
 }
