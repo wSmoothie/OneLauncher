@@ -350,6 +350,15 @@ pub struct ImportHints {
     pub resource_packs: usize,
     pub shaders: usize,
     pub worlds: usize,
+    /// A wide picture the launcher shows for the profile (Lunar's featured
+    /// image), drawn behind the profile on the import screens
+    pub banner: Option<PathBuf>,
+    /// Added to the launcher but never downloaded: the import fetches the
+    /// linked modpack instead of copying files
+    pub not_installed: bool,
+    /// The client whose logo marks the profile, when it is not the
+    /// launcher's own (Lunar runs Badlion and plain vanilla profiles too)
+    pub badge: Option<ExternalLauncher>,
 }
 
 impl ExternalInstance {
@@ -396,7 +405,9 @@ impl ExternalInstance {
             self.hints.worlds += count(shared.join("saves"), is_world).await;
         }
 
-        if self.hints.last_played.is_none() {
+        // Lunar copies options into every profile whenever one starts, so
+        // the file says nothing about the profile it sits in
+        if self.hints.last_played.is_none() && self.launcher != ExternalLauncher::Lunar {
             let options = self.game_dir.join("options.txt");
             self.hints.last_played = modified_secs(&options).await;
         }

@@ -143,7 +143,7 @@ pub struct ExternalImportReport {
     /// for it, were left out rather than stop the game from starting
     pub jvm_args_dropped_for: Option<u32>,
     pub parts_skipped: Vec<String>,
-    /// The client's HUD and mod settings, when they came along
+    /// The client's HUD and mod settings, when they were handed to the game
     pub settings: Option<super::client_settings::AppliedSettings>,
 }
 
@@ -1547,7 +1547,7 @@ async fn merge_into(
     if choices.client_settings
         && let Some(dir) = instance.layout.settings_dir.clone()
     {
-        status.stage("Bringing over HUD and mod settings");
+        status.stage("Getting the HUD and mod settings ready for the game");
         let launcher = instance.launcher;
         let mut profiles =
             tokio::task::spawn_blocking(move || super::client_settings::read(launcher, &dir))
@@ -1556,11 +1556,13 @@ async fn merge_into(
         if let Some(wanted) = &choices.settings_profiles {
             super::client_settings::keep_profiles(&mut profiles, wanted);
         }
-        match super::client_settings::apply(&profiles, &game_dir).await {
-            Ok(applied) => report.settings = Some(applied),
-            // The worlds and options are in; a settings file that could not
-            // be written only means the in-game setup starts from defaults
-            Err(err) => tracing::warn!(error = %err, "could not bring over the client's settings"),
+        // The game's setup brings them in, where the player sees their HUD
+        // arrive and can say no
+        match super::client_settings::hand_over(launcher, &profiles, &game_dir).await {
+            Ok(handed) => report.settings = Some(handed),
+            // The worlds and options are in; a handoff that could not be
+            // written only means the in-game setup starts from defaults
+            Err(err) => tracing::warn!(error = %err, "could not hand the client's settings to the game"),
         }
     }
     for (source, relative) in &scanned.loose {
