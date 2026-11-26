@@ -553,20 +553,6 @@ fn card_rows(cards: Vec<Element>) -> Vec<Element> {
     rows
 }
 
-/// One card wide, centred under the grid
-fn middle_column(child: Element) -> Element {
-    let side = (columns() as f32 - 1.) / 2.;
-    rect()
-        .horizontal()
-        .width(Size::fill())
-        .content(Content::Flex)
-        .spacing(GRID_GAP)
-        .child(rect().width(Size::flex(side)))
-        .child(rect().width(Size::flex(1.)).child(child))
-        .child(rect().width(Size::flex(side)))
-        .into_element()
-}
-
 fn launcher_card(
     detection: &ExternalDetection,
     chosen: Option<ExternalLauncher>,
@@ -627,11 +613,8 @@ fn source_grid(
         .into_element(),
     );
 
-    let fresh = SlimOption {
-        icon: IconType::IconLogo,
-        title: t("oneclient.onboarding.import.source.fresh.title").to_string(),
-        description: t("oneclient.onboarding.import.source.fresh.description").to_string(),
-        trailing: Trailing::Radio(from.read().is_some_and(|f| f.is_none())),
+    let fresh = FreshChoice {
+        active: from.read().is_some_and(|f| f.is_none()),
         on_press: (move |()| from.set(Some(None))).into(),
     };
 
@@ -640,12 +623,7 @@ fn source_grid(
         .width(Size::fill())
         .spacing(GRID_GAP)
         .children(card_rows(cards))
-        .child(
-            rect()
-                .width(Size::fill())
-                .padding(Gaps::new(8., 0., 0., 0.))
-                .child(middle_column(fresh.into_element())),
-        )
+        .child(fresh)
         .into_element()
 }
 
@@ -873,23 +851,20 @@ fn trailing_mark(trailing: Trailing) -> Element {
     }
 }
 
-/// The quiet way out, under the cards
+/// Not importing anything: a quieter action under the cards, set apart by an
+/// "or" divider so it never reads as a seventh launcher
 #[derive(PartialEq)]
-struct SlimOption {
-    icon: IconType,
-    title: String,
-    description: String,
-    trailing: Trailing,
+struct FreshChoice {
+    active: bool,
     on_press: EventHandler<()>,
 }
 
-impl Component for SlimOption {
+impl Component for FreshChoice {
     fn render(&self) -> impl IntoElement {
         let mut hovering = use_state(|| false);
         let on_press = self.on_press.clone();
         let hovered = *hovering.read();
-        let active = self.trailing == Trailing::Radio(true);
-        let (bg, border) = if active {
+        let (bg, border) = if self.active {
             (colors::brand().with_a(36), colors::brand())
         } else if hovered {
             (
@@ -897,58 +872,103 @@ impl Component for SlimOption {
                 colors::component_border_hover(),
             )
         } else {
-            (Color::TRANSPARENT, colors::component_border())
+            (colors::component_bg(), colors::component_border())
+        };
+        let rule = || {
+            rect()
+                .width(Size::flex(1.))
+                .height(Size::px(1.))
+                .background(colors::component_border())
+                .into_element()
         };
 
         rect()
-            .horizontal()
+            .vertical()
             .width(Size::fill())
-            .height(Size::px(60.))
-            .content(Content::Flex)
-            .cross_align(Alignment::Center)
-            .spacing(12.)
-            .padding(Gaps::new_symmetric(0., 14.))
-            .corner_radius(rounded(14.))
-            .background(bg)
-            .border(border_all_color(1.5, border).alignment(BorderAlignment::Inner))
-            .a11y_role(AccessibilityRole::RadioButton)
-            .cursor(CursorIcon::Pointer)
-            .on_pointer_enter(move |_| hovering.set(true))
-            .on_pointer_leave(move |_| hovering.set(false))
-            .on_press(move |_| on_press.call(()))
-            .child(logo_tile(
-                Icon::new(self.icon)
-                    .size(16.)
-                    .color(colors::fg_primary())
-                    .into_element(),
-                34.,
-            ))
+            .spacing(16.)
+            .padding(Gaps::new(10., 0., 0., 0.))
             .child(
                 rect()
-                    .vertical()
-                    .width(Size::flex(1.))
-                    .spacing(1.)
+                    .horizontal()
+                    .width(Size::fill())
+                    .content(Content::Flex)
+                    .cross_align(Alignment::Center)
+                    .spacing(14.)
+                    .child(rule())
                     .child(
                         label()
-                            .text(self.title.clone())
-                            .font_size(text_size(14.))
-                            .font_weight(FontWeight::SEMI_BOLD)
-                            .max_lines(1)
-                            .text_overflow(TextOverflow::Ellipsis)
-                            .width(Size::fill())
-                            .color(colors::fg_primary()),
-                    )
-                    .child(
-                        label()
-                            .text(self.description.clone())
-                            .font_size(text_size(11.))
-                            .max_lines(1)
-                            .text_overflow(TextOverflow::Ellipsis)
-                            .width(Size::fill())
+                            .text(t("oneclient.onboarding.import.source.or"))
+                            .font_size(text_size(12.))
+                            .font_weight(FontWeight::MEDIUM)
                             .color(colors::fg_secondary()),
+                    )
+                    .child(rule()),
+            )
+            .child(
+                rect()
+                    .horizontal()
+                    .width(Size::fill())
+                    .main_align(Alignment::Center)
+                    .child(
+                        rect()
+                            .horizontal()
+                            .height(Size::px(46.))
+                            .cross_align(Alignment::Center)
+                            .spacing(10.)
+                            .padding(Gaps::new(0., 22., 0., 16.))
+                            .corner_radius(rounded(999.))
+                            .background(bg)
+                            .border(border_all_color(1.5, border).alignment(BorderAlignment::Inner))
+                            .a11y_role(AccessibilityRole::RadioButton)
+                            .cursor(CursorIcon::Pointer)
+                            .on_pointer_enter(move |_| hovering.set(true))
+                            .on_pointer_leave(move |_| hovering.set(false))
+                            .on_press(move |_| on_press.call(()))
+                            .child(
+                                rect()
+                                    .center()
+                                    .width(Size::px(26.))
+                                    .height(Size::px(26.))
+                                    .corner_radius(rounded(999.))
+                                    .background(if self.active {
+                                        colors::brand()
+                                    } else {
+                                        colors::page_elevated()
+                                    })
+                                    .child(if self.active {
+                                        Icon::new(IconType::Check)
+                                            .size(14.)
+                                            .color(colors::on_brand())
+                                            .into_element()
+                                    } else {
+                                        Icon::new(IconType::IconLogo)
+                                            .size(14.)
+                                            .color(colors::fg_primary())
+                                            .into_element()
+                                    }),
+                            )
+                            .child(
+                                label()
+                                    .text(t("oneclient.onboarding.import.source.fresh.title"))
+                                    .font_size(text_size(14.))
+                                    .font_weight(FontWeight::SEMI_BOLD)
+                                    .color(colors::fg_primary()),
+                            )
+                            .child(
+                                rect()
+                                    .width(Size::px(4.))
+                                    .height(Size::px(4.))
+                                    .corner_radius(rounded(999.))
+                                    .background(colors::fg_secondary()),
+                            )
+                            .child(
+                                label()
+                                    .text(t("oneclient.onboarding.import.source.fresh.description"))
+                                    .font_size(text_size(13.))
+                                    .color(colors::fg_secondary()),
+                            ),
                     ),
             )
-            .child(trailing_mark(self.trailing))
     }
 }
 
