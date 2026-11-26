@@ -25,10 +25,10 @@ use serde::{Deserialize, Serialize};
 
 use super::ExternalLauncher;
 
-pub use model::*;
 pub use handoff::{
     HANDOFF_DIR, HANDOFF_FORMAT, Handoff, HandoffProfile, HudBox, hand_over, handoff, handoff_path,
 };
+pub use model::*;
 pub use oneconfig::{AppliedSettings, FileOp, PlannedProfile, SettingsPlan};
 
 /// What the import screens tell the player before anything is copied
@@ -148,7 +148,9 @@ mod tests {
         assert!(!profiles.is_empty(), "no settings profiles in {dir}");
         println!("{:#?}", ClientSettingsSummary::of(&profiles));
         // What the game would be handed, then the result of carrying it out
-        hand_over(launcher, &profiles, Path::new(&to)).await.unwrap();
+        hand_over(launcher, &profiles, Path::new(&to))
+            .await
+            .unwrap();
         let applied = apply(&profiles, Path::new(&to)).await.unwrap();
         println!("{applied:#?}");
     }

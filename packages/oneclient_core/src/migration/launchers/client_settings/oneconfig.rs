@@ -478,7 +478,12 @@ impl Executor {
         self.write_text(path, text).await
     }
 
-    async fn remove_huds(&mut self, dir: &Path, classes: &[String], keep: &[String]) -> LauncherResult<()> {
+    async fn remove_huds(
+        &mut self,
+        dir: &Path,
+        classes: &[String],
+        keep: &[String],
+    ) -> LauncherResult<()> {
         let Ok(mut entries) = polyio::read_dir(dir).await else {
             return Ok(());
         };
@@ -512,7 +517,10 @@ impl Executor {
             | FileOp::CreateFile { path, .. } => path,
         };
         let Some(path) = self.resolve(relative) else {
-            tracing::warn!(path = relative, "skipped a settings change outside the game folder");
+            tracing::warn!(
+                path = relative,
+                "skipped a settings change outside the game folder"
+            );
             return Ok(());
         };
         match op {
@@ -647,16 +655,14 @@ pub(super) async fn execute(
     }
 
     let state_path = game_dir.join("oneconfig").join("profiles.json");
-    let mut state = Executor::read_object(&state_path)
-        .await
-        .unwrap_or_else(|| {
-            let mut defaults = Map::new();
-            defaults.insert("ownedProfileSubdirs".into(), json!(["huds"]));
-            defaults.insert("profileIcons".into(), json!([]));
-            defaults.insert("profileSpecificControls".into(), json!(true));
-            defaults.insert("favoriteProfiles".into(), json!([]));
-            defaults
-        });
+    let mut state = Executor::read_object(&state_path).await.unwrap_or_else(|| {
+        let mut defaults = Map::new();
+        defaults.insert("ownedProfileSubdirs".into(), json!(["huds"]));
+        defaults.insert("profileIcons".into(), json!([]));
+        defaults.insert("profileSpecificControls".into(), json!(true));
+        defaults.insert("favoriteProfiles".into(), json!([]));
+        defaults
+    });
     state.insert(
         "activeProfile".into(),
         json!(if plan.active == DEFAULT_PROFILE {

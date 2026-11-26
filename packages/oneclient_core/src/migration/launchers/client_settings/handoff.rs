@@ -76,7 +76,8 @@ fn element(kind: &HudKind) -> (f64, f64, &'static str) {
         HudKind::Fps => (44., 11., "FPS"),
         HudKind::Cps { .. } => (44., 11., "CPS"),
         HudKind::Keystrokes { mouse, space, .. } => {
-            let rows = 2. + f64::from(u8::from(mouse.unwrap_or(true))) * 0.8
+            let rows = 2.
+                + f64::from(u8::from(mouse.unwrap_or(true))) * 0.8
                 + f64::from(u8::from(space.unwrap_or(true))) * 0.4;
             (62., 20. * rows, "Keystrokes")
         }
@@ -254,10 +255,7 @@ mod tests {
 
         // Left where OneClient puts it, or hidden: not pictured
         assert!(hud_box(&hud(HudKind::Fps, None)).is_none());
-        let mut hidden = hud(
-            HudKind::Fps,
-            Some(Placement::at(Anchor::TopLeft, 4., 4.)),
-        );
+        let mut hidden = hud(HudKind::Fps, Some(Placement::at(Anchor::TopLeft, 4., 4.)));
         hidden.shown = false;
         assert!(hud_box(&hidden).is_none());
     }
@@ -270,10 +268,7 @@ mod tests {
     async fn the_game_gets_one_file_per_client_naming_every_profile() {
         let dir = polyio::tempdir().await.unwrap();
         let game = dir.dir_path();
-        let fps = hud(
-            HudKind::Fps,
-            Some(Placement::at(Anchor::TopLeft, 4., 4.)),
-        );
+        let fps = hud(HudKind::Fps, Some(Placement::at(Anchor::TopLeft, 4., 4.)));
         let profiles = vec![
             profile("Default", true, false, vec![fps.clone()]),
             profile("Hypixel", false, true, vec![fps]),
@@ -306,15 +301,19 @@ mod tests {
         let ops = raw["profiles"][1]["ops"].as_array().unwrap();
         assert_eq!(ops[0]["op"], "removeHuds");
         assert_eq!(ops[0]["dir"], "profiles/Hypixel/huds");
-        assert!(ops.iter().any(|op| op["op"] == "writeJson"
-            && op["path"]
-                .as_str()
-                .is_some_and(|p| p.starts_with("profiles/Hypixel/huds/"))));
-        assert!(raw["global"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|op| op["op"] == "setLines" && op["path"] == "options.txt"));
+        assert!(ops.iter().any(|op| {
+            op["op"] == "writeJson"
+                && op["path"]
+                    .as_str()
+                    .is_some_and(|p| p.starts_with("profiles/Hypixel/huds/"))
+        }));
+        assert!(
+            raw["global"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|op| op["op"] == "setLines" && op["path"] == "options.txt")
+        );
     }
 
     #[tokio::test]
@@ -323,7 +322,9 @@ mod tests {
         let game = dir.dir_path();
         // What OneConfig itself left there: a default FPS element and a
         // mod's own setting the import does not manage
-        polyio::create_dir_all(game.join("config/huds")).await.unwrap();
+        polyio::create_dir_all(game.join("config/huds"))
+            .await
+            .unwrap();
         polyio::write(
             game.join("config/huds/old-fps.json"),
             br#"{"hudClass":"org.polyfrost.evergreenhud.client.hud.FpsHud"}"#.to_vec(),
@@ -340,10 +341,7 @@ mod tests {
             .await
             .unwrap();
 
-        let fps = hud(
-            HudKind::Fps,
-            Some(Placement::at(Anchor::TopLeft, 4., 4.)),
-        );
+        let fps = hud(HudKind::Fps, Some(Placement::at(Anchor::TopLeft, 4., 4.)));
         let profiles = vec![
             profile("Default", true, false, vec![fps.clone()]),
             profile("Bed Wars", false, true, vec![fps]),

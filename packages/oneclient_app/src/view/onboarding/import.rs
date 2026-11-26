@@ -42,7 +42,8 @@ use crate::routes::Route;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::{border_all_color, relative_since};
 use crate::view::onboarding::{
-    StageSlide, onboarding_dense, step_heading, use_onboarding_flow, use_step_direction,
+    StageSlide, onboarding_compact, onboarding_dense, step_heading, use_onboarding_flow,
+    use_step_direction,
 };
 
 /// Recently played client modpacks come along by default; older ones wait
@@ -455,15 +456,6 @@ impl Component for OnboardingImport {
             Route::OnboardingTerms {}
         };
 
-        let on_fresh: Option<Box<dyn FnMut()>> = (current_stage == Stage::Source).then(|| {
-            let mut fresh_from = from;
-            let mut fresh_picks = picks;
-            Box::new(move || {
-                fresh_from.set(Some(None));
-                fresh_picks.set(Some(ImportPicks::new()));
-                let _ = RouterContext::get().replace(Route::OnboardingLanguage {});
-            }) as Box<dyn FnMut()>
-        });
         let on_back = move || {
             stage_direction.set(Some(-1.));
             let at = *stage.peek();
@@ -551,12 +543,12 @@ impl Component for OnboardingImport {
                             &subtitle,
                             body,
                             show_tally.then_some(tally),
-                            matches!(current_stage, Stage::Source | Stage::More),
+                            matches!(current_stage, Stage::Source | Stage::More | Stage::Match),
                             current_stage != Stage::More || more_page_fits(&sources),
                         ),
                     }),
             )
-            .child(import_nav(ready, on_back, on_next, on_fresh))
+            .child(import_nav(ready, on_back, on_next))
             .into_element()
     }
 }
@@ -745,11 +737,16 @@ fn source_grid(
         .into_element(),
     );
 
+    let mut fresh_from = from;
     rect()
         .vertical()
         .width(Size::fill())
         .spacing(GRID_GAP)
         .children(card_rows(cards))
+        .child(FreshChoice {
+            active: from.read().is_some_and(|f| f.is_none()),
+            on_press: (move |()| fresh_from.set(Some(None))).into(),
+        })
         .into_element()
 }
 
@@ -1153,6 +1150,10 @@ fn import_steps(
     mut stage: State<Stage>,
     mut direction: State<Option<f32>>,
 ) -> Option<Element> {
+    // Small windows keep their height for the page itself
+    if onboarding_dense() {
+        return None;
+    }
     let launcher = chosen.filter(|_| !matches!(current, Stage::Source | Stage::More))?;
     let first = if is_featured(launcher) {
         Stage::Source
@@ -1186,9 +1187,11 @@ fn import_steps(
     for (i, (target, text)) in steps.into_iter().enumerate() {
         if i > 0 {
             row = row.child(
-                Icon::new(IconType::ChevronRight)
-                    .size(14.)
-                    .color(colors::fg_secondary()),
+                rect().center().height(Size::px(24.)).child(
+                    Icon::new(IconType::ChevronRight)
+                        .size(14.)
+                        .color(colors::fg_secondary()),
+                ),
             );
         }
         let done = i < at;
@@ -1268,6 +1271,126 @@ fn import_steps(
         row = row.child(crumb);
     }
     Some(row.into_element())
+}
+
+/// Not importing anything: under an "or" rule, a centred card in the same
+/// style as the launchers, so it is a real answer and clearly a separate one
+#[derive(PartialEq)]
+struct FreshChoice {
+    active: bool,
+    on_press: EventHandler<()>,
+}
+
+impl Component for FreshChoice {
+    fn render(&self) -> impl IntoElement {
+        let mut hovering = use_state(|| false);
+        let on_press = self.on_press.clone();
+        let hovered = *hovering.read();
+        let compact = onboarding_dense();
+        let (bg, border) = if self.active {
+            (colors::brand().with_a(36), colors::brand())
+        } else if hovered {
+            (
+                colors::component_bg_hover(),
+                colors::component_border_hover(),
+            )
+        } else {
+            (colors::component_bg(), colors::component_border())
+        };
+        let rule = || {
+            rect()
+                .width(Size::flex(1.))
+                .height(Size::px(1.))
+                .background(colors::component_border())
+                .into_element()
+        };
+
+        rect()
+            .vertical()
+            .width(Size::fill())
+            .spacing(if compact { 12. } else { 18. })
+            .padding(Gaps::new(if compact { 4. } else { 12. }, 0., 0., 0.))
+            .child(
+                rect()
+                    .horizontal()
+                    .width(Size::fill())
+                    .content(Content::Flex)
+                    .cross_align(Alignment::Center)
+                    .spacing(16.)
+                    .child(rule())
+                    .child(
+                        label()
+                            .text(t("oneclient.onboarding.import.source.or"))
+                            .font_size(text_size(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .color(colors::fg_secondary()),
+                    )
+                    .child(rule()),
+            )
+            .child(
+                rect()
+                    .horizontal()
+                    .width(Size::fill())
+                    .main_align(Alignment::Center)
+                    .child(
+                        rect()
+                            .horizontal()
+                            .width(if onboarding_compact() {
+                                Size::fill()
+                            } else {
+                                Size::percent(50.)
+                            })
+                            .height(Size::px(if compact { 64. } else { 80. }))
+                            .content(Content::Flex)
+                            .cross_align(Alignment::Center)
+                            .spacing(14.)
+                            .padding(Gaps::new_symmetric(0., 18.))
+                            .corner_radius(rounded(16.))
+                            .background(bg)
+                            .border(
+                                border_all_color(1.5, border).alignment(BorderAlignment::Inner),
+                            )
+                            .a11y_role(AccessibilityRole::RadioButton)
+                            .cursor(CursorIcon::Pointer)
+                            .on_pointer_enter(move |_| hovering.set(true))
+                            .on_pointer_leave(move |_| hovering.set(false))
+                            .on_press(move |_| on_press.call(()))
+                            .child(logo_tile(
+                                Icon::new(IconType::IconLogo)
+                                    .size(if compact { 18. } else { 22. })
+                                    .color(colors::fg_primary())
+                                    .into_element(),
+                                if compact { 40. } else { 48. },
+                            ))
+                            .child(
+                                rect()
+                                    .vertical()
+                                    .width(Size::flex(1.))
+                                    .spacing(3.)
+                                    .child(
+                                        label()
+                                            .text(t("oneclient.onboarding.import.source.fresh.title"))
+                                            .font_size(text_size(if compact { 14. } else { 17. }))
+                                            .font_weight(FontWeight::SEMI_BOLD)
+                                            .max_lines(1)
+                                            .color(colors::fg_primary()),
+                                    )
+                                    .child(
+                                        label()
+                                            .text(t(
+                                                "oneclient.onboarding.import.source.fresh.description",
+                                            ))
+                                            .font_size(text_size(if compact { 11. } else { 12. }))
+                                            .max_lines(1)
+                                            .text_overflow(TextOverflow::Ellipsis)
+                                            .width(Size::fill())
+                                            .color(colors::fg_secondary()),
+                                    ),
+                            )
+                            .child(radio_dot(self.active)),
+                    ),
+            )
+    }
 }
 
 /// Heading, body and an optional note in one column, capped in width and
@@ -1510,55 +1633,40 @@ pub(crate) fn match_question(
         )
     };
 
-    let narrow = columns() < 3;
-    let answers = if narrow {
-        rect()
-            .vertical()
-            .width(Size::fill())
-            .spacing(12.)
-            .child(answer(true))
-            .child(answer(false))
-    } else {
-        rect()
-            .horizontal()
-            .width(Size::fill())
-            .content(Content::Flex)
-            .spacing(14.)
-            .child(rect().width(Size::flex(1.0)).child(answer(true)))
-            .child(rect().width(Size::flex(1.0)).child(answer(false)))
-    };
-
-    ScrollArea::new()
+    rect()
+        .horizontal()
         .width(Size::fill())
-        .height(Size::fill())
-        .child(
-            rect()
-                .vertical()
-                .width(Size::fill())
-                .padding(Gaps::new(0., 16., 4., 0.))
-                .child(answers),
-        )
+        .content(Content::Flex)
+        .spacing(14.)
+        .child(rect().width(Size::flex(1.0)).child(answer(true)))
+        .child(rect().width(Size::flex(1.0)).child(answer(false)))
         .into_element()
 }
 
 /// The profiles' own pictures, then where they go
 fn profile_strip(profiles: &[&ExternalInstance], to: Element) -> Element {
-    const SHOWN: usize = 4;
+    let (shown, tile) = if onboarding_dense() {
+        (2, 36.)
+    } else if columns() < 3 {
+        (3, 40.)
+    } else {
+        (4, 44.)
+    };
     let mut strip = rect()
         .horizontal()
         .cross_align(Alignment::Center)
         .spacing(8.);
-    for instance in profiles.iter().take(SHOWN) {
+    for instance in profiles.iter().take(shown) {
         strip = strip.child(SourceArt {
             instance: (*instance).clone(),
-            size: 44.,
+            size: tile,
             badge: true,
         });
     }
-    if profiles.len() > SHOWN {
+    if profiles.len() > shown {
         strip = strip.child(
             label()
-                .text(format!("+{}", profiles.len() - SHOWN))
+                .text(format!("+{}", profiles.len() - shown))
                 .font_size(text_size(13.))
                 .font_weight(FontWeight::SEMI_BOLD)
                 .color(colors::fg_secondary()),
@@ -1763,9 +1871,7 @@ impl Component for MatchRow {
             let labels: Vec<String> = self
                 .versions
                 .iter()
-                .map(|(_, version)| {
-                    tf("oneclient.onboarding.import.destination.merge", &[version])
-                })
+                .map(|(_, version)| tf("oneclient.onboarding.import.destination.merge", &[version]))
                 .collect();
             let selected = tf(
                 "oneclient.onboarding.import.destination.merge",
@@ -2105,7 +2211,11 @@ fn extra_sections<'a>(
         .collect()
 }
 
-pub(crate) fn section_open(open: &OpenSections, sections: &[ExternalLauncher], launcher: ExternalLauncher) -> bool {
+pub(crate) fn section_open(
+    open: &OpenSections,
+    sections: &[ExternalLauncher],
+    launcher: ExternalLauncher,
+) -> bool {
     match open {
         Some(open) => open.contains(&launcher),
         None => sections.first() == Some(&launcher),
@@ -2153,30 +2263,23 @@ pub(crate) fn extras_panel(
     let mut body: Vec<Element> = Vec::new();
     for (launcher, rest) in &sections {
         let expanded = section_open(&open_now, &launchers, *launcher);
-        body.push(section_header(
-            *launcher,
-            rest,
-            current,
-            picks,
-            expanded,
-            {
-                let launchers = launchers.clone();
-                let launcher = *launcher;
-                let mut open = open;
-                move || {
-                    let mut now = match open.peek().clone() {
-                        Some(now) => now,
-                        None => launchers.first().copied().into_iter().collect(),
-                    };
-                    if now.contains(&launcher) {
-                        now.retain(|l| *l != launcher);
-                    } else {
-                        now.push(launcher);
-                    }
-                    open.set(Some(now));
+        body.push(section_header(*launcher, rest, current, picks, expanded, {
+            let launchers = launchers.clone();
+            let launcher = *launcher;
+            let mut open = open;
+            move || {
+                let mut now = match open.peek().clone() {
+                    Some(now) => now,
+                    None => launchers.first().copied().into_iter().collect(),
+                };
+                if now.contains(&launcher) {
+                    now.retain(|l| *l != launcher);
+                } else {
+                    now.push(launcher);
                 }
-            },
-        ));
+                open.set(Some(now));
+            }
+        }));
         if !expanded {
             continue;
         }
@@ -2255,14 +2358,12 @@ fn extra_grid(
                 .spacing(GRID_GAP);
             for instance in chunk {
                 let key = import_key(instance);
-                line = line.child(
-                    rect().width(Size::flex(1.)).child(ExtraCard {
-                        on: current.get(&key) == Some(&ImportMode::Instance),
-                        instance: (*instance).clone(),
-                        key,
-                        picks,
-                    }),
-                );
+                line = line.child(rect().width(Size::flex(1.)).child(ExtraCard {
+                    on: current.get(&key) == Some(&ImportMode::Instance),
+                    instance: (*instance).clone(),
+                    key,
+                    picks,
+                }));
             }
             // A short last row keeps the columns of the rows above
             for _ in chunk.len()..per_row {
@@ -2476,38 +2577,42 @@ impl Component for ExtraCard {
         let dense = onboarding_dense();
         let art_h = if dense { 78. } else { 104. };
 
-        // A wide picture fills the top; otherwise the profile's icon sits on
-        // its version's art
+        // A wide picture fills the top; an icon sits on its version's art;
+        // without either, the version's art is the picture
+        let has_icon = instance.icon.is_some() || remote_project(instance).is_some();
+        let badge = instance.hints.badge;
         let art = match &instance.hints.banner {
-            Some(banner) => rect()
+            Some(banner) => version_art(&instance.mc_version, Some(banner.clone())).into_element(),
+            None if has_icon || badge.is_some() => rect()
                 .width(Size::fill())
                 .height(Size::fill())
-                .child(version_art(&instance.mc_version, Some(banner.clone())))
-                .into_element(),
-            None => rect()
-                .width(Size::fill())
-                .height(Size::fill())
-                .child(
-                    rect()
-                        .width(Size::fill())
-                        .height(Size::fill())
-                        .opacity(0.4)
-                        .child(version_art(&instance.mc_version, None)),
-                )
+                .center()
                 .child(
                     rect()
                         .width(Size::fill())
                         .height(Size::fill())
                         .position(Position::new_absolute())
+                        .opacity(0.35)
+                        .child(version_art(&instance.mc_version, None)),
+                )
+                .child(
+                    rect()
                         .layer(Layer::Relative(1))
-                        .center()
-                        .child(SourceArt {
-                            instance: instance.clone(),
-                            size: if dense { 48. } else { 60. },
-                            badge: false,
+                        .child(match badge.filter(|_| !has_icon) {
+                            Some(launcher) => logo_tile(
+                                launcher_logo(launcher, if dense { 30. } else { 38. }),
+                                if dense { 48. } else { 60. },
+                            ),
+                            None => SourceArt {
+                                instance: instance.clone(),
+                                size: if dense { 48. } else { 60. },
+                                badge: false,
+                            }
+                            .into_element(),
                         }),
                 )
                 .into_element(),
+            None => version_art(&instance.mc_version, None).into_element(),
         };
 
         let mut card = rect()
@@ -2525,8 +2630,11 @@ impl Component for ExtraCard {
                     .child(art)
                     .child(
                         rect()
-                            .position(Position::new_absolute().left(10.).top(10.))
+                            .position(Position::new_absolute().left(8.).top(8.))
                             .layer(Layer::Relative(2))
+                            .padding(Gaps::new_all(4.))
+                            .corner_radius(rounded(8.))
+                            .background(colors::page().with_a(200))
                             .child(check_box(self.on)),
                     ),
             )
@@ -2590,7 +2698,8 @@ impl Component for SourceArt {
     fn render(&self) -> impl IntoElement {
         let instance = &self.instance;
         let project = remote_project(instance);
-        let meta = use_package_meta_batch(ProviderId::Modrinth, project.clone().into_iter().collect());
+        let meta =
+            use_package_meta_batch(ProviderId::Modrinth, project.clone().into_iter().collect());
         let url = project.as_ref().and_then(|id| {
             package_meta_batch(&meta)
                 .get(id)
@@ -2609,7 +2718,7 @@ impl Component for SourceArt {
             None => version_art(&instance.mc_version, instance.icon.clone()).into_element(),
         };
         let badge = self.badge.then(|| instance_badge(instance)).flatten();
-        let mark = size * 0.42;
+        let mark = (size * 0.5).max(18.);
 
         rect()
             .width(Size::px(size))
@@ -2624,15 +2733,15 @@ impl Component for SourceArt {
             )
             .maybe_child(badge.map(|launcher| {
                 rect()
-                    .position(Position::new_absolute().right(-4.).bottom(-4.))
+                    .position(Position::new_absolute().right(-5.).bottom(-5.))
                     .layer(Layer::Relative(1))
                     .center()
                     .width(Size::px(mark))
                     .height(Size::px(mark))
-                    .corner_radius(rounded(mark * 0.3))
-                    .background(colors::page_elevated())
-                    .border(border_all_color(1., colors::component_border()))
-                    .child(launcher_logo(launcher, mark * 0.72))
+                    .corner_radius(rounded(999.))
+                    .background(colors::fg_primary())
+                    .border(border_all_color(2., colors::page()))
+                    .child(launcher_logo(launcher, mark * 0.7))
                     .into_element()
             }))
     }
@@ -2780,33 +2889,20 @@ fn details_line(instance: &ExternalInstance) -> String {
     parts.join("  ·  ")
 }
 
-/// Back and Next on the right; on the launcher picker, Start fresh on the
-/// left, the usual place to skip a setup step
 fn import_nav(
     next_enabled: bool,
     on_back: impl FnMut() + 'static,
     on_next: impl FnMut() + 'static,
-    on_fresh: Option<Box<dyn FnMut()>>,
 ) -> Element {
     let mut on_back = on_back;
     let mut on_next = on_next;
     rect()
         .horizontal()
         .width(Size::fill())
-        .content(Content::Flex)
+        .main_align(Alignment::End)
         .cross_align(Alignment::Center)
         .spacing(12.)
         .padding(Gaps::new(0., 40., 32., 40.))
-        .maybe_child(on_fresh.map(|mut on_fresh| {
-            Button::new()
-                .secondary()
-                .width(Size::px(150.))
-                .on_press(move |_| on_fresh())
-                .child(Icon::new(IconType::IconLogo).size(15.))
-                .text(t("oneclient.onboarding.import.source.fresh.title"))
-                .into_element()
-        }))
-        .child(rect().width(Size::flex(1.)))
         .child(
             Button::new()
                 .secondary()

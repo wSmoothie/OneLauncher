@@ -478,7 +478,11 @@ mod tests {
         )
         .await
         .unwrap();
-        for file in ["hoplite/mods/fabric-api.jar", "hoplite/icon.webp", "hoplite/featured_image.png"] {
+        for file in [
+            "hoplite/mods/fabric-api.jar",
+            "hoplite/icon.webp",
+            "hoplite/featured_image.png",
+        ] {
             polyio::write(root.join(PROFILES_DIR).join(file), b"x".to_vec())
                 .await
                 .unwrap();
@@ -556,8 +560,14 @@ mod tests {
             profile_name("vanilla", "Minecraft 1.21", "1.21.11"),
             "Vanilla 1.21.11"
         );
-        assert_eq!(profile_name("badlion", "minecraft 1.8", "1.8.9"), "Badlion 1.8.9");
+        assert_eq!(
+            profile_name("badlion", "minecraft 1.8", "1.8.9"),
+            "Badlion 1.8.9"
+        );
         assert_eq!(profile_name("badlion", "PvP", "1.8.9"), "PvP (Badlion)");
-        assert_eq!(profile_name("user-modpack", "Slots SMP", "1.21.11"), "Slots SMP");
+        assert_eq!(
+            profile_name("user-modpack", "Slots SMP", "1.21.11"),
+            "Slots SMP"
+        );
     }
 }

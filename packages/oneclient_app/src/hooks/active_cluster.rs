@@ -222,8 +222,6 @@ pub struct OnboardingSelectionState {
     pub import_parts: State<oneclient_core::ImportParts>,
     /// Profiles the player sent to another OneClient version
     pub merge_targets: State<MergeTargets>,
-    /// The client's settings profiles to bring, by name; `None` for all
-    pub settings_profiles: State<Option<Vec<String>>>,
     /// Installs the player pointed at by hand, on top of the ones found
     pub import_extra: State<Vec<oneclient_core::ExternalDetection>>,
     pub picks_location: State<bool>,
