@@ -168,7 +168,10 @@ async fn read_profile(
     let game_version = text(row, "game_version")?;
 
     let profile_dir = root.join(PROFILES_DIR).join(&path);
-    if !profile_dir.is_dir() {
+    let linked = linked_pack(row);
+    // A modpack added in Lunar but never downloaded has no folder yet; it
+    // still comes along, fetched from where Lunar would have fetched it
+    if !profile_dir.is_dir() && linked.is_none() {
         tracing::debug!(path, "lunar: profile was never launched, skipping");
         return None;
     }
@@ -218,17 +221,14 @@ async fn read_profile(
         })
         .filter(|dir| dir.is_dir() && *dir != profile_dir);
 
+    let not_installed = linked.is_some() && !has_jars(&mods_dir).await;
     let shaders_dir = profile_dir.join("shaders");
     let mut content_dirs = vec![(ContentType::Mod, mods_dir)];
     if shaders_dir.is_dir() {
         content_dirs.push((ContentType::Shader, shaders_dir));
     }
 
-    let display_name = match kind.as_str() {
-        "vanilla" => format!("{name} (Vanilla)"),
-        "badlion" => format!("{name} (Badlion)"),
-        _ => name,
-    };
+    let display_name = profile_name(&kind, &name, &game_version);
 
     Some(ExternalInstance {
         launcher: ExternalLauncher::Lunar,
@@ -239,14 +239,12 @@ async fn read_profile(
         loader_version: (loader != GameLoader::Vanilla)
             .then(|| text(row, "loader_version"))
             .flatten(),
-        icon: text(row, "icon_path")
-            .map(|icon| profile_dir.join(icon))
-            .filter(|icon| icon.is_file()),
+        icon: picture(row, "icon_path", &profile_dir, "icon"),
         notes: None,
         groups: Vec::new(),
         played_secs: 0,
         settings: settings(row),
-        linked_pack: linked_pack(row),
+        linked_pack: linked,
         unsupported_loader: None,
         skipped_parts: Vec::new(),
         layout: GameLayout {
@@ -259,10 +257,51 @@ async fn read_profile(
         hints: ImportHints {
             client_profile: client,
             last_played: newest_log(&profile_dir.join("logs")).await,
+            banner: picture(row, "featured_image_path", &profile_dir, "featured_image"),
+            not_installed,
+            badge: match kind.as_str() {
+                "badlion" => Some(ExternalLauncher::Badlion),
+                "vanilla" => Some(ExternalLauncher::MinecraftLauncher),
+                _ => None,
+            },
             ..ImportHints::default()
         },
         game_dir: profile_dir,
     })
+}
+
+/// What players call Lunar's own profiles. Lunar names them after the
+/// major version ("Minecraft 1.8", "Minecraft 26"), which says nothing about
+/// which client or which exact version they run
+fn profile_name(kind: &str, name: &str, game_version: &str) -> String {
+    let built_in = name
+        .get(..9)
+        .is_some_and(|start| start.eq_ignore_ascii_case("minecraft"));
+    let client = match kind {
+        "lunar" => "Lunar",
+        "vanilla" => "Vanilla",
+        "badlion" => "Badlion",
+        _ => return name.to_string(),
+    };
+    if built_in {
+        format!("{client} {game_version}")
+    } else {
+        format!("{name} ({client})")
+    }
+}
+
+/// A picture Lunar keeps in the profile folder: the one the database names,
+/// else `<stem>.png`/`.webp`/`.jpg` there
+fn picture(row: &SqliteRow, column: &str, profile_dir: &Path, stem: &str) -> Option<PathBuf> {
+    text(row, column)
+        .map(|file| profile_dir.join(file))
+        .into_iter()
+        .chain(
+            ["png", "webp", "jpg", "jpeg"]
+                .iter()
+                .map(|ext| profile_dir.join(format!("{stem}.{ext}"))),
+        )
+        .find(|path| path.is_file())
 }
 
 async fn has_jars(dir: &Path) -> bool {
@@ -402,14 +441,20 @@ mod tests {
              ('a', 'Minecraft 1.8', '1.8', 'lunar', '1.8', '1.8.9', '[\"ichor\"]'), \
              ('b', 'Minecraft 1.21', '1.21', 'lunar', '1.21', '1.21.11', '[\"ichor\",\"fabric\"]'), \
              ('c', 'Hoplite', 'hoplite', 'modrinth', '1.21', '1.21.11', '[\"ichor\",\"fabric\"]'), \
-             ('d', 'Never opened', 'unused', 'lunar', '1.20', '1.20.1', '[\"ichor\"]')",
+             ('d', 'Never opened', 'unused', 'lunar', '1.20', '1.20.1', '[\"ichor\"]'),              ('e', 'Wynncraft for Lunar Client', 'wynncraft', 'modrinth', '1.21', '1.21', '[\"ichor\",\"fabric\"]'),              ('f', 'Minecraft 1.8', 'badlion-1.8', 'badlion', '1.8', '1.8.9', '[]')",
         )
         .execute(&pool)
         .await
         .unwrap();
         sqlx::query(
             "UPDATE profiles SET modrinth = '{\"projectId\":\"oVn5uNcU\",\"selectedVersion\":{\"versionId\":\"Ensf9uf2\"}}', \
-             allocated_memory = 4096 WHERE id = 'c'",
+             allocated_memory = 4096, icon_path = 'icon.webp' WHERE id = 'c'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE profiles SET modrinth = '{\"projectId\":\"cqIwxyhH\",\"selectedVersion\":{\"versionId\":\"lnmAtmIh\"}}'              WHERE id = 'e'",
         )
         .execute(&pool)
         .await
@@ -421,6 +466,7 @@ mod tests {
             "1.21/mods/fabric-1.21.11",
             "1.21/shaders",
             "hoplite/mods",
+            "badlion-1.8",
         ] {
             polyio::create_dir_all(root.join(PROFILES_DIR).join(dir))
                 .await
@@ -432,6 +478,15 @@ mod tests {
         )
         .await
         .unwrap();
+        for file in [
+            "hoplite/mods/fabric-api.jar",
+            "hoplite/icon.webp",
+            "hoplite/featured_image.png",
+        ] {
+            polyio::write(root.join(PROFILES_DIR).join(file), b"x".to_vec())
+                .await
+                .unwrap();
+        }
     }
 
     #[tokio::test]
@@ -475,5 +530,44 @@ mod tests {
             Some("Ensf9uf2")
         );
         assert!(pack.layout.shared_dir.is_none());
+        assert!(!pack.hints.not_installed);
+        assert_eq!(pack.icon, Some(root.join("profiles/hoplite/icon.webp")));
+        assert_eq!(
+            pack.hints.banner,
+            Some(root.join("profiles/hoplite/featured_image.png"))
+        );
+
+        // Lunar's own profiles are named after the client and the exact
+        // version they run
+        assert_eq!(legacy.name, "Lunar 1.8.9");
+        assert_eq!(modern.name, "Lunar 1.21.11");
+        assert_eq!(by_id("f").name, "Badlion 1.8.9");
+        assert_eq!(pack.name, "Hoplite");
+
+        // Added to Lunar but never downloaded: still offered, from Modrinth
+        let wanted = by_id("e");
+        assert!(wanted.hints.not_installed);
+        assert_eq!(
+            wanted.linked_pack.as_ref().map(|p| p.project_id.as_str()),
+            Some("cqIwxyhH")
+        );
+    }
+
+    #[test]
+    fn built_in_profiles_are_named_after_client_and_version() {
+        assert_eq!(profile_name("lunar", "Minecraft 26", "26.2"), "Lunar 26.2");
+        assert_eq!(
+            profile_name("vanilla", "Minecraft 1.21", "1.21.11"),
+            "Vanilla 1.21.11"
+        );
+        assert_eq!(
+            profile_name("badlion", "minecraft 1.8", "1.8.9"),
+            "Badlion 1.8.9"
+        );
+        assert_eq!(profile_name("badlion", "PvP", "1.8.9"), "PvP (Badlion)");
+        assert_eq!(
+            profile_name("user-modpack", "Slots SMP", "1.21.11"),
+            "Slots SMP"
+        );
     }
 }

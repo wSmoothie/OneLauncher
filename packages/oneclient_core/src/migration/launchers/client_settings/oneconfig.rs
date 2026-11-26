@@ -10,6 +10,10 @@
 //!   values, so only the keys a mapping manages are merged in
 //! - `oneconfig/profiles.json` names the active profile
 //!
+//! The import does not write these itself: it plans every change as a
+//! [`FileOp`] and hands the plan to the game (see `handoff`), whose setup
+//! shows the player their HUD coming in and carries the plan out there.
+//! [`execute`] carries one out the same way, for tests and by hand.
 //! Anything replaced is copied to `oneconfig/backup/client-import-<time>/`
 //! first, so a run can be undone by hand
 
@@ -122,15 +126,6 @@ pub(super) fn profile_names(profiles: &[SettingsProfile]) -> Vec<String> {
     out
 }
 
-/// A profile's folder under the game folder
-fn profile_dir(game_dir: &Path, name: &str) -> PathBuf {
-    if name == DEFAULT_PROFILE {
-        game_dir.join("config")
-    } else {
-        game_dir.join("profiles").join(name)
-    }
-}
-
 /// Merges `patch` over `base`, objects key by key
 fn merge(base: &mut Map<String, Value>, patch: &Map<String, Value>) {
     for (key, value) in patch {
@@ -147,7 +142,279 @@ fn merge(base: &mut Map<String, Value>, patch: &Map<String, Value>) {
     }
 }
 
-struct Writer {
+/// One change to a game folder, small enough for both this launcher and the
+/// game itself to carry out the same way. Paths are relative to the game
+/// folder, `/`-separated
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "camelCase")]
+pub enum FileOp {
+    /// Deletes the HUD files in `dir` whose `hudClass` is one of `classes`,
+    /// except the files named in `keep`
+    RemoveHuds {
+        dir: String,
+        classes: Vec<String>,
+        keep: Vec<String>,
+    },
+    /// Replaces the file with `value`
+    WriteJson {
+        path: String,
+        value: Map<String, Value>,
+    },
+    /// Merges `value` into the JSON object in the file, nested objects key
+    /// by key unless the incoming one has a `class` key (a whole value)
+    MergeJson {
+        path: String,
+        value: Map<String, Value>,
+    },
+    /// Sets `key<sep>value` lines, keeping every other line; a line is the
+    /// key's when the text before `sep.trim()` is the key
+    SetLines {
+        path: String,
+        sep: String,
+        pairs: Vec<(String, String)>,
+    },
+    /// A file of one entry per line: adds and removes entries, written
+    /// sorted
+    EditLineSet {
+        path: String,
+        add: Vec<String>,
+        remove: Vec<String>,
+    },
+    /// Adds `values` to the string array `key` of the JSON object in the
+    /// file; `defaults` fills in keys the object lacks
+    AddToJsonArray {
+        path: String,
+        key: String,
+        values: Vec<String>,
+        defaults: Map<String, Value>,
+    },
+    /// Writes `text` unless the file is there
+    CreateFile { path: String, text: String },
+}
+
+/// Where one source profile lands and what lands there
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlannedProfile {
+    /// The OneConfig profile name; [`DEFAULT_PROFILE`] is `config/`
+    pub name: String,
+    /// What the player called it in the other client
+    pub source_name: String,
+    /// The profile's folder
+    pub dir: String,
+    pub is_default: bool,
+    pub active: bool,
+    /// HUD elements shown
+    pub huds: usize,
+    pub ops: Vec<FileOp>,
+}
+
+/// Every change an import makes, before any is made
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsPlan {
+    pub profiles: Vec<PlannedProfile>,
+    /// Files outside OneConfig and PolyPlus's first-run choices, written
+    /// with the active profile
+    pub global: Vec<FileOp>,
+    /// The profile that opens first
+    pub active: String,
+    pub unmatched: Vec<String>,
+}
+
+impl SettingsPlan {
+    /// What the plan brings, the way the summary after setup tells it
+    pub fn summary(&self) -> AppliedSettings {
+        let mut names: Vec<String> = self.profiles.iter().map(|p| p.name.clone()).collect();
+        names.sort_by_key(|name| *name != self.active);
+        names.dedup();
+        AppliedSettings {
+            profiles: names,
+            active: self.active.clone(),
+            huds: self
+                .profiles
+                .iter()
+                .find(|p| p.active)
+                .map_or(0, |p| p.huds),
+            unmatched: self.unmatched.clone(),
+            backup: None,
+        }
+    }
+}
+
+/// A profile's folder under the game folder, as a relative path
+fn profile_dir(name: &str) -> String {
+    if name == DEFAULT_PROFILE {
+        "config".to_string()
+    } else {
+        format!("profiles/{name}")
+    }
+}
+
+/// Lays one profile's files down. HUDs of the classes this import manages
+/// that are already there go first, so nothing shows twice
+fn profile_ops(dir: &str, files: &ProfileFiles) -> Vec<FileOp> {
+    let keep: Vec<String> = files
+        .huds
+        .iter()
+        .filter(|(name, _)| mods::is_fixed_hud_file(name))
+        .map(|(name, _)| name.clone())
+        .collect();
+    let mut ops = vec![FileOp::RemoveHuds {
+        dir: format!("{dir}/huds"),
+        classes: mods::replaceable_hud_classes(),
+        keep,
+    }];
+    for (name, hud) in &files.huds {
+        let path = format!("{dir}/huds/{name}");
+        ops.push(if mods::is_fixed_hud_file(name) {
+            FileOp::MergeJson {
+                path,
+                value: hud.clone(),
+            }
+        } else {
+            FileOp::WriteJson {
+                path,
+                value: hud.clone(),
+            }
+        });
+    }
+    let mut defaults = Map::new();
+    defaults.insert("knownGroups".into(), Value::Array(Vec::new()));
+    ops.push(FileOp::AddToJsonArray {
+        path: format!("{dir}/hud-registry.json"),
+        key: "knownHuds".into(),
+        values: files.known_huds.iter().cloned().collect(),
+        defaults,
+    });
+    for (file, patch) in &files.configs {
+        ops.push(FileOp::MergeJson {
+            path: format!("{dir}/{file}"),
+            value: patch.clone(),
+        });
+    }
+    // Without its migration mark VanillaHUD treats the files above as old
+    // ones and takes their positions away
+    if files
+        .huds
+        .iter()
+        .any(|(name, _)| mods::is_fixed_hud_file(name))
+    {
+        ops.push(FileOp::CreateFile {
+            path: "config/vanillahud-migration".into(),
+            text: VANILLAHUD_MIGRATION.into(),
+        });
+    }
+    if !files.disabled_mods.is_empty() {
+        let mut add = Vec::new();
+        let mut remove = Vec::new();
+        for (id, disabled) in &files.disabled_mods {
+            if *disabled {
+                add.push(id.clone());
+            } else {
+                remove.push(id.clone());
+            }
+        }
+        ops.push(FileOp::EditLineSet {
+            path: format!("{dir}/disabled-mods"),
+            add,
+            remove,
+        });
+    }
+    ops
+}
+
+/// What only one profile can say: files outside OneConfig, and PolyPlus's
+/// first-run choices in the profile that opens first
+fn global_ops(active_dir: &str, global: &Global) -> Vec<FileOp> {
+    let mut ops = Vec::new();
+    for (file, patch) in &global.json {
+        ops.push(FileOp::MergeJson {
+            path: format!("config/{file}"),
+            value: patch.clone(),
+        });
+    }
+    for (file, pairs) in &global.toml {
+        ops.push(FileOp::SetLines {
+            path: format!("config/{file}"),
+            sep: " = ".into(),
+            pairs: pairs.clone(),
+        });
+    }
+    if !global.options.is_empty() {
+        ops.push(FileOp::SetLines {
+            path: "options.txt".into(),
+            sep: ":".into(),
+            pairs: global.options.clone(),
+        });
+    }
+    for marker in &global.markers {
+        ops.push(FileOp::CreateFile {
+            path: format!("config/{marker}"),
+            text: String::new(),
+        });
+    }
+    if !global.vanilla_moved.is_empty() {
+        ops.push(FileOp::EditLineSet {
+            path: "config/vanillahud-customized".into(),
+            add: global.vanilla_moved.clone(),
+            remove: Vec::new(),
+        });
+    }
+    if !global.polyplus.is_empty() {
+        ops.push(FileOp::MergeJson {
+            path: format!("{active_dir}/polyplus.json"),
+            value: global.polyplus.clone(),
+        });
+    }
+    ops
+}
+
+/// Every change bringing `profiles` over makes; the source's active profile
+/// becomes the one that opens first
+pub(super) fn plan(profiles: &[SettingsProfile]) -> SettingsPlan {
+    if profiles.is_empty() {
+        return SettingsPlan::default();
+    }
+    let names = profile_names(profiles);
+    let active_index = profiles.iter().position(|p| p.active).unwrap_or(0);
+    let mut plan = SettingsPlan {
+        active: names[active_index].clone(),
+        ..SettingsPlan::default()
+    };
+    for (i, (profile, name)) in profiles.iter().zip(&names).enumerate() {
+        let files = mods::render(profile);
+        let dir = profile_dir(name);
+        if i == active_index {
+            plan.global = global_ops(&dir, &files.global);
+        }
+        plan.profiles.push(PlannedProfile {
+            name: name.clone(),
+            source_name: profile.name.clone(),
+            is_default: name == DEFAULT_PROFILE,
+            active: i == active_index,
+            huds: files
+                .huds
+                .iter()
+                .filter(|(_, hud)| hud.get("hidden") != Some(&Value::Bool(true)))
+                .count(),
+            ops: profile_ops(&dir, &files),
+            dir,
+        });
+    }
+    let mut unmatched: Vec<String> = profiles
+        .iter()
+        .flat_map(|p| p.unmatched.iter().cloned())
+        .collect();
+    unmatched.sort_by_key(|name| name.to_lowercase());
+    unmatched.dedup();
+    plan.unmatched = unmatched;
+    plan
+}
+
+/// Carries out [`FileOp`]s on a game folder, copying anything it changes
+/// aside first
+struct Executor {
     game_dir: PathBuf,
     backup: PathBuf,
     backed_up: bool,
@@ -155,13 +422,26 @@ struct Writer {
     written: BTreeSet<PathBuf>,
 }
 
-impl Writer {
+impl Executor {
     async fn read_object(path: &Path) -> Option<Map<String, Value>> {
         let text = polyio::read_to_string(path).await.ok()?;
         match serde_json::from_str::<Value>(&text).ok()? {
             Value::Object(map) => Some(map),
             _ => None,
         }
+    }
+
+    /// A relative op path inside the game folder; `None` for one that would
+    /// leave it
+    fn resolve(&self, relative: &str) -> Option<PathBuf> {
+        let mut path = self.game_dir.clone();
+        for part in relative.split('/') {
+            if part.is_empty() || part == "." || part == ".." || part.contains(['\\', ':']) {
+                return None;
+            }
+            path.push(part);
+        }
+        Some(path)
     }
 
     /// Copies `path` aside before it is changed
@@ -184,131 +464,6 @@ impl Writer {
         Ok(())
     }
 
-    async fn write_json(&mut self, path: &Path, value: &Map<String, Value>) -> LauncherResult<()> {
-        self.keep(path).await?;
-        if let Some(parent) = path.parent() {
-            polyio::create_dir_all(parent).await?;
-        }
-        let text = serde_json::to_string_pretty(value)?;
-        polyio::write(path, text.into_bytes()).await?;
-        Ok(())
-    }
-
-    async fn merge_json(&mut self, path: &Path, patch: &Map<String, Value>) -> LauncherResult<()> {
-        let mut base = Self::read_object(path).await.unwrap_or_default();
-        let before = base.clone();
-        merge(&mut base, patch);
-        if base != before || !path.is_file() {
-            self.write_json(path, &base).await?;
-        }
-        Ok(())
-    }
-
-    /// Lays one profile's files down. HUDs of the classes this import
-    /// manages that are already there go (to the backup) first, so nothing
-    /// shows twice
-    async fn write_profile(&mut self, dir: &Path, files: &ProfileFiles) -> LauncherResult<()> {
-        let huds_dir = dir.join("huds");
-        let fixed: BTreeSet<&str> = files
-            .huds
-            .iter()
-            .filter(|(name, _)| mods::is_fixed_hud_file(name))
-            .map(|(name, _)| name.as_str())
-            .collect();
-        if let Ok(mut entries) = polyio::read_dir(&huds_dir).await {
-            while let Ok(Some(entry)) = entries.next_entry().await {
-                let path = entry.path();
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if fixed.contains(name.as_str()) || !path.is_file() {
-                    continue;
-                }
-                let class = Self::read_object(&path).await.and_then(|map| {
-                    map.get("hudClass")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                });
-                if class.is_some_and(|class| mods::is_replaceable_hud(&class)) {
-                    self.keep(&path).await?;
-                    polyio::remove_file(&path).await?;
-                }
-            }
-        }
-
-        for (name, hud) in &files.huds {
-            let path = huds_dir.join(name);
-            if mods::is_fixed_hud_file(name) {
-                self.merge_json(&path, hud).await?;
-            } else {
-                self.write_json(&path, hud).await?;
-            }
-        }
-
-        let registry_path = dir.join("hud-registry.json");
-        let mut registry = Self::read_object(&registry_path).await.unwrap_or_default();
-        let mut known: BTreeSet<String> = registry
-            .get("knownHuds")
-            .and_then(Value::as_array)
-            .map(|list| {
-                list.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let before = known.len();
-        known.extend(files.known_huds.iter().cloned());
-        if known.len() != before || !registry_path.is_file() {
-            registry.insert("knownHuds".into(), json!(known));
-            registry
-                .entry("knownGroups")
-                .or_insert_with(|| Value::Array(Vec::new()));
-            self.write_json(&registry_path, &registry).await?;
-        }
-
-        for (file, patch) in &files.configs {
-            self.merge_json(&dir.join(file), patch).await?;
-        }
-
-        // Without its migration mark VanillaHUD treats the files above as
-        // old ones and takes their positions away
-        if files
-            .huds
-            .iter()
-            .any(|(name, _)| mods::is_fixed_hud_file(name))
-        {
-            let mark = self.game_dir.join("config").join("vanillahud-migration");
-            if !mark.exists() {
-                self.write_text(&mark, VANILLAHUD_MIGRATION.to_string())
-                    .await?;
-            }
-        }
-
-        if !files.disabled_mods.is_empty() {
-            let path = dir.join("disabled-mods");
-            let text = polyio::read_to_string(&path).await.unwrap_or_default();
-            let mut ids: BTreeSet<String> = text
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .map(str::to_string)
-                .collect();
-            for (id, disabled) in &files.disabled_mods {
-                if *disabled {
-                    ids.insert(id.clone());
-                } else {
-                    ids.remove(id);
-                }
-            }
-            let mut out: String = ids.into_iter().collect::<Vec<_>>().join("\n");
-            if !out.is_empty() {
-                out.push('\n');
-            }
-            if out != text {
-                self.write_text(&path, out).await?;
-            }
-        }
-        Ok(())
-    }
-
     async fn write_text(&mut self, path: &Path, text: String) -> LauncherResult<()> {
         self.keep(path).await?;
         if let Some(parent) = path.parent() {
@@ -318,61 +473,114 @@ impl Writer {
         Ok(())
     }
 
-    /// Sets `key<sep>value` lines in a flat text config, keeping the rest
-    async fn set_lines(
+    async fn write_json(&mut self, path: &Path, value: &Map<String, Value>) -> LauncherResult<()> {
+        let text = serde_json::to_string_pretty(value)?;
+        self.write_text(path, text).await
+    }
+
+    async fn remove_huds(
         &mut self,
-        path: &Path,
-        sep: &str,
-        pairs: &[(String, String)],
+        dir: &Path,
+        classes: &[String],
+        keep: &[String],
     ) -> LauncherResult<()> {
-        let text = polyio::read_to_string(path).await.unwrap_or_default();
-        let updated = set_lines(&text, sep, pairs);
-        if updated != text {
-            self.write_text(path, updated).await?;
+        let Ok(mut entries) = polyio::read_dir(dir).await else {
+            return Ok(());
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let file = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if keep.contains(&name) || !file.is_file() {
+                continue;
+            }
+            let class = Self::read_object(&file).await.and_then(|map| {
+                map.get("hudClass")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            });
+            if class.is_some_and(|class| classes.contains(&class)) {
+                self.keep(&file).await?;
+                polyio::remove_file(&file).await?;
+            }
         }
         Ok(())
     }
 
-    /// What only one profile can say: files outside OneConfig, and
-    /// PolyPlus's first-run choices in the profile that opens first
-    async fn write_global(&mut self, active_dir: &Path, global: &Global) -> LauncherResult<()> {
-        let config = self.game_dir.join("config");
-        for (file, patch) in &global.json {
-            self.merge_json(&config.join(file), patch).await?;
-        }
-        for (file, pairs) in &global.toml {
-            self.set_lines(&config.join(file), " = ", pairs).await?;
-        }
-        if !global.options.is_empty() {
-            let options = self.game_dir.join("options.txt");
-            self.set_lines(&options, ":", &global.options).await?;
-        }
-        for marker in &global.markers {
-            let path = config.join(marker);
-            if !path.exists() {
-                self.write_text(&path, String::new()).await?;
+    async fn run(&mut self, op: &FileOp) -> LauncherResult<()> {
+        let relative = match op {
+            FileOp::RemoveHuds { dir, .. } => dir,
+            FileOp::WriteJson { path, .. }
+            | FileOp::MergeJson { path, .. }
+            | FileOp::SetLines { path, .. }
+            | FileOp::EditLineSet { path, .. }
+            | FileOp::AddToJsonArray { path, .. }
+            | FileOp::CreateFile { path, .. } => path,
+        };
+        let Some(path) = self.resolve(relative) else {
+            tracing::warn!(
+                path = relative,
+                "skipped a settings change outside the game folder"
+            );
+            return Ok(());
+        };
+        match op {
+            FileOp::RemoveHuds { classes, keep, .. } => {
+                self.remove_huds(&path, classes, keep).await?;
             }
-        }
-        if !global.vanilla_moved.is_empty() {
-            let path = config.join("vanillahud-customized");
-            let text = polyio::read_to_string(&path).await.unwrap_or_default();
-            let mut names: BTreeSet<String> = text
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .map(str::to_string)
-                .collect();
-            let before = names.len();
-            names.extend(global.vanilla_moved.iter().cloned());
-            if names.len() != before {
-                let mut out = names.into_iter().collect::<Vec<_>>().join("\n");
-                out.push('\n');
-                self.write_text(&path, out).await?;
+            FileOp::WriteJson { value, .. } => self.write_json(&path, value).await?,
+            FileOp::MergeJson { value, .. } => {
+                let mut base = Self::read_object(&path).await.unwrap_or_default();
+                let before = base.clone();
+                merge(&mut base, value);
+                if base != before || !path.is_file() {
+                    self.write_json(&path, &base).await?;
+                }
             }
-        }
-        if !global.polyplus.is_empty() {
-            self.merge_json(&active_dir.join("polyplus.json"), &global.polyplus)
-                .await?;
+            FileOp::SetLines { sep, pairs, .. } => {
+                let text = polyio::read_to_string(&path).await.unwrap_or_default();
+                let updated = set_lines(&text, sep, pairs);
+                if updated != text {
+                    self.write_text(&path, updated).await?;
+                }
+            }
+            FileOp::EditLineSet { add, remove, .. } => {
+                let text = polyio::read_to_string(&path).await.unwrap_or_default();
+                let updated = edit_line_set(&text, add, remove);
+                if updated != text {
+                    self.write_text(&path, updated).await?;
+                }
+            }
+            FileOp::AddToJsonArray {
+                key,
+                values,
+                defaults,
+                ..
+            } => {
+                let mut object = Self::read_object(&path).await.unwrap_or_default();
+                let mut known: BTreeSet<String> = object
+                    .get(key)
+                    .and_then(Value::as_array)
+                    .map(|list| {
+                        list.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let before = known.len();
+                known.extend(values.iter().cloned());
+                if known.len() != before || !path.is_file() {
+                    object.insert(key.clone(), json!(known));
+                    for (key, value) in defaults {
+                        object.entry(key.clone()).or_insert_with(|| value.clone());
+                    }
+                    self.write_json(&path, &object).await?;
+                }
+            }
+            FileOp::CreateFile { text, .. } => {
+                if !path.exists() {
+                    self.write_text(&path, text.clone()).await?;
+                }
+            }
         }
         Ok(())
     }
@@ -400,17 +608,36 @@ pub(super) fn set_lines(text: &str, sep: &str, pairs: &[(String, String)]) -> St
     out
 }
 
-/// Writes every profile into `game_dir` and makes the source's active one
-/// OneConfig's active profile
-pub(super) async fn write(
-    profiles: &[SettingsProfile],
+/// One entry per line, sorted, with `add` in and `remove` out
+pub(super) fn edit_line_set(text: &str, add: &[String], remove: &[String]) -> String {
+    let mut entries: BTreeSet<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+    entries.extend(add.iter().cloned());
+    for entry in remove {
+        entries.remove(entry);
+    }
+    let mut out = entries.into_iter().collect::<Vec<_>>().join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+/// Carries `plan` out in `game_dir` and makes its active profile OneConfig's
+/// active one: what the game does with a handed-over plan, done here
+pub(super) async fn execute(
+    plan: &SettingsPlan,
     game_dir: &Path,
 ) -> LauncherResult<AppliedSettings> {
-    if profiles.is_empty() {
+    if plan.profiles.is_empty() {
         return Ok(AppliedSettings::default());
     }
     let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
-    let mut writer = Writer {
+    let mut executor = Executor {
         game_dir: game_dir.to_path_buf(),
         backup: game_dir
             .join("oneconfig")
@@ -419,37 +646,16 @@ pub(super) async fn write(
         backed_up: false,
         written: BTreeSet::new(),
     };
-
-    let names = profile_names(profiles);
-    let active_index = profiles.iter().position(|p| p.active).unwrap_or(0);
-    let mut applied = AppliedSettings::default();
-    for (i, (profile, name)) in profiles.iter().zip(&names).enumerate() {
-        let files = mods::render(profile);
-        let dir = profile_dir(game_dir, name);
-        if i == active_index {
-            applied.huds = files
-                .huds
-                .iter()
-                .filter(|(_, hud)| hud.get("hidden") != Some(&Value::Bool(true)))
-                .count();
-            writer.write_global(&dir, &files.global).await?;
-        }
-        writer.write_profile(&dir, &files).await?;
+    for op in plan
+        .global
+        .iter()
+        .chain(plan.profiles.iter().flat_map(|p| &p.ops))
+    {
+        executor.run(op).await?;
     }
-    applied.active = names[active_index].clone();
 
-    let mut state = serde_json::Map::new();
-    state.insert(
-        "activeProfile".into(),
-        json!(if applied.active == DEFAULT_PROFILE {
-            ""
-        } else {
-            applied.active.as_str()
-        }),
-    );
     let state_path = game_dir.join("oneconfig").join("profiles.json");
-    let existing = Writer::read_object(&state_path).await;
-    let mut full = existing.unwrap_or_else(|| {
+    let mut state = Executor::read_object(&state_path).await.unwrap_or_else(|| {
         let mut defaults = Map::new();
         defaults.insert("ownedProfileSubdirs".into(), json!(["huds"]));
         defaults.insert("profileIcons".into(), json!([]));
@@ -457,21 +663,18 @@ pub(super) async fn write(
         defaults.insert("favoriteProfiles".into(), json!([]));
         defaults
     });
-    merge(&mut full, &state);
-    writer.write_json(&state_path, &full).await?;
+    state.insert(
+        "activeProfile".into(),
+        json!(if plan.active == DEFAULT_PROFILE {
+            ""
+        } else {
+            plan.active.as_str()
+        }),
+    );
+    executor.write_json(&state_path, &state).await?;
 
-    let mut ordered: Vec<String> = names.clone();
-    ordered.sort_by_key(|name| *name != applied.active);
-    ordered.dedup();
-    applied.profiles = ordered;
-    let mut unmatched: Vec<String> = profiles
-        .iter()
-        .flat_map(|p| p.unmatched.iter().cloned())
-        .collect();
-    unmatched.sort_by_key(|name| name.to_lowercase());
-    unmatched.dedup();
-    applied.unmatched = unmatched;
-    applied.backup = writer.backed_up.then_some(writer.backup);
+    let mut applied = plan.summary();
+    applied.backup = executor.backed_up.then_some(executor.backup);
     tracing::info!(
         profiles = applied.profiles.len(),
         active = %applied.active,
@@ -479,6 +682,15 @@ pub(super) async fn write(
         "brought the client's HUD and mod settings over"
     );
     Ok(applied)
+}
+
+/// Writes every profile into `game_dir` and makes the source's active one
+/// OneConfig's active profile
+pub(super) async fn write(
+    profiles: &[SettingsProfile],
+    game_dir: &Path,
+) -> LauncherResult<AppliedSettings> {
+    execute(&plan(profiles), game_dir).await
 }
 
 #[cfg(test)]

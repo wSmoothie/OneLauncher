@@ -20,8 +20,6 @@ pub(super) struct SummaryView<'a> {
     pub migration: Option<(String, String, String)>,
     /// `(profile, destination)` for every profile coming from another launcher
     pub imports: Vec<(String, String)>,
-    /// What won't come over from those launchers
-    pub import_notes: Vec<String>,
     pub ready: bool,
     /// A run is in flight both buttons stay down until it settles
     pub finishing: bool,
@@ -43,7 +41,6 @@ pub(super) fn summary_view(
         account_name,
         migration,
         imports,
-        import_notes,
         ready,
         finishing,
         failure,
@@ -105,7 +102,6 @@ pub(super) fn summary_view(
                     .map(|(name, destination)| summary_line(name, destination))
                     .collect(),
             ))
-            .children(import_notes.iter().map(|note| summary_note(note)))
             .into_element()
     };
 
@@ -328,28 +324,6 @@ fn summary_section(title: &str, note: Option<&str>, rows: Vec<Element>) -> impl 
                 .border(border_all_color(1., colors::component_border()))
                 .padding(Gaps::new_symmetric(6., 4.))
                 .children(rows),
-        )
-        .into_element()
-}
-
-/// A muted line under a section, for what was left out
-fn summary_note(text: &str) -> Element {
-    rect()
-        .horizontal()
-        .width(Size::fill())
-        .spacing(6.)
-        .padding(Gaps::new(0., 4., 0., 4.))
-        .child(
-            Icon::new(IconType::AlertTriangle)
-                .size(13.)
-                .color(colors::fg_secondary()),
-        )
-        .child(
-            label()
-                .text(text.to_string())
-                .font_size(text_size(11.))
-                .width(Size::flex(1.0))
-                .color(colors::fg_secondary()),
         )
         .into_element()
 }

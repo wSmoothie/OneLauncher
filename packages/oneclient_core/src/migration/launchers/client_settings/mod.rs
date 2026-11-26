@@ -6,9 +6,13 @@
 //! becomes a OneConfig profile of the same name in the game folder the
 //! profile is poured into, and the one the player had active stays active.
 //! Mods OneClient has no counterpart for are listed instead
+//!
+//! The launcher only reads and converts: the result is handed to the game
+//! ([`hand_over`]), whose setup brings it in where the player can see it
 
 mod crosshair;
 mod dawn;
+mod handoff;
 mod keys;
 mod lunar;
 mod model;
@@ -21,8 +25,11 @@ use serde::{Deserialize, Serialize};
 
 use super::ExternalLauncher;
 
+pub use handoff::{
+    HANDOFF_DIR, HANDOFF_FORMAT, Handoff, HandoffProfile, HudBox, hand_over, handoff, handoff_path,
+};
 pub use model::*;
-pub use oneconfig::AppliedSettings;
+pub use oneconfig::{AppliedSettings, FileOp, PlannedProfile, SettingsPlan};
 
 /// What the import screens tell the player before anything is copied
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -124,7 +131,7 @@ mod tests {
     }
 
     /// Converts a real install into a folder of your choosing, for checking
-    /// by hand: `ONECLIENT_SETTINGS_FROM=<lunar|dawn>:<settings dir>` and
+    /// by hand, leaving the game's handoff file there too: `ONECLIENT_SETTINGS_FROM=<lunar|dawn>:<settings dir>` and
     /// `ONECLIENT_SETTINGS_TO=<game dir>`
     #[tokio::test]
     #[ignore = "reads and writes folders named in the environment"]
@@ -140,6 +147,10 @@ mod tests {
         let profiles = read(launcher, Path::new(dir));
         assert!(!profiles.is_empty(), "no settings profiles in {dir}");
         println!("{:#?}", ClientSettingsSummary::of(&profiles));
+        // What the game would be handed, then the result of carrying it out
+        hand_over(launcher, &profiles, Path::new(&to))
+            .await
+            .unwrap();
         let applied = apply(&profiles, Path::new(&to)).await.unwrap();
         println!("{applied:#?}");
     }

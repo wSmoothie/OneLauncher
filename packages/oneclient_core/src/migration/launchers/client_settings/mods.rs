@@ -66,11 +66,23 @@ pub(super) fn is_fixed_hud_file(name: &str) -> bool {
 
 /// HUDs an import replaces in a profile it writes to: the ones it manages
 /// that a profile can hold many of
+#[cfg(test)]
 pub(super) fn is_replaceable_hud(class: &str) -> bool {
     MANAGED.iter().any(|kind| {
         let (managed, fixed) = hud_class(kind);
         fixed.is_none() && managed == class
     })
+}
+
+/// Every class [`is_replaceable_hud`] says yes to
+pub(super) fn replaceable_hud_classes() -> Vec<String> {
+    MANAGED
+        .iter()
+        .filter_map(|kind| {
+            let (class, fixed) = hud_class(kind);
+            fixed.is_none().then_some(class)
+        })
+        .collect()
 }
 
 /// Elements OneConfig adds by default that neither Lunar nor Dawn had
