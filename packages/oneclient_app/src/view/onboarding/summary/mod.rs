@@ -8,17 +8,18 @@ use oneclient_db::models::OverrideType;
 use crate::components::ART_PREVIEW_EDGE;
 use crate::hooks::{
     Actions, ClusterBundles, ExternalImportJob, cluster_art_url, external_launchers,
-    invalidate_cluster_queries, migration_detection, onboarding_bundles_items, try_default_account,
-    use_current_account, use_dispatch, use_external_launchers, use_migration,
-    use_onboarding_bundles, use_onboarding_selection, use_settings_snapshot,
+    feature_support, invalidate_cluster_queries, migration_detection, onboarding_bundles_items,
+    try_default_account, use_current_account, use_dispatch, use_external_launchers,
+    use_feature_support, use_migration, use_onboarding_bundles, use_onboarding_selection,
+    use_settings_snapshot,
 };
 use crate::i18n::{t, tf};
 use crate::routes::Route;
 use crate::theme::theme_display_name;
 use crate::utils::{home_cluster, sort_clusters_for_home};
 use crate::view::onboarding::{
-    bundle_plan, matching_new_cluster_id, onboarding_sources, parts_left_behind, planned_imports,
-    use_onboarding_flow,
+    ImportPlan, PlannedImport, bundle_plan, left_out_parts, matching_new_cluster_id,
+    onboarding_sources, part_label, planned_imports, use_onboarding_flow,
 };
 
 mod view;
@@ -101,64 +102,31 @@ impl Component for OnboardingSummary {
             }
         });
 
-        let import_picks = selection.imports.read().clone().unwrap_or_default();
         let import_sources = onboarding_sources(
             external_launchers(&imports_query),
             &selection.import_extra.read(),
         );
-        let merge_targets = selection.merge_targets.read().clone();
-        let planned = planned_imports(&import_sources, &import_picks, &items, &merge_targets);
-        let import_rows: Vec<(String, String)> = planned
+        let import_plan = selection.import_plan.read().clone();
+        let candidates: Vec<oneclient_core::ExternalInstance> = import_sources
             .iter()
-            .map(|(instance, target)| {
-                let destination = match target {
-                    Some(target) => tf(
-                        "oneclient.onboarding.import.destination.merge",
-                        &[&target.cluster.mc_version],
-                    ),
-                    None => t("oneclient.onboarding.import.destination.instance").to_string(),
-                };
-                (instance.name.clone(), destination)
-            })
+            .flat_map(|d| d.instances.iter().cloned())
             .collect();
-        let mut import_rows = import_rows;
-        let parts = *selection.import_parts.read();
-        let any_own = planned.iter().any(|(_, target)| target.is_none());
-        let behind = parts_left_behind(&parts, any_own);
-        if !planned.is_empty() && !behind.is_empty() {
-            import_rows.push((
-                t("oneclient.onboarding.summary.imports.left_behind").to_string(),
-                behind.join(", "),
-            ));
-        }
-        let mut import_jobs: Vec<ExternalImportJob> = planned
+        let support_query = use_feature_support(&candidates);
+        let planned = planned_imports(&import_plan, &import_sources, &items, &|instance| {
+            feature_support(&support_query, instance)
+        });
+        let import_rows = import_rows(&planned, &import_plan);
+        let import_jobs: Vec<ExternalImportJob> = planned
             .iter()
-            .map(|(instance, target)| {
-                let mut job = ExternalImportJob::as_is((*instance).clone());
-                job.choices.into_cluster = target.map(|cb| cb.cluster.id);
-                job.choices.parts = parts;
+            .map(|planned| {
+                let mut job = ExternalImportJob::as_is(planned.instance.clone());
+                job.choices.into_cluster = planned.into.map(|cb| cb.cluster.id);
+                job.choices.parts = planned.parts;
+                job.choices.settings_profiles = planned.settings_profiles.clone();
+                job.features = planned.features.clone();
                 job
             })
             .collect();
-        // One profile per client hands its HUD and mod settings to the game,
-        // whose setup brings them in: they are the client's, not the
-        // profile's, and OneClient's versions share one game folder. The
-        // last one goes last, after the worlds and options
-        let mut settled: Vec<(oneclient_core::ExternalLauncher, std::path::PathBuf)> = Vec::new();
-        for job in import_jobs.iter_mut().rev() {
-            let Some(dir) = job.instance.layout.settings_dir.clone() else {
-                continue;
-            };
-            if job.choices.into_cluster.is_none()
-                || settled
-                    .iter()
-                    .any(|(l, d)| *l == job.instance.launcher && *d == dir)
-            {
-                continue;
-            }
-            job.choices.client_settings = true;
-            settled.push((job.instance.launcher, dir));
-        }
 
         let finish_items = items.clone();
         let finish_versions = seen_versions(&items);
@@ -238,6 +206,69 @@ impl Component for OnboardingSummary {
         )
         .into_element()
     }
+}
+
+/// What the summary lists under "Coming with you": each main version, each
+/// source's new instances, and what was left out
+fn import_rows(planned: &[PlannedImport<'_>], plan: &ImportPlan) -> Vec<(String, String)> {
+    let mut rows: Vec<(String, String)> = Vec::new();
+    for job in planned.iter().rev() {
+        if let Some(target) = job.into {
+            rows.push((
+                job.instance.name.clone(),
+                tf(
+                    "oneclient.onboarding.summary.imports.main",
+                    &[&target.cluster.mc_version],
+                ),
+            ));
+        }
+    }
+    // In the order the player brought the sources over
+    let launchers: Vec<oneclient_core::ExternalLauncher> = plan
+        .finished()
+        .map(|source| source.launcher)
+        .filter(|launcher| {
+            planned
+                .iter()
+                .any(|j| j.into.is_none() && j.instance.launcher == *launcher)
+        })
+        .collect();
+    for launcher in launchers {
+        let own: Vec<&PlannedImport<'_>> = planned
+            .iter()
+            .filter(|j| j.into.is_none() && j.instance.launcher == launcher)
+            .collect();
+        let with = own.iter().filter(|j| j.features.is_some()).count();
+        let count = if own.len() == 1 {
+            t("oneclient.onboarding.summary.imports.new.one").to_string()
+        } else {
+            tf(
+                "oneclient.onboarding.summary.imports.new.other",
+                &[&own.len()],
+            )
+        };
+        let value = if with > 0 {
+            tf(
+                "oneclient.onboarding.summary.imports.with_features",
+                &[&count, &with],
+            )
+        } else {
+            count
+        };
+        rows.push((launcher.display_name().to_string(), value));
+    }
+    let left: Vec<String> = left_out_parts(plan)
+        .into_iter()
+        .filter(|p| *p != oneclient_core::Part::ClientSettings)
+        .map(|p| part_label(p, oneclient_core::ExternalLauncher::Lunar))
+        .collect();
+    if !planned.is_empty() && !left.is_empty() {
+        rows.push((
+            t("oneclient.onboarding.summary.imports.left_behind").to_string(),
+            left.join(", "),
+        ));
+    }
+    rows
 }
 
 fn build_plans(

@@ -3,9 +3,10 @@
 //! and the rest of [`ExternalLauncher::ALL`]
 //!
 //! An imported instance normally becomes its own isolated cluster with its
-//! content registered in the package store. A profile that only ran the
-//! other client's built-in features can instead be poured into one of
-//! OneClient's own clusters (see [`ImportChoices::into_cluster`])
+//! content registered in the package store. Any instance can instead be
+//! poured into one of OneClient's own clusters (see
+//! [`ImportChoices::into_cluster`]): its worlds, servers and settings come
+//! along, its mods stay behind
 
 mod archive;
 pub mod atlauncher;
@@ -25,7 +26,9 @@ pub mod labymod;
 pub mod lunar;
 pub mod minecraft_launcher;
 pub mod modrinth_app;
+mod nbt_peek;
 pub mod norisk;
+mod parts;
 pub mod pcl;
 pub mod pojav;
 pub mod polymerium;
@@ -33,6 +36,7 @@ pub mod prism;
 pub mod retired_clients;
 mod screen;
 pub mod sklauncher;
+mod survey;
 pub mod technic;
 pub mod tlauncher;
 mod version_json;
@@ -49,13 +53,13 @@ pub use archive::{
     InstanceArchive, discard_instance_archive, is_instance_archive, open_instance_archive,
     sweep_instance_archives,
 };
-pub use import::{
-    ExternalImportReport, ImportChoices, ImportParts, alternative_version_id, import_instance,
-};
+pub use import::{ExternalImportReport, ImportChoices, alternative_version_id, import_instance};
+pub use parts::{Part, PartSet};
 pub use screen::{
     FlaggedImportMod, ImportAlternative, ScreenedInstance, UnpublishedCheck, UnpublishedFile,
     find_unpublished_mods, instance_mods_stamp, screen_instances, screen_modpack_file,
 };
+pub use survey::{CancellationToken, ImportSurvey, PartFinding, survey_counts, survey_sizes};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ExternalLauncher {
@@ -192,47 +196,56 @@ impl ExternalLauncher {
         }
     }
 
-    /// Clients whose players mostly run the built-in features rather than
-    /// their own mod lists, so their profiles are offered a place in
-    /// OneClient's own versions first
-    pub fn is_client(self) -> bool {
-        matches!(
-            self,
-            Self::MinecraftLauncher
-                | Self::Lunar
-                | Self::Dawn
-                | Self::TLauncher
-                | Self::LegacyLauncher
-                | Self::SkLauncher
-                | Self::Badlion
-                | Self::Feather
-                | Self::LabyMod
-                | Self::NoRisk
-                | Self::Salwyrr
-                | Self::PvpLounge
-        )
-    }
-
-    /// Launchers whose instances are what players keep there, so every one
-    /// of them comes along unless the player says otherwise
-    pub fn keeps_instances(self) -> bool {
-        matches!(
-            self,
+    /// Whether players come from here for the product's own built-in
+    /// features (a client) or for instances they made themselves (a
+    /// launcher). Decides the import screens' wording, grouping and
+    /// defaults; where each instance goes is still decided per instance
+    pub fn kind(self) -> SourceKind {
+        match self {
+            Self::Lunar
+            | Self::Dawn
+            | Self::Feather
+            | Self::Badlion
+            | Self::LabyMod
+            | Self::NoRisk
+            | Self::Salwyrr
+            | Self::PvpLounge => SourceKind::Client,
+            // The Minecraft Launcher and its look-alikes run versions and
+            // loaders the player picked and add no features of their own;
+            // their vanilla installs still go into OneClient's versions per
+            // instance (`ImportHints::client_profile`)
             Self::Prism
-                | Self::PolyMc
-                | Self::MultiMc
-                | Self::ModrinthApp
-                | Self::CurseForge
-                | Self::AtLauncher
-                | Self::GdLauncher
-                | Self::GdLauncherLegacy
-                | Self::FtbApp
-                | Self::Technic
-                | Self::Xmcl
-                | Self::Polymerium
-                | Self::Crystal
-        )
+            | Self::PolyMc
+            | Self::MultiMc
+            | Self::ModrinthApp
+            | Self::MinecraftLauncher
+            | Self::CurseForge
+            | Self::AtLauncher
+            | Self::GdLauncher
+            | Self::GdLauncherLegacy
+            | Self::FtbApp
+            | Self::Technic
+            | Self::Xmcl
+            | Self::Polymerium
+            | Self::Hmcl
+            | Self::Pcl
+            | Self::BakaXl
+            | Self::TLauncher
+            | Self::LegacyLauncher
+            | Self::SkLauncher
+            | Self::Pojav
+            | Self::Crystal => SourceKind::Launcher,
+        }
     }
+}
+
+/// What kind of product an install is, for the import screens
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SourceKind {
+    /// Players run its built-in features; its versions become OneClient's own
+    Client,
+    /// Players keep instances of their own there, each with its mod list
+    Launcher,
 }
 
 /// Only the overrides the source instance actually set; anything left `None`
@@ -906,6 +919,46 @@ fn env_dir(var: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_launcher_is_a_client_or_a_launcher() {
+        let clients = [
+            ExternalLauncher::Lunar,
+            ExternalLauncher::Dawn,
+            ExternalLauncher::Feather,
+            ExternalLauncher::Badlion,
+            ExternalLauncher::LabyMod,
+            ExternalLauncher::NoRisk,
+            ExternalLauncher::Salwyrr,
+            ExternalLauncher::PvpLounge,
+        ];
+        for launcher in ExternalLauncher::ALL {
+            let expected = if clients.contains(launcher) {
+                SourceKind::Client
+            } else {
+                SourceKind::Launcher
+            };
+            assert_eq!(launcher.kind(), expected, "{}", launcher.display_name());
+        }
+        // The edge cases the import screens were designed around
+        for launcher in [
+            ExternalLauncher::MinecraftLauncher,
+            ExternalLauncher::TLauncher,
+            ExternalLauncher::LegacyLauncher,
+            ExternalLauncher::SkLauncher,
+            ExternalLauncher::Prism,
+            ExternalLauncher::ModrinthApp,
+            ExternalLauncher::Hmcl,
+            ExternalLauncher::Pcl,
+            ExternalLauncher::BakaXl,
+            ExternalLauncher::Pojav,
+            ExternalLauncher::Crystal,
+        ] {
+            assert_eq!(launcher.kind(), SourceKind::Launcher);
+        }
+        assert_eq!(ExternalLauncher::Badlion.kind(), SourceKind::Client);
+        assert_eq!(ExternalLauncher::ALL.len(), 29, "a new launcher needs a class");
+    }
 
     #[tokio::test]
     async fn the_same_folder_matches_however_it_is_spelled() {

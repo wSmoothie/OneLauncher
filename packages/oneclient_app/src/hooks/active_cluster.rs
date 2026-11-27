@@ -185,20 +185,6 @@ pub fn use_browser_state_store() -> State<HashMap<String, BrowserUiState>> {
     consume_root_context::<BrowserStateStore>().0
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ImportMode {
-    /// Into OneClient's own cluster for the version
-    Merge,
-    /// As an instance of its own
-    Instance,
-}
-
-pub type ImportPicks = HashMap<String, ImportMode>;
-
-/// The OneClient version the player sent a profile to instead of its
-/// automatic match: import key -> cluster id
-pub type MergeTargets = HashMap<String, i64>;
-
 #[derive(Clone)]
 pub struct OnboardingSelectionState {
     pub selected: State<HashSet<String>>,
@@ -212,16 +198,9 @@ pub struct OnboardingSelectionState {
     /// `None` = don't import
     pub import_folder: State<Option<String>>,
     pub import_dedicated: State<bool>,
-    /// Profiles from other launchers to bring over, by import key; `None`
-    /// until the import step settles its defaults
-    pub imports: State<Option<ImportPicks>>,
-    /// The launcher the player said they come from; `Some(None)`, starting
-    /// fresh, until they pick one
-    pub import_from: State<Option<Option<oneclient_core::ExternalLauncher>>>,
-    /// What comes along with every imported profile
-    pub import_parts: State<oneclient_core::ImportParts>,
-    /// Profiles the player sent to another OneClient version
-    pub merge_targets: State<MergeTargets>,
+    /// Which instances come over from which launchers, and how; starting
+    /// fresh until the player picks a source
+    pub import_plan: State<crate::view::onboarding::ImportPlan>,
     /// Installs the player pointed at by hand, on top of the ones found
     pub import_extra: State<Vec<oneclient_core::ExternalDetection>>,
     pub picks_location: State<bool>,

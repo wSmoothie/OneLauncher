@@ -1,0 +1,413 @@
+//! The installs the step offers and the words and pictures used for them
+
+use freya::prelude::*;
+use oneclient_common::domain::GameLoader;
+use oneclient_core::{ExternalDetection, ExternalInstance, ExternalLauncher, same_external_folder};
+
+use crate::AppAssets;
+use crate::components::{Icon, IconType};
+use crate::hooks::ClusterBundles;
+use crate::i18n::{t, tf};
+use crate::ui::relative_since;
+
+pub(crate) fn import_key(instance: &ExternalInstance) -> String {
+    format!(
+        "{}|{}|{}",
+        instance.launcher.id(),
+        instance.id,
+        instance.game_dir.display()
+    )
+}
+
+pub(crate) fn source_id(detection: &ExternalDetection) -> String {
+    format!("{}|{}", detection.launcher.id(), detection.root.display())
+}
+
+/// The order players are offered launchers in: the featured ones, then
+/// the rest by how many players use them
+pub(crate) fn launcher_rank(launcher: ExternalLauncher) -> u8 {
+    match launcher {
+        ExternalLauncher::Lunar => 0,
+        ExternalLauncher::Dawn => 1,
+        ExternalLauncher::ModrinthApp => 2,
+        ExternalLauncher::Prism => 3,
+        ExternalLauncher::MinecraftLauncher => 4,
+        ExternalLauncher::CurseForge => 5,
+        ExternalLauncher::Badlion => 6,
+        ExternalLauncher::Feather => 7,
+        ExternalLauncher::LabyMod => 8,
+        ExternalLauncher::TLauncher => 9,
+        ExternalLauncher::AtLauncher => 10,
+        ExternalLauncher::GdLauncher => 11,
+        ExternalLauncher::FtbApp => 12,
+        ExternalLauncher::SkLauncher => 13,
+        ExternalLauncher::Technic => 14,
+        ExternalLauncher::Hmcl => 15,
+        ExternalLauncher::Pcl => 16,
+        ExternalLauncher::Xmcl => 17,
+        ExternalLauncher::LegacyLauncher => 18,
+        ExternalLauncher::NoRisk => 19,
+        ExternalLauncher::MultiMc => 20,
+        ExternalLauncher::PolyMc => 21,
+        ExternalLauncher::GdLauncherLegacy => 22,
+        ExternalLauncher::BakaXl => 23,
+        ExternalLauncher::Salwyrr => 24,
+        ExternalLauncher::PvpLounge => 25,
+        ExternalLauncher::Crystal => 26,
+        ExternalLauncher::Polymerium => 27,
+        ExternalLauncher::Pojav => 28,
+    }
+}
+
+/// The launchers worth offering, in the order above, each listing what was
+/// played last first
+pub(crate) fn import_sources(found: Vec<ExternalDetection>) -> Vec<ExternalDetection> {
+    let mut found: Vec<ExternalDetection> = found
+        .into_iter()
+        .filter(|d| d.instances.iter().any(|i| i.unsupported_loader.is_none()))
+        .collect();
+    for detection in &mut found {
+        detection
+            .instances
+            .sort_by(|a, b| b.hints.last_played.cmp(&a.hints.last_played));
+    }
+    found.sort_by_key(|d| launcher_rank(d.launcher));
+    found
+}
+
+/// What the step lists: the installs found on this PC plus any the player
+/// pointed at by hand, each install once
+pub(crate) fn onboarding_sources(
+    found: Option<Vec<ExternalDetection>>,
+    extra: &[ExternalDetection],
+) -> Vec<ExternalDetection> {
+    let mut all = found.unwrap_or_default();
+    for added in extra {
+        if !all
+            .iter()
+            .any(|d| same_external_folder(&d.root, &added.root))
+        {
+            all.push(added.clone());
+        }
+    }
+    import_sources(all)
+}
+
+pub(crate) fn version_parts(version: &str) -> Vec<u32> {
+    version
+        .split(|c: char| !c.is_ascii_digit())
+        .map_while(|part| part.parse().ok())
+        .collect()
+}
+
+/// `1.21.11` and `1.21.4` are both 1.21; `26.1.2` is 26.1
+pub(crate) fn version_family(version: &str) -> Vec<u32> {
+    version_parts(version).into_iter().take(2).collect()
+}
+
+/// OneClient's own cluster closest to the instance: its exact version, or
+/// the newest one of the same family. Any instance can go into it; only
+/// its worlds, servers and settings do
+pub(crate) fn merge_target<'a>(
+    instance: &ExternalInstance,
+    items: &'a [ClusterBundles],
+) -> Option<&'a ClusterBundles> {
+    if instance.unsupported_loader.is_some() {
+        return None;
+    }
+    if let Some(exact) = items
+        .iter()
+        .find(|cb| cb.cluster.mc_version == instance.mc_version)
+    {
+        return Some(exact);
+    }
+    let family = version_family(&instance.mc_version);
+    items
+        .iter()
+        .filter(|cb| !family.is_empty() && version_family(&cb.cluster.mc_version) == family)
+        .max_by_key(|cb| version_parts(&cb.cluster.mc_version))
+}
+
+/// The launchers most players come from; everything else waits on the
+/// "Don't see your launcher?" page
+pub(crate) fn is_featured(launcher: ExternalLauncher) -> bool {
+    matches!(
+        launcher,
+        ExternalLauncher::Lunar
+            | ExternalLauncher::Dawn
+            | ExternalLauncher::ModrinthApp
+            | ExternalLauncher::Prism
+            | ExternalLauncher::MinecraftLauncher
+    )
+}
+
+pub(crate) fn newest_of(detection: &ExternalDetection) -> Option<i64> {
+    detection
+        .instances
+        .iter()
+        .filter_map(|i| i.hints.last_played)
+        .max()
+}
+
+/// Where the launcher's own logo is bundled
+pub(crate) fn logo_asset(launcher: ExternalLauncher) -> String {
+    match launcher {
+        ExternalLauncher::MinecraftLauncher => "launchers/minecraft.png".to_string(),
+        other => format!("launchers/{}.png", other.id()),
+    }
+}
+
+/// The launcher's own logo
+pub(crate) fn launcher_logo(launcher: ExternalLauncher, size: f32) -> Element {
+    let asset = logo_asset(launcher);
+    match AppAssets::get_bytes(&asset) {
+        Some(bytes) => ImageViewer::new((asset, bytes))
+            .width(Size::px(size))
+            .height(Size::px(size))
+            .aspect_ratio(AspectRatio::Min)
+            .into_element(),
+        None => {
+            let icon = match launcher {
+                ExternalLauncher::ModrinthApp => IconType::Modrinth,
+                _ => IconType::Cube01,
+            };
+            rect()
+                .center()
+                .width(Size::px(size))
+                .height(Size::px(size))
+                .child(Icon::new(icon).size(size * 0.9))
+                .into_element()
+        }
+    }
+}
+
+pub(crate) fn played_ago(secs: Option<i64>) -> Option<String> {
+    let at = chrono::DateTime::from_timestamp(secs?, 0)?;
+    Some(tf(
+        "oneclient.onboarding.import.played",
+        &[&relative_since(at)],
+    ))
+}
+
+pub(crate) fn instances_text(n: usize) -> String {
+    count_text(
+        n,
+        "oneclient.onboarding.import.instances.one",
+        "oneclient.onboarding.import.instances.other",
+    )
+}
+
+pub(crate) fn count_text(n: usize, one: &'static str, many: &'static str) -> String {
+    if n == 1 {
+        t(one).to_string()
+    } else {
+        tf(many, &[&n])
+    }
+}
+
+/// What an instance runs: its loader, or for a client's built-in versions
+/// the client itself
+pub(crate) fn loader_text(instance: &ExternalInstance) -> String {
+    // Lunar runs Badlion and plain vanilla profiles too
+    let client = instance.hints.badge.unwrap_or(instance.launcher);
+    if is_client_build(instance) {
+        return client.display_name().to_string();
+    }
+    match instance.loader {
+        GameLoader::Vanilla => t("oneclient.onboarding.import.vanilla").to_string(),
+        loader => loader.to_string(),
+    }
+}
+
+/// One of a client's own builds (Lunar 1.8.9, a Lunar-run Badlion), whose
+/// loader is the client's business rather than the player's
+pub(crate) fn is_client_build(instance: &ExternalInstance) -> bool {
+    let client = instance.hints.badge.unwrap_or(instance.launcher);
+    instance.hints.client_profile && client.kind() == oneclient_core::SourceKind::Client
+}
+
+/// The short chip on a card's picture; a client's own builds have none,
+/// their meta line names the client
+pub(crate) fn loader_chip(instance: &ExternalInstance) -> Option<String> {
+    if is_client_build(instance) {
+        return None;
+    }
+    if instance.linked_pack.is_some() || instance.hints.not_installed {
+        return Some(t("oneclient.onboarding.import.modpack").to_string());
+    }
+    Some(match instance.loader {
+        GameLoader::Vanilla => t("oneclient.onboarding.import.vanilla").to_string(),
+        loader => loader.to_string(),
+    })
+}
+
+/// `1.21.4 · 84 mods · 2 worlds`
+pub(crate) fn details_line(instance: &ExternalInstance) -> String {
+    let hints = &instance.hints;
+    let mut parts = vec![instance.mc_version.clone()];
+    if instance.hints.client_profile || instance.loader == GameLoader::Vanilla {
+        parts.push(loader_text(instance));
+    }
+    if hints.mods > 0 {
+        parts.push(count_text(
+            hints.mods,
+            "oneclient.onboarding.import.mods.one",
+            "oneclient.onboarding.import.mods.other",
+        ));
+    }
+    if hints.worlds > 0 {
+        parts.push(count_text(
+            hints.worlds,
+            "oneclient.onboarding.import.worlds.one",
+            "oneclient.onboarding.import.worlds.other",
+        ));
+    }
+    parts.join(" · ")
+}
+
+/// `2.4 GB`, `310 MB`
+pub(crate) fn size_text(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64 / 1024.;
+    let mut unit = 0;
+    while value >= 1000. && unit < UNITS.len() - 1 {
+        value /= 1024.;
+        unit += 1;
+    }
+    if value < 10. && unit > 0 {
+        format!("{value:.1} {}", UNITS[unit])
+    } else {
+        format!("{:.0} {}", value.max(1.), UNITS[unit])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::view::onboarding::test_support::cluster;
+    use std::path::PathBuf;
+
+    fn instance(launcher: ExternalLauncher, id: &str, version: &str) -> ExternalInstance {
+        let mut i = ExternalInstance {
+            launcher,
+            id: id.to_string(),
+            name: id.to_string(),
+            game_dir: PathBuf::from(id),
+            mc_version: version.to_string(),
+            loader: GameLoader::Vanilla,
+            loader_version: None,
+            icon: None,
+            notes: None,
+            groups: Vec::new(),
+            played_secs: 0,
+            settings: Default::default(),
+            linked_pack: None,
+            unsupported_loader: None,
+            skipped_parts: Vec::new(),
+            layout: Default::default(),
+            hints: Default::default(),
+        };
+        i.hints.client_profile = launcher.kind() == oneclient_core::SourceKind::Client;
+        i
+    }
+
+    fn item(id: i64, version: &str) -> ClusterBundles {
+        let mut c = cluster(id);
+        c.mc_version = version.to_string();
+        ClusterBundles {
+            cluster: c,
+            archives: Vec::new(),
+        }
+    }
+
+    fn detection(
+        launcher: ExternalLauncher,
+        instances: Vec<ExternalInstance>,
+    ) -> ExternalDetection {
+        ExternalDetection {
+            launcher,
+            root: PathBuf::from(launcher.id()),
+            instances,
+            problem: None,
+            settings: None,
+        }
+    }
+
+    #[test]
+    fn instances_land_in_the_exact_or_newest_same_family_version() {
+        let items = vec![item(1, "1.8.9"), item(2, "1.21.10"), item(3, "1.21.11")];
+        let lunar = |v| instance(ExternalLauncher::Lunar, v, v);
+        assert_eq!(
+            merge_target(&lunar("1.8.9"), &items).map(|c| c.cluster.id),
+            Some(1)
+        );
+        assert_eq!(
+            merge_target(&lunar("1.21.4"), &items).map(|c| c.cluster.id),
+            Some(3)
+        );
+        assert!(merge_target(&lunar("1.20.1"), &items).is_none(), "no guess");
+        // Any instance can opt in now, not only a client's built-ins
+        let modded = instance(ExternalLauncher::Prism, "p", "1.21.11");
+        assert_eq!(merge_target(&modded, &items).map(|c| c.cluster.id), Some(3));
+        let mut odd = modded.clone();
+        odd.unsupported_loader = Some("LiteLoader".into());
+        assert!(merge_target(&odd, &items).is_none());
+    }
+
+    #[test]
+    fn every_launcher_has_its_logo() {
+        for launcher in ExternalLauncher::ALL {
+            assert!(
+                AppAssets::get_bytes(&logo_asset(*launcher)).is_some(),
+                "{} has no logo",
+                launcher.display_name()
+            );
+        }
+    }
+
+    #[test]
+    fn launchers_are_offered_in_a_fixed_order() {
+        let order: Vec<ExternalLauncher> = import_sources(vec![
+            detection(
+                ExternalLauncher::MinecraftLauncher,
+                vec![instance(
+                    ExternalLauncher::MinecraftLauncher,
+                    "m",
+                    "1.21.11",
+                )],
+            ),
+            detection(
+                ExternalLauncher::Prism,
+                vec![instance(ExternalLauncher::Prism, "p", "1.21.11")],
+            ),
+            detection(ExternalLauncher::Dawn, Vec::new()),
+            detection(
+                ExternalLauncher::Lunar,
+                vec![instance(ExternalLauncher::Lunar, "l", "1.8.9")],
+            ),
+            detection(
+                ExternalLauncher::ModrinthApp,
+                vec![instance(ExternalLauncher::ModrinthApp, "r", "1.21.11")],
+            ),
+        ])
+        .into_iter()
+        .map(|d| d.launcher)
+        .collect();
+        assert_eq!(
+            order,
+            [
+                ExternalLauncher::Lunar,
+                ExternalLauncher::ModrinthApp,
+                ExternalLauncher::Prism,
+                ExternalLauncher::MinecraftLauncher
+            ]
+        );
+    }
+
+    #[test]
+    fn sizes_read_like_a_file_manager() {
+        assert_eq!(size_text(0), "1 KB");
+        assert_eq!(size_text(310 * 1024 * 1024), "310 MB");
+        assert_eq!(size_text(6_800 * 1024 * 1024), "6.6 GB");
+    }
+}

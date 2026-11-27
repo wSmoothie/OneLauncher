@@ -5,6 +5,7 @@ use std::sync::Arc;
 use oneclient_cluster::naming::{MAX_NAME_CHARS, validate_instance_name};
 use oneclient_common::domain::GameLoader;
 use oneclient_content::packages::ProviderId;
+use oneclient_core::clusters::features::BundleSelection;
 use oneclient_core::clusters::{ClusterKind, PackChoices};
 use oneclient_core::{
     BundleArchive, ExternalInstance, GameVersionKind, ImportAlternative, ScreenedInstance,
@@ -607,7 +608,10 @@ pub fn import_jobs(
             let screened = screening
                 .iter()
                 .find(|screened| screened.game_dir == instance.game_dir);
-            job.bundles = bundles.get(&instance.game_dir).cloned();
+            job.features = bundles
+                .get(&instance.game_dir)
+                .cloned()
+                .map(BundleSelection::Picked);
             job.reviewed = screened
                 .filter(|screened| screened.unconfirmed == 0)
                 .map(|screened| (screened.mods_stamp, screened.unpublished.clone()));
@@ -770,8 +774,11 @@ mod tests {
 
         let jobs = import_jobs(&screening, &[instance("a"), instance("b")], &bundles);
 
-        assert_eq!(jobs[0].bundles, Some(vec!["Core".to_string()]));
-        assert_eq!(jobs[1].bundles, None);
+        assert_eq!(
+            jobs[0].features,
+            Some(BundleSelection::Picked(vec!["Core".to_string()]))
+        );
+        assert_eq!(jobs[1].features, None);
         assert_eq!(jobs[0].reviewed, Some((7, Vec::new())));
         assert_eq!(jobs[1].reviewed, None);
         assert!(jobs[0].choices.skip.contains("a"));

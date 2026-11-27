@@ -1,0 +1,548 @@
+//! Bring instances over from the launchers and clients already on this PC
+//!
+//! One step of onboarding, made of short screens that each ask one thing:
+//! 1. where the player is coming from (or "Find your launcher"),
+//! 2. for that source, which instances come along. A client's own versions
+//!    (Lunar 1.8.9) are already set to become OneClient's own; anything can
+//!    be switched between a new instance and a main version on its card,
+//! 3. what comes along with them, from worlds to replays, as found,
+//! 4. whether there is another launcher to bring over, which loops back
+//!    to 2 for it.
+//!
+//! Back always undoes exactly one screen. Nothing is copied until setup
+//! finishes; the summary turns the plan into imports
+
+mod another;
+mod bring;
+mod card;
+mod frame;
+mod instances;
+pub(crate) mod plan;
+mod source;
+pub(crate) mod sources;
+
+use std::collections::HashMap;
+
+use freya::prelude::*;
+use freya::router::RouterContext;
+use oneclient_core::clusters::features::FeatureSupport;
+use oneclient_core::{ExternalDetection, ExternalInstance, ImportSurvey, Part, SourceKind};
+
+use crate::components::IconType;
+use crate::hooks::{
+    Actions, ClusterBundles, external_launchers, feature_support, import_survey,
+    onboarding_bundles_items, use_dispatch, use_external_launchers, use_feature_support,
+    use_import_survey, use_onboarding_bundles, use_onboarding_selection,
+};
+use crate::i18n::{t, tf};
+use crate::routes::Route;
+use crate::view::onboarding::{StageSlide, use_onboarding_flow, use_step_direction};
+
+use frame::{BodyFit, crumbs, import_nav, note_line, stage_frame};
+use plan::{ImportKey, ImportPlan, LARGE_TERRAIN_BYTES, Screen, SourcePlan, Stage};
+use source::{Starter, more_page, more_page_fits, source_grid};
+use sources::{import_key, source_id};
+
+pub(crate) use bring::part_label;
+pub(crate) use plan::{PlannedImport, left_out_parts, planned_imports};
+pub(crate) use sources::{import_sources, onboarding_sources};
+
+/// The bundle category that carries the client-style features (HUD mods,
+/// keystrokes, toggle sprint) players coming from Lunar or Dawn expect
+const CLIENT_CATEGORY: &str = "PvP";
+
+/// Everything the screens draw from, gathered once per render
+#[derive(Clone)]
+pub(crate) struct ImportCtx {
+    pub(crate) sources: Vec<ExternalDetection>,
+    pub(crate) items: Vec<ClusterBundles>,
+    pub(crate) plan: State<ImportPlan>,
+    pub(crate) direction: State<Option<f32>>,
+    pub(crate) menu: State<Option<ImportKey>>,
+    pub(crate) toast: State<Option<String>>,
+    pub(crate) search: State<String>,
+    pub(crate) show_unsupported: State<bool>,
+    pub(crate) extra: State<Vec<ExternalDetection>>,
+    pub(crate) support: HashMap<ImportKey, FeatureSupport>,
+    /// What the current source's picks hold, counted
+    pub(crate) counts: Option<ImportSurvey>,
+    /// The same, measured
+    pub(crate) sizes: Option<ImportSurvey>,
+    pub(crate) names: Vec<(ImportKey, String)>,
+    /// OneClient's versions and the scan are in
+    pub(crate) ready: bool,
+}
+
+impl ImportCtx {
+    pub(crate) fn name_of(&self, key: &str) -> Option<String> {
+        self.names
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, name)| name.clone())
+    }
+
+    pub(crate) fn starter(&self) -> Starter {
+        Starter {
+            plan: self.plan,
+            direction: self.direction,
+            items: self.items.clone(),
+            ready: self.ready,
+        }
+    }
+
+    pub(crate) fn detection(&self, id: &str) -> Option<&ExternalDetection> {
+        self.sources.iter().find(|d| source_id(d) == id)
+    }
+
+    /// What copying the parts left on takes, once measured
+    pub(crate) fn bytes_to_copy(&self, source: &SourcePlan) -> Option<u64> {
+        let sizes = self.sizes.as_ref()?;
+        Some(
+            sizes
+                .findings
+                .iter()
+                .filter(|f| source.parts.contains(f.part) && bring::applicable(f.part, source))
+                .filter_map(|f| f.bytes)
+                .sum(),
+        )
+    }
+}
+
+/// The picked instances of a source, for measuring
+fn picked_instances(
+    plan: &ImportPlan,
+    detection: Option<&ExternalDetection>,
+) -> Vec<ExternalInstance> {
+    let Some(detection) = detection else {
+        return Vec::new();
+    };
+    let Some(source) = plan.source(&source_id(detection)) else {
+        return Vec::new();
+    };
+    detection
+        .instances
+        .iter()
+        .filter(|i| source.picks.get(&import_key(i)).is_some_and(|p| p.selected))
+        .cloned()
+        .collect()
+}
+
+/// Where the step goes when it is left
+#[derive(Clone)]
+pub(crate) struct Leave {
+    pub(crate) back: EventHandler<()>,
+    /// With whether a client's own features were picked
+    pub(crate) forward: EventHandler<bool>,
+}
+
+#[derive(PartialEq)]
+pub struct OnboardingImport;
+
+impl Component for OnboardingImport {
+    fn render(&self) -> impl IntoElement {
+        let query = use_external_launchers();
+        let bundles_query = use_onboarding_bundles();
+        let selection = use_onboarding_selection();
+        let flow = use_onboarding_flow();
+        let entry_direction = use_step_direction();
+        let plan = selection.import_plan;
+        let extra = selection.import_extra;
+        let mut categories = selection.migrated_categories;
+        let dispatch = use_dispatch();
+
+        let found = external_launchers(&query);
+        let scanned = found.is_some();
+        let sources = onboarding_sources(found, &extra.read());
+        let items = onboarding_bundles_items(&bundles_query).unwrap_or_default();
+
+        let screen = plan.read().screen();
+        let current = screen
+            .source
+            .as_ref()
+            .and_then(|id| sources.iter().find(|d| source_id(d) == *id))
+            .cloned();
+        let picked = picked_instances(&plan.read(), current.as_ref());
+        let measuring = matches!(screen.stage, Stage::Instances | Stage::Bring);
+        let counts_query = use_import_survey(
+            if measuring {
+                picked.clone()
+            } else {
+                Vec::new()
+            },
+            false,
+        );
+        let sizes_query = use_import_survey(if measuring { picked } else { Vec::new() }, true);
+        let all_instances: Vec<ExternalInstance> = current
+            .as_ref()
+            .map(|d| d.instances.clone())
+            .unwrap_or_default();
+        let support_query = use_feature_support(&all_instances);
+        let support: HashMap<ImportKey, FeatureSupport> = all_instances
+            .iter()
+            .filter_map(|i| feature_support(&support_query, i).map(|s| (import_key(i), s)))
+            .collect();
+
+        let ui = use_import_ui();
+        let sizes = import_survey(&sizes_query);
+        let ctx = ImportCtx {
+            names: sources
+                .iter()
+                .flat_map(|d| &d.instances)
+                .map(|i| (import_key(i), i.name.clone()))
+                .collect(),
+            sources,
+            ready: scanned && !items.is_empty(),
+            items,
+            plan,
+            direction: ui.direction,
+            menu: ui.menu,
+            toast: ui.toast,
+            search: ui.search,
+            show_unsupported: ui.show_unsupported,
+            extra,
+            support,
+            counts: import_survey(&counts_query),
+            sizes: sizes.clone(),
+        };
+
+        // Distant terrain over a gigabyte starts left out: it fills in again
+        let far = sizes
+            .as_ref()
+            .and_then(|s| s.get(Part::FarTerrain))
+            .and_then(|f| f.bytes);
+        let current_id = screen.source.clone();
+        use_side_effect_with_deps(&(current_id, far), move |(id, far)| {
+            let (Some(id), Some(far)) = (id.clone(), *far) else {
+                return;
+            };
+            if far <= LARGE_TERRAIN_BYTES {
+                return;
+            }
+            let mut plan = plan;
+            let mut plan = plan.write();
+            if let Some(source) = plan.source_mut(&id)
+                && !source.parts_touched
+            {
+                source.parts.remove(Part::FarTerrain);
+            }
+        });
+
+        // A moved version is said for a few seconds
+        let toast_text = ui.toast.read().clone();
+        let mut toast = ui.toast;
+        use_side_effect_with_deps(&toast_text, move |text| {
+            if let Some(text) = text.clone() {
+                spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                    if toast.peek().as_ref() == Some(&text) {
+                        toast.set(None);
+                    }
+                });
+            }
+        });
+
+        let leave_back_route = if flow.migration {
+            Route::OnboardingMigration {}
+        } else {
+            Route::OnboardingAccount {}
+        };
+        let leave = Leave {
+            back: EventHandler::new(move |()| {
+                let _ = RouterContext::get().replace(leave_back_route.clone());
+            }),
+            forward: EventHandler::new(move |client: bool| {
+                // Coming from a client, OneClient's client-style bundle is
+                // the closest match to what the player had
+                if client {
+                    let mut wanted = categories.peek().clone().unwrap_or_default();
+                    if !wanted
+                        .iter()
+                        .any(|c| c.eq_ignore_ascii_case(CLIENT_CATEGORY))
+                    {
+                        wanted.push(CLIENT_CATEGORY.to_string());
+                    }
+                    categories.set(Some(wanted));
+                }
+                let _ = RouterContext::get().replace(Route::OnboardingBundlePicker {});
+            }),
+        };
+
+        import_screen(&ctx, entry_direction, scanned, leave, dispatch)
+    }
+}
+
+/// The screen-local state that is not part of the plan
+#[derive(Clone, Copy)]
+pub(crate) struct ImportUi {
+    pub(crate) direction: State<Option<f32>>,
+    pub(crate) menu: State<Option<ImportKey>>,
+    pub(crate) toast: State<Option<String>>,
+    pub(crate) search: State<String>,
+    pub(crate) show_unsupported: State<bool>,
+}
+
+pub(crate) fn use_import_ui() -> ImportUi {
+    ImportUi {
+        // Screens slide like steps do: forward from the right, back from
+        // the left; the first one the way the step itself came in
+        direction: use_state(|| None),
+        menu: use_state(|| None),
+        toast: use_state(|| None),
+        search: use_state(String::new),
+        show_unsupported: use_state(|| false),
+    }
+}
+
+/// The whole step for one screen: crumbs, heading, body, note, Back/Next
+pub(crate) fn import_screen(
+    ctx: &ImportCtx,
+    entry_direction: f32,
+    scanned: bool,
+    leave: Leave,
+    dispatch: Actions,
+) -> Element {
+    let plan = ctx.plan;
+    let screen = plan.read().screen();
+    let current = screen
+        .source
+        .as_deref()
+        .and_then(|id| ctx.detection(id))
+        .cloned();
+    let source_plan = screen
+        .source
+        .as_deref()
+        .and_then(|id| plan.read().source(id).cloned());
+
+    let crumbs_for = |stage: Stage| -> Option<Element> {
+        let detection = current.as_ref()?;
+        let source = source_plan.as_ref()?;
+        crumbs(
+            detection.launcher,
+            &source.id,
+            stage,
+            source.picked_on,
+            ctx.plan,
+            ctx.direction,
+        )
+    };
+
+    let reassure = || {
+        note_line(
+            IconType::InfoCircle,
+            t("oneclient.onboarding.import.reassure").to_string(),
+            None,
+        )
+    };
+
+    let (title, subtitle, body, note, fit, crumbs_el): (
+        String,
+        String,
+        Element,
+        Option<Element>,
+        BodyFit,
+        Option<Element>,
+    ) = match (screen.stage, &current, &source_plan) {
+        (Stage::Instances, Some(detection), Some(source)) => {
+            let name = detection.launcher.display_name();
+            let client = detection.launcher.kind() == SourceKind::Client;
+            (
+                if client {
+                    tf(
+                        "oneclient.onboarding.import.instances.title.client",
+                        &[&name],
+                    )
+                } else {
+                    t("oneclient.onboarding.import.instances.title.launcher").to_string()
+                },
+                if client {
+                    tf(
+                        "oneclient.onboarding.import.instances.subtitle.client",
+                        &[&name],
+                    )
+                } else {
+                    t("oneclient.onboarding.import.instances.subtitle.launcher").to_string()
+                },
+                instances::instances_body(ctx, detection, source),
+                Some(instances::instances_note(ctx, source)),
+                BodyFit::Fill,
+                crumbs_for(Stage::Instances),
+            )
+        }
+        (Stage::Bring, Some(detection), Some(source)) => {
+            let n = source.selected_count();
+            (
+                t("oneclient.onboarding.import.bring.title").to_string(),
+                if n == 1 {
+                    t("oneclient.onboarding.import.bring.subtitle.one").to_string()
+                } else {
+                    tf("oneclient.onboarding.import.bring.subtitle.other", &[&n])
+                },
+                bring::bring_body(
+                    ctx,
+                    source,
+                    detection.settings.as_ref().map(|s| s.profiles.len()),
+                ),
+                Some(note_line(
+                    IconType::InfoCircle,
+                    bring::bring_note(source),
+                    None,
+                )),
+                BodyFit::Fill,
+                crumbs_for(Stage::Bring),
+            )
+        }
+        (Stage::Another, _, _) => {
+            let left = another::remaining(ctx).len();
+            let done = plan.read().finished().count();
+            let rows = (left + 1).div_ceil(source::columns()) as f32;
+            let window = Platform::get().current_window().root_size.read().height;
+            let fits = done as f32 * 60. + rows * 164. + 380. <= window;
+            (
+                t("oneclient.onboarding.import.another.title").to_string(),
+                if left == 0 {
+                    t("oneclient.onboarding.import.another.subtitle.all").to_string()
+                } else {
+                    t("oneclient.onboarding.import.another.subtitle").to_string()
+                },
+                another::another_body(ctx, dispatch.clone()),
+                None,
+                BodyFit::Centre { fits },
+                crumbs_for(Stage::Another),
+            )
+        }
+        (Stage::More, _, _) => (
+            t("oneclient.onboarding.import.more.title").to_string(),
+            t("oneclient.onboarding.import.more.subtitle").to_string(),
+            more_page(
+                &ctx.sources,
+                ctx.plan,
+                ctx.extra,
+                ctx.starter(),
+                dispatch.clone(),
+            ),
+            None,
+            BodyFit::Centre {
+                fits: more_page_fits(&ctx.sources),
+            },
+            None,
+        ),
+        _ => (
+            t("oneclient.onboarding.import.source.title").to_string(),
+            t("oneclient.onboarding.import.source.subtitle").to_string(),
+            source_grid(&ctx.sources, ctx.plan, ctx.starter()),
+            Some(reassure()),
+            BodyFit::Centre { fits: true },
+            None,
+        ),
+    };
+
+    let selected = source_plan.as_ref().map_or(0, SourcePlan::selected_count);
+    let next_label = match screen.stage {
+        Stage::Instances if selected == 0 => tf(
+            "oneclient.onboarding.import.instances.skip",
+            &[&current
+                .as_ref()
+                .map(|d| d.launcher.display_name())
+                .unwrap_or_default()],
+        ),
+        Stage::Another => t("oneclient.onboarding.import.another.continue").to_string(),
+        _ => t("oneclient.common.next").to_string(),
+    };
+    let next_enabled = match screen.stage {
+        Stage::Source | Stage::More => plan.read().first.is_none() && scanned || ctx.ready,
+        _ => true,
+    };
+
+    let mut direction = ctx.direction;
+    let mut menu = ctx.menu;
+    let mut search = ctx.search;
+    let back = leave.back.clone();
+    let on_back = move || {
+        direction.set(Some(-1.));
+        menu.set(None);
+        let mut plan = plan;
+        if !plan.write().back() {
+            back.call(());
+        }
+    };
+    let next_ctx = ctx.clone();
+    let forward = leave.forward.clone();
+    let on_next = move || {
+        let ctx = &next_ctx;
+        let mut plan = plan;
+        menu.set(None);
+        search.set(String::new());
+        let screen = plan.peek().screen();
+        match screen.stage {
+            Stage::Source | Stage::More => {
+                let first = plan.peek().first.clone();
+                match first.as_deref().and_then(|id| ctx.detection(id)) {
+                    // Starting fresh: nothing to bring
+                    None => {
+                        plan.write().choose_first(None);
+                        forward.call(false);
+                    }
+                    Some(detection) => ctx.starter().start(detection, screen.stage),
+                }
+            }
+            Stage::Instances => {
+                direction.set(Some(1.));
+                let id = screen.source.clone();
+                let mut plan = plan.write();
+                let none = id
+                    .as_deref()
+                    .and_then(|id| plan.source(id))
+                    .is_some_and(|s| s.selected_count() == 0);
+                if none {
+                    if let Some(source) = id.as_deref().and_then(|id| plan.source_mut(id)) {
+                        source.done = true;
+                    }
+                    plan.go(Screen::new(Stage::Another, id));
+                } else {
+                    plan.go(Screen::new(Stage::Bring, id));
+                }
+            }
+            Stage::Bring => {
+                direction.set(Some(1.));
+                let id = screen.source.clone();
+                let mut plan = plan.write();
+                if let Some(source) = id.as_deref().and_then(|id| plan.source_mut(id)) {
+                    source.done = true;
+                }
+                plan.go(Screen::new(Stage::Another, id));
+            }
+            Stage::Another => {
+                let client = plan.peek().any_client_picked(&ctx.sources);
+                forward.call(client);
+            }
+        }
+    };
+
+    rect()
+        .vertical()
+        .width(Size::fill())
+        .height(Size::fill())
+        .content(Content::Flex)
+        .child(
+            rect()
+                .key(screen.key())
+                .vertical()
+                .width(Size::fill())
+                .height(Size::flex(1.0))
+                .content(Content::Flex)
+                .child(StageSlide {
+                    direction: ctx.direction.read().unwrap_or(entry_direction),
+                    content: stage_frame(
+                        screen.key(),
+                        crumbs_el,
+                        &title,
+                        &subtitle,
+                        body,
+                        note,
+                        fit,
+                    ),
+                }),
+        )
+        .child(import_nav(next_enabled, next_label, on_back, on_next))
+        .into_element()
+}

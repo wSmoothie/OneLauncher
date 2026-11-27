@@ -26,8 +26,7 @@ pub use view_state::{PersistedView, use_view_state};
 pub use active_cluster::{
     ActiveClusterState, BROWSER_COMPAT_DEFAULT, BrowserCompatState, BrowserStateStore,
     BrowserTypeState, BrowserUiState, DataPackWorldState, DisableConfirmState, EssentialGuardKind,
-    EssentialGuardState, Guarded, ImportMode, ImportPicks, LinkConfirmState, MergeTargets,
-    OnboardingSelectionState, PendingEssential,
+    EssentialGuardState, Guarded, LinkConfirmState, OnboardingSelectionState, PendingEssential,
     SearchOverride, SplashState, StartMaximizedState, use_active_cluster_id, use_browser_compat,
     use_browser_state_store, use_browser_type, use_datapack_world, use_disable_confirm,
     use_essential_guard, use_link_confirm, use_onboarding_selection, use_provide_active_cluster,
@@ -111,6 +110,7 @@ pub use queries::{
     use_saves_folder_watch, use_world_datapacks, use_world_size,
 };
 pub use queries::{external_launchers, use_external_launchers};
+pub use queries::{feature_support, import_survey, use_feature_support, use_import_survey};
 pub use queries::{
     import_screening, use_import_screening, use_modpack_header,
 };
