@@ -110,7 +110,9 @@ pub use queries::{
     use_saves_folder_watch, use_world_datapacks, use_world_size,
 };
 pub use queries::{external_launchers, use_external_launchers};
-pub use queries::{feature_support, import_survey, use_feature_support, use_import_survey};
+pub use queries::{
+    feature_support, import_survey, use_import_feature_support, use_import_survey,
+};
 pub use queries::{
     import_screening, use_import_screening, use_modpack_header,
 };

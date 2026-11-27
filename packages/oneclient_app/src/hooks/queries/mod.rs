@@ -82,7 +82,9 @@ pub use external_launchers::{external_launchers, use_external_launchers};
 pub use import_screening::{
     import_screening, use_import_screening, use_modpack_header,
 };
-pub use import_survey::{feature_support, import_survey, use_feature_support, use_import_survey};
+pub use import_survey::{
+    feature_support, import_survey, use_import_feature_support, use_import_survey,
+};
 pub(crate) use folder_watch::use_folder_watch;
 pub use image::{CachedImageQuery, loaded_image, use_cached_image};
 pub use java::{

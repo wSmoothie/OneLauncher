@@ -31,7 +31,7 @@ use oneclient_core::{ExternalDetection, ExternalInstance, ImportSurvey, Part, So
 use crate::components::IconType;
 use crate::hooks::{
     Actions, ClusterBundles, external_launchers, feature_support, import_survey,
-    onboarding_bundles_items, use_dispatch, use_external_launchers, use_feature_support,
+    onboarding_bundles_items, use_dispatch, use_external_launchers, use_import_feature_support,
     use_import_survey, use_onboarding_bundles, use_onboarding_selection,
 };
 use crate::i18n::{t, tf};
@@ -176,7 +176,7 @@ impl Component for OnboardingImport {
             .as_ref()
             .map(|d| d.instances.clone())
             .unwrap_or_default();
-        let support_query = use_feature_support(&all_instances);
+        let support_query = use_import_feature_support(&all_instances);
         let support: HashMap<ImportKey, FeatureSupport> = all_instances
             .iter()
             .filter_map(|i| feature_support(&support_query, i).map(|s| (import_key(i), s)))

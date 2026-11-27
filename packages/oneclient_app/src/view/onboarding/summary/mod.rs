@@ -10,7 +10,7 @@ use crate::hooks::{
     Actions, ClusterBundles, ExternalImportJob, cluster_art_url, external_launchers,
     feature_support, invalidate_cluster_queries, migration_detection, onboarding_bundles_items,
     try_default_account, use_current_account, use_dispatch, use_external_launchers,
-    use_feature_support, use_migration, use_onboarding_bundles, use_onboarding_selection,
+    use_import_feature_support, use_migration, use_onboarding_bundles, use_onboarding_selection,
     use_settings_snapshot,
 };
 use crate::i18n::{t, tf};
@@ -111,7 +111,7 @@ impl Component for OnboardingSummary {
             .iter()
             .flat_map(|d| d.instances.iter().cloned())
             .collect();
-        let support_query = use_feature_support(&candidates);
+        let support_query = use_import_feature_support(&candidates);
         let planned = planned_imports(&import_plan, &import_sources, &items, &|instance| {
             feature_support(&support_query, instance)
         });

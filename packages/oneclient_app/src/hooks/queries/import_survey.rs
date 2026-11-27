@@ -88,7 +88,7 @@ impl QueryCapability for FeatureSupportQuery {
     }
 }
 
-pub fn use_feature_support(instances: &[ExternalInstance]) -> UseQuery<FeatureSupportQuery> {
+pub fn use_import_feature_support(instances: &[ExternalInstance]) -> UseQuery<FeatureSupportQuery> {
     let mut wanted: Vec<(String, GameLoader, bool)> = instances
         .iter()
         .map(|i| (i.mc_version.clone(), i.loader, i.hints.mods > 0))
