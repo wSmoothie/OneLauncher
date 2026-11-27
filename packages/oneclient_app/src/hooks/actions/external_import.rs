@@ -8,6 +8,7 @@ use oneclient_content::ContentError;
 use oneclient_content::modpacks::{SHARE_EXTENSION, detect_format};
 use oneclient_content::packages::PackageError;
 use oneclient_core::clusters::ModpackSource;
+use oneclient_core::clusters::features::{self, BundleSelection};
 use oneclient_core::{
     ExternalImportReport, ExternalInstance, ImportChoices, InstanceArchive, UnpublishedCheck,
     UnpublishedFile,
@@ -121,7 +122,9 @@ pub struct ExternalImportJob {
     pub choices: ImportChoices,
     pub alternatives: Vec<AlternativePick>,
     pub workdir: Option<PathBuf>,
-    pub bundles: Option<Vec<String>>,
+    /// OneClient's features to turn on once it is in, for an instance of
+    /// its own
+    pub features: Option<BundleSelection>,
     pub reviewed: Option<(u64, Vec<UnpublishedFile>)>,
 }
 
@@ -139,7 +142,7 @@ impl ExternalImportJob {
             choices: ImportChoices::default(),
             alternatives: Vec::new(),
             workdir: None,
-            bundles: None,
+            features: None,
             reviewed: None,
         }
     }
@@ -155,6 +158,48 @@ impl ExternalImportJob {
                 job
             })
             .collect()
+    }
+}
+
+/// Turns OneClient's features on for a freshly imported instance. Bundles
+/// the player picked by name keep going through the path that records
+/// their choices
+async fn enable_features(
+    actions: &Actions,
+    state: &std::sync::Arc<oneclient_core::LauncherState>,
+    report: &ExternalImportReport,
+    selection: BundleSelection,
+) {
+    match selection {
+        BundleSelection::Picked(bundles) => {
+            crate::hooks::take_bundles(
+                actions,
+                state,
+                report.cluster_id,
+                &report.cluster_name,
+                &bundles,
+            )
+            .await;
+        }
+        BundleSelection::Defaults => {
+            let cluster_id = report.cluster_id;
+            let outcome = off_ui({
+                let state = state.clone();
+                async move { features::enable(&state, cluster_id, BundleSelection::Defaults).await }
+            })
+            .await;
+            if let Err(err) = outcome {
+                tracing::warn!(cluster_id, error = %err, "could not turn on OneClient features for the imported instance");
+                actions
+                    .notify(tf(
+                        "oneclient.actions.external_import.features_failed",
+                        &[&report.cluster_name],
+                    ))
+                    .body(err.to_string())
+                    .error()
+                    .send();
+            }
+        }
     }
 }
 
@@ -343,7 +388,7 @@ impl Actions {
                         choices,
                         alternatives,
                         workdir: _,
-                        bundles,
+                        features,
                         reviewed: _,
                     } = job;
                     let name = instance.name.clone();
@@ -399,15 +444,8 @@ impl Actions {
                                     open_when_done: false,
                                 });
                             }
-                            if let Some(bundles) = bundles {
-                                crate::hooks::take_bundles(
-                                    &actions,
-                                    &state,
-                                    report.cluster_id,
-                                    &report.cluster_name,
-                                    &bundles,
-                                )
-                                .await;
+                            if let Some(selection) = features {
+                                enable_features(&actions, &state, &report, selection).await;
                                 crate::hooks::invalidate_cluster_queries().await;
                             }
                             unavailable.extend(
