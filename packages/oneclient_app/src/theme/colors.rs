@@ -187,6 +187,34 @@ pub fn fg_secondary() -> Color {
     palette().text_secondary.0
 }
 
+/// The nearest colour to `rgb`, moving toward the theme's text colour, that
+/// reads at 4.5:1 on cards as well as on the page
+fn readable(rgb: Rgb) -> Rgb {
+    let palette = palette();
+    let grounds = [palette.page.rgb(), palette.component.rgb()];
+    let text = palette.text.rgb();
+    let mut step = 0.;
+    loop {
+        let candidate = mix(rgb, text, step);
+        if step >= 1. || grounds.iter().all(|g| contrast(candidate, *g) >= 4.5) {
+            return candidate;
+        }
+        step += 0.05;
+    }
+}
+
+/// Secondary text that stays legible at small sizes on cards; the plain
+/// secondary colour is kept for icons and rules
+pub fn fg_secondary_readable() -> Color {
+    color(readable(palette().text_secondary.rgb()))
+}
+
+/// The accent as text (links, "Edit", "Select all"): the accent itself
+/// when it reads well, lightened or darkened toward the text otherwise
+pub fn brand_text() -> Color {
+    color(readable(brand_rgb()))
+}
+
 pub fn fg_secondary_hover() -> Color {
     color(mix(palette().text_secondary.rgb(), (0, 0, 0), 0.2))
 }

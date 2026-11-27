@@ -10,6 +10,7 @@ use oneclient_common::domain::{GameLoader, ProviderId};
 use oneclient_core::clusters::features::{FeatureSupport, UnsupportedReason};
 use oneclient_core::{ExternalInstance, ExternalLauncher};
 
+use super::Toast;
 use super::plan::{ImportKey, ImportPlan, InstancePick, SourceId, features_possible};
 use super::sources::{details_line, launcher_logo, loader_chip, played_ago};
 use crate::components::{
@@ -22,7 +23,7 @@ use crate::hooks::{
 };
 use crate::i18n::{t, tf};
 use crate::theme::{colors, rounded, text_size};
-use crate::ui::{border_all_color, entrance_motion_layer};
+use crate::ui::{border_all_color, entrance_motion_layer, window_logical_size};
 use crate::view::onboarding::onboarding_dense;
 
 pub(crate) const BANNER_H: f32 = 104.;
@@ -58,10 +59,9 @@ pub(crate) struct InstanceCard {
     /// The card whose destination menu is open
     pub(crate) menu: State<Option<ImportKey>>,
     /// A short note under the grid
-    pub(crate) toast: State<Option<String>>,
+    pub(crate) toast: State<Option<Toast>>,
     /// Names by import key, for saying who lost a version
     pub(crate) names: Vec<(ImportKey, String)>,
-    pub(crate) height: f32,
     pub(crate) index: usize,
 }
 
@@ -76,7 +76,10 @@ impl Component for InstanceCard {
         let dense = onboarding_dense();
 
         let (bg, border) = if selected {
-            (colors::brand().with_a(36), colors::brand())
+            (
+                colors::brand().with_a(if hovered { 50 } else { 36 }),
+                colors::brand(),
+            )
         } else if hovered {
             (
                 colors::component_bg_hover(),
@@ -125,7 +128,7 @@ impl Component for InstanceCard {
         let mut card = rect()
             .vertical()
             .width(Size::fill())
-            .height(Size::px(self.height))
+            .height(Size::fill())
             .content(Content::Flex)
             .corner_radius(rounded(14.))
             .overflow(Overflow::Clip)
@@ -169,7 +172,7 @@ impl Component for InstanceCard {
 
         rect()
             .width(Size::fill())
-            .height(Size::px(self.height))
+            .height(Size::fill())
             .child(entrance_motion_layer(0., (1. - p) * 8., p, content))
     }
 }
@@ -241,18 +244,26 @@ impl InstanceCard {
                     .spacing(10.)
                     .maybe_child(has_avatar.then(|| {
                         // Half over the picture, ringed in the page colour
+                        // The offset sits on a plain wrapper: a clip on the
+                        // moved rect itself would cut off the part that moved
                         rect()
                             .width(Size::px(AVATAR))
                             .height(Size::px(AVATAR))
-                            .offset_y(-10.)
+                            .offset_y(-18.)
                             .layer(Layer::Relative(3))
-                            .corner_radius(rounded(12.))
-                            .border(
-                                border_all_color(2., colors::page())
-                                    .alignment(BorderAlignment::Outer),
+                            .child(
+                                rect()
+                                    .width(Size::fill())
+                                    .height(Size::fill())
+                                    .corner_radius(rounded(12.))
+                                    .background(colors::page())
+                                    .border(
+                                        border_all_color(2., colors::page())
+                                            .alignment(BorderAlignment::Outer),
+                                    )
+                                    .overflow(Overflow::Clip)
+                                    .child(avatar),
                             )
-                            .overflow(Overflow::Clip)
-                            .child(avatar)
                             .into_element()
                     }))
                     .child(
@@ -322,11 +333,13 @@ impl InstanceCard {
                             .width(Size::fill())
                             .color(colors::fg_primary()),
                     )
-                    .child(detail_label(if unsupported {
-                        status_text(instance)
-                    } else {
-                        details_line(instance)
-                    })),
+                    .child(detail_label(
+                        if unsupported || instance.hints.not_installed {
+                            status_text(instance)
+                        } else {
+                            details_line(instance)
+                        },
+                    )),
             )
             .into_element()
     }
@@ -349,7 +362,7 @@ impl InstanceCard {
                     .content(Content::Flex)
                     .cross_align(Alignment::Center)
                     .spacing(8.)
-                    .padding(Gaps::new_symmetric(0., if dense { 10. } else { 8. }))
+                    .padding(Gaps::new(0., 10., 0., 6.))
                     .child(rect().width(Size::flex(1.)).child(Destination {
                         instance: self.instance.clone(),
                         source: self.source.clone(),
@@ -403,7 +416,7 @@ fn meta_line(instance: &ExternalInstance) -> Element {
 }
 
 /// The last line: when it was played, or why it can't come
-fn status_text(instance: &ExternalInstance) -> String {
+pub(crate) fn status_text(instance: &ExternalInstance) -> String {
     match &instance.unsupported_loader {
         Some(loader) => tf("oneclient.onboarding.import.unsupported", &[&loader]),
         None if instance.hints.not_installed => {
@@ -421,15 +434,16 @@ pub(crate) fn detail_label(text: String) -> Element {
         .max_lines(1)
         .text_overflow(TextOverflow::Ellipsis)
         .width(Size::flex(1.))
-        .color(colors::fg_secondary())
+        .color(colors::fg_secondary_readable())
         .into_element()
 }
 
 pub(crate) fn check_box(checked: bool) -> Element {
+    // An empty box is the only sign it can be ticked: a firm outline
     let (bg, border) = if checked {
         (colors::brand(), colors::brand())
     } else {
-        (colors::component_bg(), colors::control_border())
+        (colors::component_bg(), colors::component_border_pressed())
     };
     rect()
         .center()
@@ -559,7 +573,8 @@ fn image_edge(bytes: &[u8]) -> Option<u32> {
         .then(|| u32::from_be_bytes([header[0], header[1], header[2], header[3]]))
 }
 
-/// "New instance ▾" or "Main OneClient 1.8.9 ▾", and its menu
+/// "New instance ▾" or "Into OneClient 1.8.9 ▾", and its menu. Every
+/// picked card has one, so the choice is never a dead label
 #[derive(PartialEq)]
 struct Destination {
     instance: ExternalInstance,
@@ -570,25 +585,56 @@ struct Destination {
     claimed_by: Option<String>,
     plan: State<ImportPlan>,
     menu: State<Option<ImportKey>>,
-    toast: State<Option<String>>,
+    toast: State<Option<Toast>>,
     names: Vec<(ImportKey, String)>,
+}
+
+/// What sits under the grid and must stay clear of the menu: the tally
+/// and Back/Next
+fn bottom_reserve() -> f32 {
+    if onboarding_dense() { 104. } else { 128. }
 }
 
 impl Component for Destination {
     fn render(&self) -> impl IntoElement {
         let mut hovering = use_state(|| false);
+        let mut trigger_area = use_state(|| None::<Area>);
+        let mut list_area = use_state(|| None::<Area>);
         let mut menu = self.menu;
         let open = menu.read().as_deref() == Some(self.key.as_str());
+        if !open && list_area.peek().is_some() {
+            list_area.set(None);
+        }
         let current = match (&self.target, self.main) {
             (Some((_, version)), Some(_)) => {
-                tf("oneclient.onboarding.import.card.main", &[version])
+                tf("oneclient.onboarding.import.card.into", &[version])
             }
             _ => t("oneclient.onboarding.import.card.new_instance").to_string(),
         };
-        let choosable = self.target.is_some();
         let key = self.key.clone();
+        let mut close_key = self.menu;
 
-        let mut trigger = rect()
+        // Below the card when it fits above the tally and Back/Next, else
+        // above it; never past the window's sides
+        let (offset_x, offset_y) = match (*trigger_area.read(), *list_area.read()) {
+            (Some(trigger), Some(list)) => {
+                let window = window_logical_size();
+                let below = window.height - bottom_reserve() - trigger.max_y();
+                let above = trigger.min_y() - 8.;
+                let up =
+                    list.height() + 4. > below && (list.height() + 4. <= above || above > below);
+                let y = if up {
+                    -(trigger.height() + list.height() + 8.)
+                } else {
+                    0.
+                };
+                let x = (window.width - 12. - (trigger.min_x() + list.width())).min(0.);
+                (x, y)
+            }
+            _ => (0., 0.),
+        };
+
+        let trigger = rect()
             .horizontal()
             .height(Size::px(28.))
             .max_width(Size::fill())
@@ -596,10 +642,22 @@ impl Component for Destination {
             .spacing(4.)
             .padding(Gaps::new_symmetric(0., 8.))
             .corner_radius(rounded(7.))
-            .background(if (*hovering.read() || open) && choosable {
+            .background(if *hovering.read() || open {
                 colors::component_bg_hover()
             } else {
                 Color::TRANSPARENT
+            })
+            .a11y_role(AccessibilityRole::Button)
+            .cursor(CursorIcon::Pointer)
+            .on_sized(move |e: Event<SizedEventData>| {
+                trigger_area.set_if_modified(Some(e.area));
+            })
+            .on_pointer_enter(move |_| hovering.set(true))
+            .on_pointer_leave(move |_| hovering.set(false))
+            .on_press(move |e: Event<PressEventData>| {
+                e.stop_propagation();
+                let now = menu.peek().as_deref() == Some(key.as_str());
+                menu.set(if now { None } else { Some(key.clone()) });
             })
             .child(
                 label()
@@ -609,57 +667,77 @@ impl Component for Destination {
                     .max_lines(1)
                     .text_overflow(TextOverflow::Ellipsis)
                     .color(colors::fg_primary()),
-            );
-        if choosable {
-            trigger = trigger
-                .a11y_role(AccessibilityRole::Button)
-                .cursor(CursorIcon::Pointer)
-                .on_pointer_enter(move |_| hovering.set(true))
-                .on_pointer_leave(move |_| hovering.set(false))
-                .on_press(move |e: Event<PressEventData>| {
-                    e.stop_propagation();
-                    let now = menu.peek().as_deref() == Some(key.as_str());
-                    menu.set(if now { None } else { Some(key.clone()) });
-                })
-                .child(
-                    Icon::new(if open {
-                        IconType::ChevronDown
-                    } else {
-                        IconType::ChevronDown
-                    })
+            )
+            .child(
+                Icon::new(IconType::ChevronDown)
                     .size(14.)
-                    .color(colors::fg_secondary()),
-                );
-        }
+                    .color(colors::fg_secondary_readable()),
+            );
 
         rect()
             .width(Size::fill())
+            .on_global_key_down(move |e: Event<KeyboardEventData>| {
+                if open && e.key == Key::Named(NamedKey::Escape) {
+                    close_key.set(None);
+                }
+            })
             .child(trigger)
-            .maybe_child(open.then(|| self.menu_list()))
+            .maybe_child(open.then(|| self.menu_list(offset_x, offset_y, list_area)))
     }
 }
 
 impl Destination {
-    fn menu_list(&self) -> Element {
-        let Some((target, version)) = self.target.clone() else {
-            return rect().into_element();
+    /// The second option's words: what using it as a main version does, or
+    /// why it can't be one
+    fn main_option(&self) -> (String, String, bool) {
+        let Some((_, version)) = self.target.clone() else {
+            let reason = if self.instance.hints.not_installed {
+                t("oneclient.onboarding.import.card.main_not_installed").to_string()
+            } else {
+                tf(
+                    "oneclient.onboarding.import.card.main_none",
+                    &[&self.instance.mc_version],
+                )
+            };
+            return (
+                t("oneclient.onboarding.import.card.use_as_any").to_string(),
+                reason,
+                false,
+            );
         };
+        let mut notes: Vec<String> = Vec::new();
+        match &self.claimed_by {
+            Some(other) => notes.push(tf("oneclient.onboarding.import.card.main_taken", &[other])),
+            None => notes.push(tf(
+                "oneclient.onboarding.import.card.main_note",
+                &[&version],
+            )),
+        }
         let mods = self.instance.hints.mods;
-        let explain = if mods > 0 {
-            tf(
-                "oneclient.onboarding.import.card.main_note_mods",
-                &[&version, &mods],
-            )
-        } else {
-            tf("oneclient.onboarding.import.card.main_note", &[&version])
-        };
-        let main_label = match &self.claimed_by {
-            Some(other) => tf(
-                "oneclient.onboarding.import.card.main_taken",
-                &[&version, other],
-            ),
-            None => tf("oneclient.onboarding.import.card.main", &[&version]),
-        };
+        if mods > 0 {
+            notes.push(tf("oneclient.onboarding.import.card.main_mods", &[&mods]));
+        }
+        if self.instance.mc_version != version {
+            notes.push(tf(
+                "oneclient.onboarding.import.card.main_newer",
+                &[&version],
+            ));
+        }
+        (
+            tf("oneclient.onboarding.import.card.use_as", &[&version]),
+            notes.join(" "),
+            true,
+        )
+    }
+
+    fn menu_list(
+        &self,
+        offset_x: f32,
+        offset_y: f32,
+        mut list_area: State<Option<Area>>,
+    ) -> Element {
+        let target = self.target.as_ref().map(|(id, _)| *id);
+        let (main_label, main_note, main_possible) = self.main_option();
 
         let choose = |main: Option<i64>| {
             let mut plan = self.plan;
@@ -670,14 +748,15 @@ impl Destination {
             let names = self.names.clone();
             move |e: Event<PressEventData>| {
                 e.stop_propagation();
+                let before = plan.peek().clone();
                 let displaced = plan.write().set_main(&source, &key, main);
                 if let Some(other) = displaced
                     && let Some((_, name)) = names.iter().find(|(k, _)| *k == other)
                 {
-                    toast.set(Some(tf(
-                        "oneclient.onboarding.import.card.now_separate",
-                        &[name],
-                    )));
+                    toast.set(Some(Toast {
+                        text: tf("oneclient.onboarding.import.card.now_separate", &[name]),
+                        undo: before,
+                    }));
                 }
                 menu.set(None);
             }
@@ -699,52 +778,55 @@ impl Destination {
                     }),
             )
             .child(
+                // The offset goes on a plain layer around the panel, as the
+                // shared dropdown does, so the panel moves as one piece
                 rect()
                     .layer(Layer::Overlay)
                     .width(Size::px(310.))
                     .margin(Gaps::new(4., 0., 0., 0.))
-                    .padding(Gaps::new_all(4.))
-                    .corner_radius(rounded(10.))
-                    .border(border_all_color(1., colors::component_border()))
-                    .background(colors::page_elevated())
-                    .shadow(Shadow::from((
-                        0.,
-                        6.,
-                        18.,
-                        0.,
-                        Color::from_argb(70, 0, 0, 0),
-                    )))
-                    .spacing(2.)
-                    .child(menu_option(
-                        t("oneclient.onboarding.import.card.new_instance").to_string(),
-                        None,
-                        self.main.is_none(),
-                        choose(None),
-                    ))
-                    .child(menu_option(
-                        main_label,
-                        Some(explain),
-                        self.main == Some(target),
-                        choose(Some(target)),
-                    )),
+                    .offset_x(offset_x)
+                    .offset_y(offset_y)
+                    .content(Content::Fit)
+                    .on_sized(move |e: Event<SizedEventData>| {
+                        list_area.set_if_modified(Some(e.area));
+                    })
+                    .child(
+                        rect()
+                            .vertical()
+                            .width(Size::fill())
+                            .padding(Gaps::new_all(4.))
+                            .corner_radius(rounded(10.))
+                            .border(border_all_color(1., colors::component_border_hover()))
+                            .background(colors::page_elevated())
+                            .shadow(Shadow::from((
+                                0.,
+                                6.,
+                                18.,
+                                0.,
+                                Color::from_argb(70, 0, 0, 0),
+                            )))
+                            .spacing(2.)
+                            .child(MenuOption {
+                                text: t("oneclient.onboarding.import.card.new_instance")
+                                    .to_string(),
+                                note: Some(
+                                    t("oneclient.onboarding.import.card.new_note").to_string(),
+                                ),
+                                on: self.main.is_none(),
+                                disabled: false,
+                                on_press: EventHandler::new(choose(None)),
+                            })
+                            .child(MenuOption {
+                                text: main_label,
+                                note: Some(main_note),
+                                on: self.main.is_some() && self.main == target,
+                                disabled: !main_possible,
+                                on_press: EventHandler::new(choose(target)),
+                            }),
+                    ),
             )
             .into_element()
     }
-}
-
-fn menu_option(
-    text: String,
-    note: Option<String>,
-    on: bool,
-    on_press: impl FnMut(Event<PressEventData>) + 'static,
-) -> Element {
-    MenuOption {
-        text,
-        note,
-        on,
-        on_press: EventHandler::new(on_press),
-    }
-    .into_element()
 }
 
 #[derive(PartialEq)]
@@ -752,6 +834,8 @@ struct MenuOption {
     text: String,
     note: Option<String>,
     on: bool,
+    /// Shown with its reason, not pickable
+    disabled: bool,
     on_press: EventHandler<Event<PressEventData>>,
 }
 
@@ -759,23 +843,32 @@ impl Component for MenuOption {
     fn render(&self) -> impl IntoElement {
         let mut hovering = use_state(|| false);
         let on_press = self.on_press.clone();
-        rect()
+        let disabled = self.disabled;
+        let mut option = rect()
             .horizontal()
             .width(Size::fill())
             .content(Content::Flex)
             .spacing(8.)
             .padding(Gaps::new(8., 10., 8., 10.))
             .corner_radius(rounded(7.))
-            .background(if *hovering.read() {
+            .background(if *hovering.read() && !disabled {
                 colors::component_bg_hover()
             } else {
                 Color::TRANSPARENT
             })
-            .a11y_role(AccessibilityRole::MenuItem)
-            .cursor(CursorIcon::Pointer)
-            .on_pointer_enter(move |_| hovering.set(true))
-            .on_pointer_leave(move |_| hovering.set(false))
-            .on_press(move |e| on_press.call(e))
+            .a11y_role(AccessibilityRole::MenuItem);
+        option = if disabled {
+            option
+                .cursor(CursorIcon::NotAllowed)
+                .on_press(|e: Event<PressEventData>| e.stop_propagation())
+        } else {
+            option
+                .cursor(CursorIcon::Pointer)
+                .on_pointer_enter(move |_| hovering.set(true))
+                .on_pointer_leave(move |_| hovering.set(false))
+                .on_press(move |e| on_press.call(e))
+        };
+        option
             .child(
                 rect()
                     .vertical()
@@ -786,21 +879,25 @@ impl Component for MenuOption {
                             .text(self.text.clone())
                             .font_size(text_size(13.))
                             .font_weight(FontWeight::MEDIUM)
-                            .color(colors::fg_primary()),
+                            .color(if disabled {
+                                colors::fg_secondary_readable()
+                            } else {
+                                colors::fg_primary()
+                            }),
                     )
                     .maybe_child(self.note.clone().map(|note| {
                         label()
                             .text(note)
                             .font_size(text_size(11.5))
                             .width(Size::fill())
-                            .color(colors::fg_secondary())
+                            .color(colors::fg_secondary_readable())
                             .into_element()
                     })),
             )
             .child(rect().width(Size::px(16.)).child(if self.on {
                 Icon::new(IconType::Check)
                     .size(15.)
-                    .color(colors::brand())
+                    .color(colors::brand_text())
                     .into_element()
             } else {
                 rect().into_element()
@@ -808,8 +905,9 @@ impl Component for MenuOption {
     }
 }
 
-/// OneClient's features for this instance: a switch, a reason it can't
-/// have them, or "built in" for OneClient's own versions
+/// OneClient's features for this instance: a switch; for OneClient's own
+/// versions, that they are included; otherwise why it can't have them,
+/// said on the card rather than only on hover
 #[derive(PartialEq)]
 struct FeaturesControl {
     instance: ExternalInstance,
@@ -825,76 +923,94 @@ impl Component for FeaturesControl {
     fn render(&self) -> impl IntoElement {
         let possible = features_possible(self.support.as_ref());
         let tip: String = if self.main {
-            t("oneclient.onboarding.import.card.features.built_in_tip").to_string()
+            t("oneclient.onboarding.import.card.features.included_tip").to_string()
         } else if possible {
             t("oneclient.onboarding.import.card.features.tip").to_string()
         } else {
             unsupported_text(&self.instance, self.support.as_ref())
         };
-        let tooltip = use_tooltip_anchor(Some(tip.into()), TooltipPlacement::Top);
-
-        let label_row = |text: String, color: Color| {
-            rect()
-                .horizontal()
-                .cross_align(Alignment::Center)
-                .spacing(5.)
-                .child(Icon::new(IconType::IconLogo).size(13.).color(color))
-                .child(
-                    label()
-                        .text(text)
-                        .font_size(text_size(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .max_lines(1)
-                        .color(color),
-                )
-        };
+        let tooltip = use_tooltip_anchor(Some(tip.into()), TooltipPlacement::Bottom);
 
         let mut area = tooltip
             .attach(rect())
             .horizontal()
             .height(Size::px(28.))
             .cross_align(Alignment::Center)
-            .spacing(8.)
-            .padding(Gaps::new_symmetric(0., 4.))
+            .spacing(6.)
             .on_press(|e: Event<PressEventData>| e.stop_propagation());
 
         if self.main {
-            area = area
-                .child(label_row(
-                    t("oneclient.onboarding.import.card.features.built_in").to_string(),
-                    colors::fg_secondary(),
-                ))
+            return area
                 .child(
-                    Icon::new(IconType::CheckCircle)
-                        .size(15.)
-                        .color(colors::brand()),
+                    Icon::new(IconType::IconLogo)
+                        .size(13.)
+                        .color(colors::brand_text()),
+                )
+                .child(
+                    label()
+                        .text(t("oneclient.onboarding.import.card.features.included"))
+                        .font_size(text_size(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .max_lines(1)
+                        .color(colors::fg_primary()),
                 );
-            return area;
+        }
+
+        if !possible {
+            return area
+                .child(
+                    label()
+                        .text(short_unsupported(&self.instance, self.support.as_ref()))
+                        .font_size(text_size(12.5))
+                        .max_lines(1)
+                        .color(colors::fg_secondary_readable()),
+                )
+                .child(
+                    Icon::new(IconType::InfoCircle)
+                        .size(13.)
+                        .color(colors::fg_secondary_readable()),
+                );
         }
 
         let mut plan = self.plan;
         let source = self.source.clone();
         let key = self.key.clone();
-        let on = self.on && possible;
-        area.child(label_row(
-            t("oneclient.onboarding.import.card.features.label").to_string(),
-            if possible {
-                colors::fg_primary()
-            } else {
-                colors::fg_secondary()
-            },
+        let on = self.on;
+        area = area.child(
+            label()
+                .text(t("oneclient.onboarding.import.card.features.label"))
+                .font_size(text_size(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .max_lines(1)
+                .color(colors::fg_primary()),
+        );
+        area.child(toggle_controlled(
+            on,
+            EventHandler::new(move |()| {
+                plan.write().set_features(&source, &key, !on);
+            }),
         ))
-        .child(
-            rect().opacity(if possible { 1. } else { 0.45 }).child(
-                toggle_controlled(
-                    on,
-                    EventHandler::new(move |()| {
-                        plan.write().set_features(&source, &key, !on);
-                    }),
-                )
-                .disabled(!possible),
-            ),
-        )
+    }
+}
+
+/// "Features: not for Forge": what the card says when it can't have them
+fn short_unsupported(instance: &ExternalInstance, support: Option<&FeatureSupport>) -> String {
+    match support {
+        Some(FeatureSupport::Unsupported(UnsupportedReason::WrongLoader { .. })) => tf(
+            "oneclient.onboarding.import.card.features.not_for",
+            &[&loader_name(instance)],
+        ),
+        _ => tf(
+            "oneclient.onboarding.import.card.features.not_for",
+            &[&instance.mc_version],
+        ),
+    }
+}
+
+fn loader_name(instance: &ExternalInstance) -> String {
+    match instance.loader {
+        GameLoader::Vanilla => t("oneclient.onboarding.import.vanilla").to_string(),
+        loader => loader.to_string(),
     }
 }
 

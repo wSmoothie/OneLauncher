@@ -89,6 +89,9 @@ pub(crate) struct SourcePlan {
     pub(crate) done: bool,
     /// The page it was picked on, where its first crumb leads
     pub(crate) picked_on: Stage,
+    /// What "What should come along?" found and offered, once it was left;
+    /// `None` until then, when every part counts
+    pub(crate) found: Option<PartSet>,
 }
 
 impl SourcePlan {
@@ -99,12 +102,37 @@ impl SourcePlan {
     pub(crate) fn selected_count(&self) -> usize {
         self.selected().count()
     }
+
+    /// The parts offered for this source that the player turned off
+    pub(crate) fn left_out(&self) -> Vec<Part> {
+        let found = self.found.unwrap_or_else(PartSet::all);
+        Part::ALL
+            .into_iter()
+            .filter(|p| found.contains(*p) && !self.parts.contains(*p))
+            .collect()
+    }
+
+    /// Every pick goes into one of OneClient's versions and none of what
+    /// was found is left on for them: nothing at all would be copied
+    pub(crate) fn copies_nothing(&self) -> bool {
+        if self.selected_count() == 0 || self.selected().any(|(_, p)| p.main.is_none()) {
+            return false;
+        }
+        let found = self.found.unwrap_or_else(PartSet::all);
+        !self
+            .parts
+            .for_destination(true)
+            .iter()
+            .any(|p| found.contains(p))
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ImportPlan {
     /// The source picked on the first page; `None` is "Start fresh"
     pub(crate) first: Option<SourceId>,
+    /// "Start fresh" was the answer, rather than no answer yet
+    pub(crate) fresh: bool,
     /// Every source the player went into, in the order they did
     pub(crate) sources: Vec<SourcePlan>,
     /// The screens walked so far; the last one is showing
@@ -197,7 +225,13 @@ impl ImportPlan {
     pub(crate) fn choose_first(&mut self, first: Option<SourceId>) {
         self.sources
             .retain(|s| s.done || Some(&s.id) == first.as_ref());
+        self.fresh = first.is_none();
         self.first = first;
+    }
+
+    /// "Start fresh": nothing comes along, and the first page remembers it
+    pub(crate) fn start_fresh(&mut self) {
+        self.choose_first(None);
     }
 
     /// Ticks or unticks an instance; a ticked one that would take a version
@@ -340,14 +374,13 @@ pub(crate) fn default_source_plan(
     }
 
     // One main per OneClient version: the most recently played candidate
-    // that no earlier source already took it with
+    // that no earlier source already took it with. Only a client's own
+    // versions do this by themselves: a launcher's instances, vanilla ones
+    // too, come over as instances of their own unless the player says
+    // otherwise on the card, whatever order the sources are added in
     let mut winners: HashMap<i64, &ExternalInstance> = HashMap::new();
     for instance in &detection.instances {
-        if !instance.hints.client_profile || !played_within(instance, RECENT_SECS, now) {
-            continue;
-        }
-        // A launcher's vanilla installs only go in when they are picked
-        if !client && !selected.contains(&import_key(instance)) {
+        if !client || !instance.hints.client_profile || !played_within(instance, RECENT_SECS, now) {
             continue;
         }
         let Some(target) = main_target(instance, items) else {
@@ -401,7 +434,10 @@ pub(crate) fn default_source_plan(
             let pick = InstancePick {
                 selected: selected.contains(&key) && importable(instance),
                 main,
-                features: instance.hints.client_profile,
+                // A client's own version kept as an instance of its own
+                // keeps the client-style features it had; anything from a
+                // launcher stays as the player set it up
+                features: client && instance.hints.client_profile,
             };
             (key, pick)
         })
@@ -416,6 +452,7 @@ pub(crate) fn default_source_plan(
         settings_profiles: None,
         done: false,
         picked_on,
+        found: None,
     }
 }
 
@@ -466,13 +503,20 @@ pub(crate) fn planned_imports<'a>(
             let into = pick
                 .main
                 .and_then(|id| items.iter().find(|cb| cb.cluster.id == id));
+            let parts = source.parts.for_destination(into.is_some());
+            // Into a OneClient version with nothing found to copy is no
+            // import at all
+            let found = source.found.unwrap_or_else(PartSet::all);
+            if into.is_some() && !parts.iter().any(|p| found.contains(p)) {
+                continue;
+            }
             let features =
                 (into.is_none() && pick.features && features_possible(support(instance).as_ref()))
                     .then_some(BundleSelection::Defaults);
             planned.push(PlannedImport {
                 instance,
                 into,
-                parts: source.parts.for_destination(into.is_some()),
+                parts,
                 features,
                 settings_profiles: source.settings_profiles.clone(),
             });
@@ -502,17 +546,14 @@ pub(crate) fn planned_imports<'a>(
     planned
 }
 
-/// What the player left behind, by part, for the summary
-pub(crate) fn left_out_parts(plan: &ImportPlan) -> Vec<Part> {
-    let mut out: Vec<Part> = Vec::new();
-    for source in plan.finished().filter(|s| s.selected_count() > 0) {
-        for part in Part::ALL {
-            if !source.parts.contains(part) && !out.contains(&part) {
-                out.push(part);
-            }
-        }
-    }
-    out
+/// What the player left behind, per source that left anything, for the
+/// summary: only parts that were found and offered
+pub(crate) fn left_out_by_source(plan: &ImportPlan) -> Vec<(ExternalLauncher, Vec<Part>)> {
+    plan.finished()
+        .filter(|s| s.selected_count() > 0 && !s.copies_nothing())
+        .map(|s| (s.launcher, s.left_out()))
+        .filter(|(_, parts)| !parts.is_empty())
+        .collect()
 }
 
 #[cfg(test)]
@@ -675,8 +716,13 @@ mod tests {
         );
         assert_eq!(pick(&plan, &d, "fabulously-optimized").main, None);
         assert!(!pick(&plan, &d, "fabulously-optimized").features);
-        // A vanilla install still goes into OneClient's own version
-        assert_eq!(pick(&plan, &d, "survival").main, Some(2));
+        // A launcher's vanilla install is an instance of its own too, as it
+        // was set up: no main version, no OneClient features
+        let survival = pick(&plan, &d, "survival");
+        assert!(survival.selected);
+        assert_eq!(survival.main, None);
+        assert!(!survival.features);
+        assert!(plan.picks.values().all(|p| p.main.is_none() && !p.features));
 
         // Nothing played lately: everything that can come, comes
         let p = ExternalLauncher::Prism;
@@ -692,6 +738,34 @@ mod tests {
     }
 
     #[test]
+    fn a_launchers_defaults_do_not_depend_on_order() {
+        let l = lunar();
+        let p = prism();
+        let prism_first = {
+            let mut plan = ImportPlan::default();
+            plan.open_source(&p, &items(), Stage::Source, NOW);
+            plan.open_source(&l, &items(), Stage::Another, NOW);
+            plan
+        };
+        let lunar_first = {
+            let mut plan = ImportPlan::default();
+            plan.open_source(&l, &items(), Stage::Source, NOW);
+            plan.open_source(&p, &items(), Stage::Another, NOW);
+            plan
+        };
+        let id = source_id(&p);
+        assert_eq!(
+            prism_first.source(&id).unwrap().picks,
+            lunar_first.source(&id).unwrap().picks
+        );
+        // Lunar gets its version either way
+        assert_eq!(
+            prism_first.claims(None).get(&2),
+            Some(&key_of(&l, "lunar-12111"))
+        );
+    }
+
+    #[test]
     fn an_earlier_sources_claim_stands() {
         let mut plan = ImportPlan::default();
         let l = lunar();
@@ -702,7 +776,7 @@ mod tests {
         let prism_plan = plan.source(&source_id(&p)).unwrap();
         let survival = pick(prism_plan, &p, "survival");
         assert!(survival.selected);
-        assert_eq!(survival.main, None, "Lunar already has OneClient 1.21.11");
+        assert_eq!(survival.main, None);
 
         // Taking it moves the claim and says who lost it
         let displaced = plan.set_main(&source_id(&p), &key_of(&p, "survival"), Some(2));
@@ -839,7 +913,10 @@ mod tests {
         assert!(jobs[first_main..].iter().all(|j| j.into.is_some()));
         assert_eq!(jobs.last().unwrap().instance.id, "lunar-262");
 
-        assert_eq!(left_out_parts(&plan), vec![Part::Screenshots]);
+        assert_eq!(
+            left_out_by_source(&plan),
+            vec![(ExternalLauncher::Lunar, vec![Part::Screenshots])]
+        );
 
         // Starting fresh imports nothing, whatever was looked at before
         plan.choose_first(None);
@@ -866,5 +943,45 @@ mod tests {
             .map(|j| j.instance.id.as_str())
             .collect();
         assert_eq!(handing, ["lunar-262"], "the most recently played, last");
+    }
+
+    #[test]
+    fn nothing_found_left_on_copies_nothing() {
+        let l = lunar();
+        let mut plan = ImportPlan::default();
+        let id = plan.open_source(&l, &items(), Stage::Source, NOW);
+        plan.choose_first(Some(id.clone()));
+        // Only Lunar's own versions, all into OneClient's
+        plan.set_selected(&id, &key_of(&l, "hoplite"), false);
+        let source = plan.source_mut(&id).unwrap();
+        let mut found = PartSet::none();
+        for p in [Part::Worlds, Part::Servers, Part::Mods, Part::Screenshots] {
+            found.insert(p);
+        }
+        source.found = Some(found);
+        source.parts = PartSet::none();
+        source.parts.insert(Part::Mods);
+        source.done = true;
+        assert!(plan.source(&id).unwrap().copies_nothing());
+        let detections = vec![l.clone()];
+        let items = items();
+        assert!(planned_imports(&plan, &detections, &items, &|_| None).is_empty());
+        assert!(left_out_by_source(&plan).is_empty());
+
+        // One part back on and it is an import again; what was never found
+        // is never said to be left behind
+        plan.source_mut(&id).unwrap().parts.insert(Part::Worlds);
+        assert!(!plan.source(&id).unwrap().copies_nothing());
+        assert_eq!(
+            planned_imports(&plan, &detections, &items, &|_| None).len(),
+            3
+        );
+        assert_eq!(
+            left_out_by_source(&plan),
+            vec![(
+                ExternalLauncher::Lunar,
+                vec![Part::Servers, Part::Screenshots]
+            )]
+        );
     }
 }

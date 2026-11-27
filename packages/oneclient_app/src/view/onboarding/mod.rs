@@ -25,7 +25,8 @@ pub use bundles::OnboardingBundles;
 pub use import::OnboardingImport;
 pub(crate) use import::plan::ImportPlan;
 pub(crate) use import::{
-    PlannedImport, import_sources, left_out_parts, onboarding_sources, part_label, planned_imports,
+    PlannedImport, import_sources, left_out_by_source, onboarding_sources, part_label,
+    planned_imports,
 };
 pub use language::OnboardingLanguage;
 pub use location::OnboardingLocation;

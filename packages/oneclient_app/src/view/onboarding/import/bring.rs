@@ -6,10 +6,11 @@ use oneclient_core::{ExternalLauncher, ImportSurvey, Part, PartFinding};
 
 use super::ImportCtx;
 use super::card::{check_box, tri_check};
-use super::plan::{LARGE_TERRAIN_BYTES, SourcePlan};
+use super::frame::{FadedScroll, SCROLL_GUTTER};
+use super::plan::{ImportPlan, LARGE_TERRAIN_BYTES, SourcePlan};
 use super::source::GRID_GAP;
 use super::sources::{count_text, size_text};
-use crate::components::{Icon, IconType, ScrollArea, TooltipPlacement, use_tooltip_anchor};
+use crate::components::{Icon, IconType, TooltipPlacement, use_tooltip_anchor};
 use crate::i18n::{t, tf};
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
@@ -75,11 +76,7 @@ pub(crate) fn shown_parts(survey: &ImportSurvey, source: &SourcePlan) -> Vec<Par
         .collect()
 }
 
-fn count_line(
-    finding: &PartFinding,
-    source: &SourcePlan,
-    settings_layouts: Option<usize>,
-) -> String {
+fn count_line(finding: &PartFinding, source: &SourcePlan, settings_layouts: usize) -> String {
     let n = finding.count;
     let mains = source.selected().filter(|(_, p)| p.main.is_some()).count();
     let own = source.selected_count() - mains;
@@ -133,10 +130,18 @@ fn count_line(
             "oneclient.onboarding.import.bring.files.one",
             "oneclient.onboarding.import.bring.files.other",
         ),
-        Part::Mods if mains > 0 => count_text(
-            own,
-            "oneclient.onboarding.import.bring.for_new.one",
-            "oneclient.onboarding.import.bring.for_new.other",
+        Part::Mods if mains > 0 => format!(
+            "{} · {}",
+            count_text(
+                n,
+                "oneclient.onboarding.import.bring.mods.one",
+                "oneclient.onboarding.import.bring.mods.other",
+            ),
+            lower_first(&count_text(
+                own,
+                "oneclient.onboarding.import.bring.for_new.one",
+                "oneclient.onboarding.import.bring.for_new.other",
+            ))
         ),
         Part::Mods => count_text(
             n,
@@ -154,7 +159,7 @@ fn count_line(
             "oneclient.onboarding.import.bring.for_instances.other",
         ),
         Part::ClientSettings => count_text(
-            settings_layouts.unwrap_or(1),
+            settings_layouts.max(1),
             "oneclient.onboarding.import.bring.layouts.one",
             "oneclient.onboarding.import.bring.layouts.other",
         ),
@@ -166,10 +171,80 @@ fn count_line(
     }
 }
 
+/// Every pick goes into one of OneClient's versions and nothing found that
+/// such a version takes is left on: going on would copy nothing at all
+pub(crate) fn copies_nothing_now(ctx: &ImportCtx, source: &SourcePlan) -> bool {
+    let Some(survey) = ctx.counts.as_ref() else {
+        return false;
+    };
+    if source.selected_count() == 0 || source.selected().any(|(_, p)| p.main.is_none()) {
+        return false;
+    }
+    !shown_parts(survey, source)
+        .iter()
+        .any(|p| p.fits_main() && source.parts.contains(*p))
+}
+
+/// The master row's right side: how much, and when not everything, what
+/// is not coming
+fn master_text(
+    ctx: &ImportCtx,
+    source: &SourcePlan,
+    shown: &[Part],
+    on: &[Part],
+    total: Option<u64>,
+) -> String {
+    let off: Vec<Part> = shown.iter().copied().filter(|p| !on.contains(p)).collect();
+    if on.is_empty() {
+        let own = source.selected().any(|(_, p)| p.main.is_none());
+        return if own {
+            t("oneclient.onboarding.import.bring.only_instances").to_string()
+        } else {
+            t("oneclient.onboarding.import.bring.no_files").to_string()
+        };
+    }
+    let size = match total {
+        Some(bytes) => tf(
+            "oneclient.onboarding.import.bring.about",
+            &[&size_text(bytes)],
+        ),
+        None => t("oneclient.onboarding.import.bring.measuring").to_string(),
+    };
+    if off.is_empty() {
+        return size;
+    }
+    let what = if off.len() <= 2 {
+        let names: Vec<String> = off
+            .iter()
+            .map(|p| part_label(*p, source.launcher))
+            .collect();
+        tf(
+            "oneclient.onboarding.import.bring.all_but",
+            &[&names.join(&format!(" {} ", t("oneclient.onboarding.import.bring.and")))],
+        )
+    } else {
+        tf(
+            "oneclient.onboarding.import.bring.n_of_m",
+            &[&on.len(), &shown.len()],
+        )
+    };
+    let _ = ctx;
+    format!("{what} · {size}")
+}
+
+/// "For 2 new instances" in the middle of a line
+fn lower_first(text: &str) -> String {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map(|first| first.to_lowercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
 pub(crate) fn bring_body(
     ctx: &ImportCtx,
     source: &SourcePlan,
-    settings_layouts: Option<usize>,
+    settings_layouts: Vec<String>,
 ) -> Element {
     let Some(survey) = ctx.counts.clone() else {
         return placeholder(t("oneclient.onboarding.import.bring.looking").to_string());
@@ -186,15 +261,17 @@ pub(crate) fn bring_body(
         .collect();
     let all = on.len() == shown.len();
     let some = !on.is_empty();
+    let dense = onboarding_dense();
 
     let mut plan = ctx.plan;
     let id = source.id.clone();
     let everything_parts = shown.clone();
     let total = ctx.bytes_to_copy(source);
+    let master = master_text(ctx, source, &shown, &on, total);
     let everything = rect()
         .horizontal()
         .width(Size::fill())
-        .height(Size::px(if onboarding_dense() { 46. } else { 54. }))
+        .height(Size::px(if dense { 46. } else { 54. }))
         .content(Content::Flex)
         .cross_align(Alignment::Center)
         .spacing(12.)
@@ -208,7 +285,7 @@ pub(crate) fn bring_body(
         .border(
             border_all_color(
                 1.5,
-                if all {
+                if some {
                     colors::brand()
                 } else {
                     colors::component_border()
@@ -233,23 +310,29 @@ pub(crate) fn bring_body(
                 .text(t("oneclient.onboarding.import.bring.everything"))
                 .font_size(text_size(14.5))
                 .font_weight(FontWeight::SEMI_BOLD)
-                .width(Size::flex(1.))
+                .max_lines(1)
                 .color(colors::fg_primary()),
         )
         .child(
             label()
-                .text(match (some, total) {
-                    (false, _) => t("oneclient.onboarding.import.bring.only_instances").to_string(),
-                    (true, Some(bytes)) => tf(
-                        "oneclient.onboarding.import.bring.about",
-                        &[&size_text(bytes)],
-                    ),
-                    (true, None) => t("oneclient.onboarding.import.bring.measuring").to_string(),
-                })
+                .text(master)
                 .font_size(text_size(12.5))
                 .max_lines(1)
-                .color(colors::fg_secondary()),
+                .text_overflow(TextOverflow::Ellipsis)
+                .width(Size::flex(1.))
+                .min_width(Size::px(72.))
+                .text_align(TextAlign::End)
+                .color(colors::fg_secondary_readable()),
         );
+
+    let warning = copies_nothing_now(ctx, source).then(|| {
+        warning_line(tf(
+            "oneclient.onboarding.import.bring.nothing_copied",
+            &[&source.launcher.display_name()],
+        ))
+    });
+
+    let disk = total.map(|bytes| DiskWarning { bytes }.into_element());
 
     let per_row = if onboarding_compact() { 2 } else { 3 };
     let rows: Vec<Element> = shown
@@ -258,12 +341,13 @@ pub(crate) fn bring_body(
             let mut line = rect()
                 .horizontal()
                 .width(Size::fill())
-                .height(Size::px(if onboarding_dense() { 64. } else { 78. }))
+                .height(Size::px(if dense { 64. } else { 78. }))
                 .content(Content::Flex)
                 .spacing(GRID_GAP);
             for part in chunk {
                 let finding = survey.get(*part).cloned();
-                // The HUD handoff is a few small files; its size says nothing
+                // The HUD handoff is a few small files; its size says
+                // nothing, and nor does anything under a megabyte
                 let bytes = sizes
                     .and_then(|s| s.get(*part))
                     .and_then(|f| f.bytes)
@@ -272,7 +356,7 @@ pub(crate) fn bring_body(
                     *part == Part::FarTerrain && bytes.is_some_and(|b| b > LARGE_TERRAIN_BYTES);
                 let meta = finding
                     .as_ref()
-                    .map(|f| count_line(f, source, settings_layouts))
+                    .map(|f| count_line(f, source, settings_layouts.len()))
                     .unwrap_or_default();
                 let names = finding.map(|f| f.names).unwrap_or_default();
                 line = line.child(rect().width(Size::flex(1.)).height(Size::fill()).child(
@@ -284,7 +368,7 @@ pub(crate) fn bring_body(
                         } else {
                             meta
                         },
-                        size: bytes.map(size_text),
+                        size: bytes.filter(|b| *b >= MEGABYTE).map(size_text),
                         measuring: sizes.is_none() && *part != Part::ClientSettings,
                         on: source.parts.contains(*part),
                         names,
@@ -300,20 +384,237 @@ pub(crate) fn bring_body(
         })
         .collect();
 
-    ScrollArea::new()
+    let layouts = (shown.contains(&Part::ClientSettings)
+        && source.parts.contains(Part::ClientSettings)
+        && settings_layouts.len() > 1)
+        .then(|| {
+            LayoutPicker {
+                source: source.id.clone(),
+                launcher: source.launcher,
+                names: settings_layouts.clone(),
+                chosen: source.settings_profiles.clone(),
+                plan: ctx.plan,
+            }
+            .into_element()
+        });
+
+    // The master row stays put while the parts scroll under it
+    rect()
+        .vertical()
         .width(Size::fill())
         .height(Size::fill())
+        .content(Content::Flex)
+        .spacing(GRID_GAP)
         .child(
             rect()
                 .vertical()
                 .width(Size::fill())
-                .spacing(GRID_GAP)
-                .padding(Gaps::new(2., 16., 8., 0.))
+                .spacing(8.)
+                .padding(Gaps::new(2., SCROLL_GUTTER, 0., 0.))
                 .child(everything)
-                .children(rows)
-                .maybe_child(no_hud_slot(source)),
+                .maybe_child(warning)
+                .maybe_child(disk),
+        )
+        .child(
+            rect()
+                .width(Size::fill())
+                .height(Size::flex(1.))
+                .child(FadedScroll {
+                    content: rect()
+                        .vertical()
+                        .width(Size::fill())
+                        .spacing(GRID_GAP)
+                        .padding(Gaps::new(0., SCROLL_GUTTER, 12., 0.))
+                        .children(rows)
+                        .maybe_child(layouts)
+                        .maybe_child(no_hud_slot(source))
+                        .into_element(),
+                }),
         )
         .into_element()
+}
+
+const MEGABYTE: u64 = 1024 * 1024;
+
+/// A yellow line under the master row when what is left on would not fit
+/// on the drive OneClient keeps its instances on
+#[derive(PartialEq)]
+struct DiskWarning {
+    bytes: u64,
+}
+
+impl Component for DiskWarning {
+    fn render(&self) -> impl IntoElement {
+        // Read once per visit: enough to catch a drive that is nearly full
+        let free = use_hook(|| {
+            oneclient_common::paths::data_dir()
+                .ok()
+                .and_then(oneclient_core::settings::data_dir::available_space)
+        });
+        let short = free.filter(|free| self.bytes > *free);
+        match short {
+            Some(free) => warning_line(tf(
+                "oneclient.onboarding.import.bring.no_room",
+                &[&size_text(self.bytes), &size_text(free)],
+            )),
+            None => rect().into_element(),
+        }
+    }
+}
+
+fn warning_line(text: String) -> Element {
+    rect()
+        .horizontal()
+        .width(Size::fill())
+        .content(Content::Flex)
+        .cross_align(Alignment::Center)
+        .spacing(10.)
+        .padding(Gaps::new_symmetric(10., 14.))
+        .corner_radius(rounded(10.))
+        .background(colors::code_warn().with_a(24))
+        .border(border_all_color(1., colors::code_warn().with_a(110)))
+        .child(
+            Icon::new(IconType::AlertTriangle)
+                .size(15.)
+                .color(colors::code_warn()),
+        )
+        .child(
+            label()
+                .text(text)
+                .font_size(text_size(12.5))
+                .width(Size::flex(1.))
+                .color(colors::fg_primary()),
+        )
+        .into_element()
+}
+
+/// Which of the client's HUD layouts are set up in game: all by default
+#[derive(PartialEq)]
+struct LayoutPicker {
+    source: String,
+    launcher: ExternalLauncher,
+    names: Vec<String>,
+    /// `None` for all of them
+    chosen: Option<Vec<String>>,
+    plan: State<ImportPlan>,
+}
+
+impl Component for LayoutPicker {
+    fn render(&self) -> impl IntoElement {
+        let chips: Vec<Element> = self
+            .names
+            .iter()
+            .map(|name| {
+                let on = self.chosen.as_ref().is_none_or(|c| c.contains(name));
+                let mut plan = self.plan;
+                let source = self.source.clone();
+                let all = self.names.clone();
+                let name_owned = name.clone();
+                LayoutChip {
+                    name: name.clone(),
+                    on,
+                    on_press: EventHandler::new(move |()| {
+                        let mut plan = plan.write();
+                        let Some(source) = plan.source_mut(&source) else {
+                            return;
+                        };
+                        let mut chosen = source
+                            .settings_profiles
+                            .clone()
+                            .unwrap_or_else(|| all.clone());
+                        if on {
+                            // One layout always stays: none at all is the
+                            // tile's own switch
+                            if chosen.len() > 1 {
+                                chosen.retain(|n| *n != name_owned);
+                            }
+                        } else {
+                            chosen.push(name_owned.clone());
+                        }
+                        source.settings_profiles = (chosen.len() < all.len()).then_some(chosen);
+                    }),
+                }
+                .into_element()
+            })
+            .collect();
+        rect()
+            .vertical()
+            .width(Size::fill())
+            .spacing(10.)
+            .padding(Gaps::new_symmetric(12., 14.))
+            .corner_radius(rounded(12.))
+            .border(
+                border_all_color(1., colors::component_border()).alignment(BorderAlignment::Inner),
+            )
+            .child(
+                label()
+                    .text(tf(
+                        "oneclient.onboarding.import.bring.layouts_title",
+                        &[&self.launcher.display_name()],
+                    ))
+                    .font_size(text_size(13.))
+                    .font_weight(FontWeight::SEMI_BOLD)
+                    .color(colors::fg_primary()),
+            )
+            .child(
+                rect()
+                    .horizontal()
+                    .width(Size::fill())
+                    .content(Content::wrap_spacing(8.))
+                    .spacing(8.)
+                    .children(chips),
+            )
+    }
+}
+
+#[derive(PartialEq)]
+struct LayoutChip {
+    name: String,
+    on: bool,
+    on_press: EventHandler<()>,
+}
+
+impl Component for LayoutChip {
+    fn render(&self) -> impl IntoElement {
+        let mut hovering = use_state(|| false);
+        let on_press = self.on_press.clone();
+        rect()
+            .horizontal()
+            .cross_align(Alignment::Center)
+            .spacing(8.)
+            .padding(Gaps::new_symmetric(6., 10.))
+            .corner_radius(rounded(999.))
+            .background(if *hovering.read() {
+                colors::component_bg_hover()
+            } else {
+                colors::component_bg()
+            })
+            .border(
+                border_all_color(
+                    1.,
+                    if self.on {
+                        colors::brand()
+                    } else {
+                        colors::component_border()
+                    },
+                )
+                .alignment(BorderAlignment::Inner),
+            )
+            .a11y_role(AccessibilityRole::CheckBox)
+            .cursor(CursorIcon::Pointer)
+            .on_pointer_enter(move |_| hovering.set(true))
+            .on_pointer_leave(move |_| hovering.set(false))
+            .on_press(move |_| on_press.call(()))
+            .child(check_box(self.on))
+            .child(
+                label()
+                    .text(self.name.clone())
+                    .font_size(text_size(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .max_lines(1)
+                    .color(colors::fg_primary()),
+            )
+    }
 }
 
 /// Badlion's HUD has no converter yet: said where its tile would be,
@@ -378,16 +679,23 @@ struct PartTile {
     plan: State<ImportPlan>,
 }
 
-use super::plan::ImportPlan;
-
 impl Component for PartTile {
     fn render(&self) -> impl IntoElement {
         let mut hovering = use_state(|| false);
         let tip = (!self.names.is_empty()).then(|| self.names.join(", ").into_boxed_str());
         let tooltip = use_tooltip_anchor(tip, TooltipPlacement::Top);
         let hovered = *hovering.read();
+        // Picked parts keep the neutral fill: a wall of tinted tiles would
+        // drown out the one that is off
         let (bg, border) = if self.on {
-            (colors::brand().with_a(36), colors::brand())
+            (
+                if hovered {
+                    colors::component_bg_hover()
+                } else {
+                    colors::component_bg()
+                },
+                colors::brand(),
+            )
         } else if hovered {
             (
                 colors::component_bg_hover(),
@@ -413,7 +721,7 @@ impl Component for PartTile {
             .padding(Gaps::new_symmetric(0., 14.))
             .corner_radius(rounded(12.))
             .background(bg)
-            .border(border_all_color(1.5, border).alignment(BorderAlignment::Inner))
+            .border(border_all_color(1., border).alignment(BorderAlignment::Inner))
             .a11y_role(AccessibilityRole::CheckBox)
             .cursor(CursorIcon::Pointer)
             .on_pointer_enter(move |_| hovering.set(true))
@@ -468,7 +776,7 @@ impl Component for PartTile {
                                     .max_lines(1)
                                     .text_overflow(TextOverflow::Ellipsis)
                                     .width(Size::flex(1.))
-                                    .color(colors::fg_secondary()),
+                                    .color(colors::fg_secondary_readable()),
                             )
                             .child(
                                 label()
@@ -482,7 +790,7 @@ impl Component for PartTile {
                                     })
                                     .font_size(text_size(12.))
                                     .max_lines(1)
-                                    .color(colors::fg_secondary().with_a(200)),
+                                    .color(colors::fg_secondary_readable()),
                             ),
                     ),
             )

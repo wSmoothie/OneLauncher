@@ -2,21 +2,25 @@
 //! other installs on this PC
 
 use freya::prelude::*;
-use oneclient_core::{ExternalDetection, Part, PartSet};
+use oneclient_core::{ExternalDetection, ExternalLauncher, Part};
 
 use super::ImportCtx;
 use super::bring::part_label;
 use super::plan::{Screen, SourcePlan, Stage};
 use super::source::{
-    GRID_GAP, PickCard, PickLogo, Trailing, card_rows, folder_card, logo_tile, pick_launcher_folder,
+    GRID_GAP, PickCard, PickLogo, card_rows, folder_action, logo_tile, pick_launcher_folder,
 };
 use super::sources::{instances_text, launcher_logo, newest_of, played_ago, source_id};
-use crate::components::IconType;
+use crate::components::{Icon, IconType};
 use crate::hooks::Actions;
 use crate::i18n::{t, tf};
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
-use crate::view::onboarding::onboarding_dense;
+use crate::view::onboarding::{onboarding_compact, onboarding_dense};
+
+/// Wide enough for "Modrinth App" and "Prism Launcher", so every summary
+/// starts on the same line
+const NAME_COLUMN: f32 = 160.;
 
 /// The installs not brought over yet
 pub(crate) fn remaining<'a>(ctx: &'a ImportCtx) -> Vec<&'a ExternalDetection> {
@@ -32,37 +36,56 @@ pub(crate) fn remaining<'a>(ctx: &'a ImportCtx) -> Vec<&'a ExternalDetection> {
         .collect()
 }
 
-/// `3 instances · everything` / `· Screenshots and Replays left out`
-fn summary(source: &SourcePlan) -> String {
+/// A part's name inside a sentence: "screenshots", but "Lunar Client HUD"
+fn in_sentence(part: Part, launcher: ExternalLauncher) -> String {
+    let name = part_label(part, launcher);
+    if name.starts_with(launcher.display_name()) {
+        return name;
+    }
+    let mut chars = name.chars();
+    chars
+        .next()
+        .map(|first| first.to_lowercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
+/// `3 instances · all files` / `· no screenshots or replays`
+pub(crate) fn summary(source: &SourcePlan) -> String {
     let n = source.selected_count();
-    if n == 0 {
+    if n == 0 || source.copies_nothing() {
         return t("oneclient.onboarding.import.another.skipped").to_string();
     }
-    let off: Vec<Part> = Part::ALL
-        .into_iter()
-        .filter(|p| !source.parts.contains(*p))
-        .collect();
-    let what = if source.parts == PartSet::all() || off.is_empty() {
+    let off = source.left_out();
+    let what = if off.is_empty() {
         t("oneclient.onboarding.import.another.everything").to_string()
     } else if off.len() <= 2 {
         let names: Vec<String> = off
             .iter()
-            .map(|p| part_label(*p, source.launcher))
+            .map(|p| in_sentence(*p, source.launcher))
             .collect();
         tf(
             "oneclient.onboarding.import.another.left_out",
             &[&names.join(&format!(
                 " {} ",
-                t("oneclient.onboarding.import.another.and")
+                t("oneclient.onboarding.import.another.or")
             ))],
         )
     } else {
         tf(
-            "oneclient.onboarding.import.another.kinds_left_out",
+            "oneclient.onboarding.import.another.things_left_out",
             &[&off.len()],
         )
     };
     format!("{} · {what}", instances_text(n))
+}
+
+fn section_header(text: &str) -> Element {
+    label()
+        .text(text.to_string())
+        .font_size(text_size(14.))
+        .font_weight(FontWeight::SEMI_BOLD)
+        .color(colors::fg_primary())
+        .into_element()
 }
 
 pub(crate) fn another_body(ctx: &ImportCtx, dispatch: Actions) -> Element {
@@ -79,7 +102,7 @@ pub(crate) fn another_body(ctx: &ImportCtx, dispatch: Actions) -> Element {
             let id = source.id.clone();
             DoneRow {
                 first: i == 0,
-                skipped: source.selected_count() == 0,
+                skipped: source.selected_count() == 0 || source.copies_nothing(),
                 launcher: source.launcher,
                 summary: summary(source),
                 on_edit: EventHandler::new(move |()| {
@@ -93,7 +116,7 @@ pub(crate) fn another_body(ctx: &ImportCtx, dispatch: Actions) -> Element {
         .collect();
 
     let left = remaining(ctx);
-    let mut cards: Vec<Element> = left
+    let cards: Vec<Element> = left
         .iter()
         .map(|d| {
             let starter = ctx.starter();
@@ -106,7 +129,7 @@ pub(crate) fn another_body(ctx: &ImportCtx, dispatch: Actions) -> Element {
                 logo: PickLogo::Launcher(d.launcher),
                 title: d.launcher.display_name().to_string(),
                 meta,
-                trailing: Trailing::Chevron,
+                active: false,
                 badge: None,
                 ghost: false,
                 disabled: false,
@@ -129,9 +152,8 @@ pub(crate) fn another_body(ctx: &ImportCtx, dispatch: Actions) -> Element {
             );
         })
     };
-    cards.push(folder_card(pick_folder));
 
-    rect()
+    let mut body = rect()
         .vertical()
         .width(Size::fill())
         .spacing(GRID_GAP)
@@ -148,30 +170,36 @@ pub(crate) fn another_body(ctx: &ImportCtx, dispatch: Actions) -> Element {
                 .overflow(Overflow::Clip)
                 .children(rows)
                 .into_element()
-        }))
-        .child(
-            label()
-                .text(if left.is_empty() {
-                    t("oneclient.onboarding.import.another.not_listed")
-                } else {
-                    t("oneclient.onboarding.import.another.also_here")
-                })
-                .font_size(text_size(14.))
-                .font_weight(FontWeight::SEMI_BOLD)
-                .color(colors::fg_primary())
-                .margin(Gaps::new(8., 0., 0., 2.)),
-        )
-        .children(card_rows(cards, true))
-        .into_element()
+        }));
+    if !cards.is_empty() {
+        body = body
+            .child(
+                rect()
+                    .padding(Gaps::new(10., 0., 0., 0.))
+                    .child(section_header(t(
+                        "oneclient.onboarding.import.another.also_here",
+                    ))),
+            )
+            .children(card_rows(cards));
+    }
+    body.child(
+        rect()
+            .padding(Gaps::new(10., 0., 0., 0.))
+            .child(section_header(t(
+                "oneclient.onboarding.import.another.not_listed",
+            ))),
+    )
+    .child(folder_action(pick_folder, ctx.folder_error.read().clone()))
+    .into_element()
 }
 
 #[derive(PartialEq)]
 struct DoneRow {
     /// Rows after the first are ruled off from the one above
     first: bool,
-    /// Gone through with nothing picked
+    /// Gone through with nothing coming
     skipped: bool,
-    launcher: oneclient_core::ExternalLauncher,
+    launcher: ExternalLauncher,
     summary: String,
     on_edit: EventHandler<()>,
 }
@@ -181,10 +209,12 @@ impl Component for DoneRow {
         let mut hovering = use_state(|| false);
         let on_edit = self.on_edit.clone();
         let dense = onboarding_dense();
+        // Narrow windows put the summary under the name instead of cutting it
+        let stacked = onboarding_compact();
         let mut row = rect()
             .horizontal()
             .width(Size::fill())
-            .height(Size::px(if dense { 52. } else { 60. }));
+            .height(Size::px(if dense { 56. } else { 60. }));
         if !self.first {
             row = row.border(
                 Border::new()
@@ -198,6 +228,39 @@ impl Component for DoneRow {
                     .alignment(BorderAlignment::Inner),
             );
         }
+        let name = label()
+            .text(self.launcher.display_name())
+            .font_size(text_size(14.5))
+            .font_weight(FontWeight::SEMI_BOLD)
+            .max_lines(1)
+            .text_overflow(TextOverflow::Ellipsis)
+            .color(colors::fg_primary());
+        let summary = label()
+            .text(self.summary.clone())
+            .font_size(text_size(12.5))
+            .max_lines(1)
+            .text_overflow(TextOverflow::Ellipsis)
+            .width(Size::fill())
+            .color(colors::fg_secondary_readable());
+        let text: Element = if stacked {
+            rect()
+                .vertical()
+                .width(Size::flex(1.))
+                .spacing(2.)
+                .child(name.width(Size::fill()))
+                .child(summary)
+                .into_element()
+        } else {
+            rect()
+                .horizontal()
+                .width(Size::flex(1.))
+                .content(Content::Flex)
+                .cross_align(Alignment::Center)
+                .spacing(12.)
+                .child(name.width(Size::px(NAME_COLUMN)))
+                .child(rect().width(Size::flex(1.)).child(summary))
+                .into_element()
+        };
         row.content(Content::Flex)
             .cross_align(Alignment::Center)
             .spacing(12.)
@@ -214,46 +277,41 @@ impl Component for DoneRow {
                         colors::brand()
                     })
                     .child(
-                        crate::components::Icon::new(if self.skipped {
+                        Icon::new(if self.skipped {
                             IconType::Minus
                         } else {
                             IconType::Check
                         })
                         .size(12.)
                         .color(if self.skipped {
-                            colors::fg_secondary()
+                            colors::fg_secondary_readable()
                         } else {
                             colors::on_brand()
                         }),
                     ),
             )
             .child(logo_tile(launcher_logo(self.launcher, 22.), 34.))
-            .child(
-                label()
-                    .text(self.launcher.display_name())
-                    .font_size(text_size(14.5))
-                    .font_weight(FontWeight::SEMI_BOLD)
-                    .max_lines(1)
-                    .color(colors::fg_primary()),
-            )
-            .child(
-                label()
-                    .text(self.summary.clone())
-                    .font_size(text_size(12.5))
-                    .max_lines(1)
-                    .text_overflow(TextOverflow::Ellipsis)
-                    .width(Size::flex(1.))
-                    .color(colors::fg_secondary()),
-            )
+            .child(text)
             .child(
                 rect()
-                    .padding(Gaps::new_symmetric(5., 10.))
-                    .corner_radius(rounded(7.))
+                    .padding(Gaps::new_symmetric(6., 12.))
+                    .corner_radius(rounded(8.))
                     .background(if *hovering.read() {
                         colors::component_bg_hover()
                     } else {
                         Color::TRANSPARENT
                     })
+                    .border(
+                        border_all_color(
+                            1.,
+                            if *hovering.read() {
+                                colors::component_border_hover()
+                            } else {
+                                colors::component_border()
+                            },
+                        )
+                        .alignment(BorderAlignment::Inner),
+                    )
                     .a11y_role(AccessibilityRole::Button)
                     .cursor(CursorIcon::Pointer)
                     .on_pointer_enter(move |_| hovering.set(true))
@@ -264,7 +322,7 @@ impl Component for DoneRow {
                             .text(t("oneclient.onboarding.import.another.edit"))
                             .font_size(text_size(13.))
                             .font_weight(FontWeight::SEMI_BOLD)
-                            .color(colors::brand()),
+                            .color(colors::brand_text()),
                     ),
             )
     }

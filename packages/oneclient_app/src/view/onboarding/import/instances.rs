@@ -1,17 +1,23 @@
 //! "Which instances would you like to bring over?": the card grid for one
 //! source, grouped the way someone coming from it thinks of it
 
+use freya::animation::{
+    AnimNum, Ease, Function, OnChange, OnCreation, use_animation_with_dependencies,
+};
 use freya::prelude::*;
 use oneclient_core::{ExternalDetection, ExternalInstance, SourceKind};
 
 use super::ImportCtx;
-use super::card::{InstanceCard, row_height};
+use super::card::{InstanceCard, row_height, status_text};
+use super::frame::{FadedScroll, SCROLL_GUTTER};
 use super::plan::{ImportKey, SourcePlan, importable, main_target};
 use super::source::GRID_GAP;
 use super::sources::{import_key, size_text};
-use crate::components::{Icon, IconType, ScrollArea, TextInput};
+use crate::components::{Icon, IconType, TextInput};
+use crate::hooks::use_onboarding_selection;
 use crate::i18n::{t, tf};
 use crate::theme::{colors, rounded, text_size};
+use crate::ui::border_all_color;
 use crate::view::onboarding::onboarding_dense;
 
 /// Past this many, a search box helps find one
@@ -113,14 +119,16 @@ pub(crate) fn instances_body(
         .filter(|i| !importable(i))
         .collect();
     let searchable = supported.len() > SEARCH_FROM;
+    let searching = searchable && !query.is_empty();
     let shown: Vec<&ExternalInstance> = supported
         .iter()
-        .filter(|i| !searchable || query.is_empty() || i.name.to_lowercase().contains(&query))
+        .filter(|i| !searching || i.name.to_lowercase().contains(&query))
         .copied()
         .collect();
 
     let mut body: Vec<Element> = Vec::new();
     let grouped = groups(detection, &shown);
+    let flat = grouped.iter().all(|g| g.0.is_none());
     let mut index = 0usize;
     for (name, members) in &grouped {
         if let Some(name) = name {
@@ -128,13 +136,15 @@ pub(crate) fn instances_body(
         }
         body.push(grid(ctx, source, members, &mut index));
     }
-    if shown.is_empty() && !query.is_empty() {
+    if shown.is_empty() && searching {
+        let mut search = ctx.search;
         body.push(
             rect()
+                .vertical()
                 .width(Size::fill())
                 .padding(Gaps::new_symmetric(36., 0.))
-                .main_align(Alignment::Center)
-                .horizontal()
+                .cross_align(Alignment::Center)
+                .spacing(10.)
                 .child(
                     label()
                         .text(tf(
@@ -142,8 +152,14 @@ pub(crate) fn instances_body(
                             &[&ctx.search.read().trim()],
                         ))
                         .font_size(text_size(14.))
-                        .color(colors::fg_secondary()),
+                        .width(Size::fill())
+                        .text_align(TextAlign::Center)
+                        .color(colors::fg_secondary_readable()),
                 )
+                .child(text_action(
+                    t("oneclient.onboarding.import.instances.clear_search").to_string(),
+                    move || search.set(String::new()),
+                ))
                 .into_element(),
         );
     }
@@ -155,7 +171,7 @@ pub(crate) fn instances_body(
                 .horizontal()
                 .cross_align(Alignment::Center)
                 .spacing(6.)
-                .padding(Gaps::new(6., 0., 2., 0.))
+                .padding(Gaps::new(6., 8., 2., 0.))
                 .a11y_role(AccessibilityRole::Button)
                 .cursor(CursorIcon::Pointer)
                 .on_press(move |_| toggle.toggle())
@@ -166,7 +182,7 @@ pub(crate) fn instances_body(
                         IconType::ChevronRight
                     })
                     .size(16.)
-                    .color(colors::fg_secondary()),
+                    .color(colors::fg_secondary_readable()),
                 )
                 .child(
                     label()
@@ -176,22 +192,16 @@ pub(crate) fn instances_body(
                         ))
                         .font_size(text_size(13.))
                         .font_weight(FontWeight::MEDIUM)
-                        .color(colors::fg_secondary()),
+                        .color(colors::fg_secondary_readable()),
                 )
                 .into_element(),
         );
         if open {
-            body.push(grid(ctx, source, &unsupported, &mut index));
+            body.push(unsupported_rows(&unsupported));
         }
     }
 
-    let toolbar = toolbar(
-        ctx,
-        source,
-        &supported,
-        searchable,
-        grouped.iter().all(|g| g.0.is_none()),
-    );
+    let toolbar = toolbar(ctx, source, &supported, &shown, searchable, flat);
 
     rect()
         .vertical()
@@ -199,97 +209,231 @@ pub(crate) fn instances_body(
         .height(Size::fill())
         .content(Content::Flex)
         .spacing(12.)
+        .maybe_child(toolbar.map(|toolbar| {
+            rect()
+                .width(Size::fill())
+                .padding(Gaps::new(0., SCROLL_GUTTER, 0., 0.))
+                .child(toolbar)
+                .into_element()
+        }))
         .child(
             rect()
                 .width(Size::fill())
-                .padding(Gaps::new(0., 16., 0., 0.))
-                .child(toolbar),
-        )
-        .child(
-            ScrollArea::new()
-                .width(Size::fill())
                 .height(Size::flex(1.))
-                .child(
-                    rect()
+                .child(FadedScroll {
+                    content: rect()
                         .vertical()
                         .width(Size::fill())
                         .spacing(GRID_GAP)
-                        .padding(Gaps::new(2., 16., 12., 0.))
-                        .children(body),
-                ),
+                        .padding(Gaps::new(2., SCROLL_GUTTER, 12., 0.))
+                        .children(body)
+                        .into_element(),
+                }),
         )
         .into_element()
 }
 
-/// "5 of 6 selected", the search box and Select all / Clear
+/// The instances that can't come, each with why, readable rather than
+/// greyed out: they are information, not choices
+fn unsupported_rows(instances: &[&ExternalInstance]) -> Element {
+    let rows: Vec<Element> = instances
+        .iter()
+        .enumerate()
+        .map(|(i, instance)| {
+            let mut row = rect()
+                .horizontal()
+                .width(Size::fill())
+                .height(Size::px(52.))
+                .content(Content::Flex)
+                .cross_align(Alignment::Center)
+                .spacing(12.)
+                .padding(Gaps::new_symmetric(0., 14.));
+            if i > 0 {
+                row = row.border(
+                    Border::new()
+                        .fill(colors::component_border())
+                        .width(BorderWidth {
+                            top: 1.,
+                            right: 0.,
+                            bottom: 0.,
+                            left: 0.,
+                        })
+                        .alignment(BorderAlignment::Inner),
+                );
+            }
+            row.child(
+                Icon::new(IconType::Minus)
+                    .size(14.)
+                    .color(colors::fg_secondary()),
+            )
+            .child(
+                label()
+                    .text(instance.name.clone())
+                    .font_size(text_size(13.5))
+                    .font_weight(FontWeight::SEMI_BOLD)
+                    .max_lines(1)
+                    .text_overflow(TextOverflow::Ellipsis)
+                    .width(Size::flex(1.))
+                    .color(colors::fg_primary()),
+            )
+            .child(
+                label()
+                    .text(status_text(instance))
+                    .font_size(text_size(12.5))
+                    .max_lines(1)
+                    .text_overflow(TextOverflow::Ellipsis)
+                    .max_width(Size::percent(60.))
+                    .color(colors::fg_secondary_readable()),
+            )
+            .into_element()
+        })
+        .collect();
+    rect()
+        .vertical()
+        .width(Size::fill())
+        .corner_radius(rounded(12.))
+        .border(border_all_color(1., colors::component_border()).alignment(BorderAlignment::Inner))
+        .overflow(Overflow::Clip)
+        .children(rows)
+        .into_element()
+}
+
+/// "4 of 5 selected · 1 can't come over", the search box and the bulk
+/// action. Grouped grids count per group instead, in their headers
 fn toolbar(
     ctx: &ImportCtx,
     source: &SourcePlan,
     supported: &[&ExternalInstance],
+    shown: &[&ExternalInstance],
     searchable: bool,
     flat: bool,
-) -> Element {
+) -> Option<Element> {
+    if !flat && !searchable {
+        return None;
+    }
     let keys: Vec<ImportKey> = supported.iter().map(|i| import_key(i)).collect();
     let chosen = keys
         .iter()
         .filter(|k| source.picks.get(*k).is_some_and(|p| p.selected))
         .count();
-    rect()
-        .horizontal()
-        .width(Size::fill())
-        .height(Size::px(36.))
-        .content(Content::Flex)
-        .cross_align(Alignment::Center)
-        .spacing(12.)
-        .child(
-            label()
-                .text(tf(
-                    "oneclient.onboarding.import.instances.counter",
-                    &[&chosen, &keys.len()],
-                ))
-                .font_size(text_size(13.))
-                .font_weight(FontWeight::MEDIUM)
-                .max_lines(1)
-                .color(colors::fg_secondary()),
-        )
-        .child(rect().width(Size::flex(1.)))
-        .maybe_child(searchable.then(|| {
-            rect()
-                .width(Size::px(if onboarding_dense() { 180. } else { 240. }))
-                .child(
-                    TextInput::new(ctx.search)
-                        .compact()
-                        .placeholder(t("oneclient.onboarding.import.instances.search")),
-                )
-                .into_element()
-        }))
-        .maybe_child(flat.then(|| select_all(ctx, source, keys, chosen)))
-        .into_element()
+    let blocked = source.picks.len().saturating_sub(keys.len());
+    let mut counter = tf(
+        "oneclient.onboarding.import.instances.counter",
+        &[&chosen, &keys.len()],
+    );
+    if blocked > 0 {
+        counter = format!(
+            "{counter} · {}",
+            tf(
+                "oneclient.onboarding.import.instances.counter_blocked",
+                &[&blocked]
+            )
+        );
+    }
+    let searching = searchable && !ctx.search.read().trim().is_empty();
+    let shown_keys: Vec<ImportKey> = shown.iter().map(|i| import_key(i)).collect();
+    let mut search = ctx.search;
+    Some(
+        rect()
+            .horizontal()
+            .width(Size::fill())
+            .height(Size::px(36.))
+            .content(Content::Flex)
+            .cross_align(Alignment::Center)
+            .spacing(12.)
+            .child(
+                label()
+                    .text(counter)
+                    .font_size(text_size(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .max_lines(1)
+                    .text_overflow(TextOverflow::Ellipsis)
+                    .width(Size::flex(1.))
+                    .color(colors::fg_secondary_readable()),
+            )
+            .maybe_child(searchable.then(|| {
+                rect()
+                    .width(Size::px(if onboarding_dense() { 200. } else { 260. }))
+                    .child(
+                        TextInput::new(ctx.search)
+                            .compact()
+                            .placeholder(t("oneclient.onboarding.import.instances.search"))
+                            .leading(
+                                Icon::new(IconType::SearchMd)
+                                    .size(14.)
+                                    .color(colors::fg_secondary())
+                                    .into_element(),
+                            )
+                            .trailing(if searching {
+                                rect()
+                                    .center()
+                                    .width(Size::px(20.))
+                                    .height(Size::px(20.))
+                                    .corner_radius(rounded(999.))
+                                    .a11y_role(AccessibilityRole::Button)
+                                    .cursor(CursorIcon::Pointer)
+                                    .on_press(move |e: Event<PressEventData>| {
+                                        e.stop_propagation();
+                                        search.set(String::new());
+                                    })
+                                    .child(
+                                        Icon::new(IconType::XClose)
+                                            .size(14.)
+                                            .color(colors::fg_secondary_readable()),
+                                    )
+                                    .into_element()
+                            } else {
+                                rect().into_element()
+                            }),
+                    )
+                    .into_element()
+            }))
+            .maybe_child(
+                (flat && !searching || searching && !shown_keys.is_empty()).then(|| {
+                    if searching {
+                        // With a search, the action only touches what is shown
+                        select_all(ctx, source, shown_keys, true)
+                    } else {
+                        select_all(ctx, source, keys, false)
+                    }
+                }),
+            )
+            .into_element(),
+    )
 }
 
-fn select_all(
-    ctx: &ImportCtx,
-    source: &SourcePlan,
-    keys: Vec<ImportKey>,
-    chosen: usize,
-) -> Element {
-    let all = chosen == keys.len() && chosen > 0;
-    let mut plan = ctx.plan;
-    let id = source.id.clone();
+/// A word that does something, in the accent's readable text colour
+fn text_action(text: String, mut on_press: impl FnMut() + 'static) -> Element {
     label()
-        .text(if all {
-            t("oneclient.onboarding.import.instances.clear")
-        } else {
-            t("oneclient.onboarding.import.instances.select_all")
-        })
+        .text(text)
         .font_size(text_size(13.))
         .font_weight(FontWeight::SEMI_BOLD)
         .max_lines(1)
-        .color(colors::brand())
+        .color(colors::brand_text())
         .a11y_role(AccessibilityRole::Button)
         .cursor(CursorIcon::Pointer)
-        .on_press(move |_| plan.write().set_all(&id, &keys, !all))
+        .on_press(move |_| on_press())
         .into_element()
+}
+
+/// Select all / Clear selection for `keys`; "these" when they are what a
+/// search matched
+fn select_all(ctx: &ImportCtx, source: &SourcePlan, keys: Vec<ImportKey>, these: bool) -> Element {
+    let chosen = keys
+        .iter()
+        .filter(|k| source.picks.get(*k).is_some_and(|p| p.selected))
+        .count();
+    let all = chosen == keys.len() && chosen > 0;
+    let mut plan = ctx.plan;
+    let id = source.id.clone();
+    let n = keys.len();
+    let text = match (these, all) {
+        (true, true) => tf("oneclient.onboarding.import.instances.clear_these", &[&n]),
+        (true, false) => tf("oneclient.onboarding.import.instances.select_these", &[&n]),
+        (false, true) => t("oneclient.onboarding.import.instances.clear").to_string(),
+        (false, false) => t("oneclient.onboarding.import.instances.select_all").to_string(),
+    };
+    text_action(text, move || plan.write().set_all(&id, &keys, !all))
 }
 
 fn group_header(
@@ -319,12 +463,23 @@ fn group_header(
                 .color(colors::fg_primary()),
         )
         .child(
+            label()
+                .text(tf(
+                    "oneclient.onboarding.import.instances.group_count",
+                    &[&chosen, &keys.len()],
+                ))
+                .font_size(text_size(13.))
+                .font_weight(FontWeight::MEDIUM)
+                .max_lines(1)
+                .color(colors::fg_secondary_readable()),
+        )
+        .child(
             rect()
                 .width(Size::flex(1.))
                 .height(Size::px(1.))
                 .background(colors::component_border()),
         )
-        .child(select_all(ctx, source, keys, chosen))
+        .child(select_all(ctx, source, keys, false))
         .into_element()
 }
 
@@ -342,13 +497,7 @@ fn grid(
             let any_selected = chunk.iter().any(|i| {
                 importable(i) && source.picks.get(&import_key(i)).is_some_and(|p| p.selected)
             });
-            let height = row_height(any_selected);
-            let mut line = rect()
-                .horizontal()
-                .width(Size::fill())
-                .height(Size::px(height))
-                .content(Content::Flex)
-                .spacing(GRID_GAP);
+            let mut cards: Vec<Element> = Vec::new();
             for instance in chunk {
                 let key = import_key(instance);
                 let pick = source
@@ -367,7 +516,7 @@ fn grid(
                         .get(id)
                         .and_then(|other| ctx.name_of(other))
                 });
-                line = line.child(rect().width(Size::flex(1.)).height(Size::fill()).child(
+                cards.push(
                     InstanceCard {
                         instance: (*instance).clone(),
                         source: source.id.clone(),
@@ -380,17 +529,18 @@ fn grid(
                         menu: ctx.menu,
                         toast: ctx.toast,
                         names: ctx.names.clone(),
-                        height,
                         index: *index,
-                    },
-                ));
+                    }
+                    .into_element(),
+                );
                 *index += 1;
             }
-            // A short last row keeps the columns of the rows above
-            for _ in chunk.len()..per_row {
-                line = line.child(rect().width(Size::flex(1.)));
+            CardRow {
+                cards,
+                per_row,
+                open: any_selected,
             }
-            line.into_element()
+            .into_element()
         })
         .collect();
     rect()
@@ -399,6 +549,56 @@ fn grid(
         .spacing(GRID_GAP)
         .children(rows)
         .into_element()
+}
+
+/// A row of cards that grows and shrinks with its footers, rather than
+/// jumping, when the first card in it is picked or the last one unpicked
+#[derive(PartialEq)]
+struct CardRow {
+    cards: Vec<Element>,
+    per_row: usize,
+    open: bool,
+}
+
+impl Component for CardRow {
+    fn render(&self) -> impl IntoElement {
+        let reduce_motion = *use_onboarding_selection().reduce_motion.read();
+        let open = self.open;
+        let anim = use_animation_with_dependencies(&open, |conf, on| {
+            conf.on_change(OnChange::Rerun);
+            conf.on_creation(OnCreation::Finish);
+            let (from, to) = if *on { (0., 1.) } else { (1., 0.) };
+            AnimNum::new(from, to)
+                .time(160)
+                .ease(Ease::Out)
+                .function(Function::Cubic)
+        });
+        let p = if reduce_motion {
+            if open { 1. } else { 0. }
+        } else {
+            anim.get().value()
+        };
+        let height = row_height(false) + (row_height(true) - row_height(false)) * p;
+        let mut line = rect()
+            .horizontal()
+            .width(Size::fill())
+            .height(Size::px(height))
+            .content(Content::Flex)
+            .spacing(GRID_GAP);
+        for card in &self.cards {
+            line = line.child(
+                rect()
+                    .width(Size::flex(1.))
+                    .height(Size::fill())
+                    .child(card.clone()),
+            );
+        }
+        // A short last row keeps the columns of the rows above
+        for _ in self.cards.len()..self.per_row {
+            line = line.child(rect().width(Size::flex(1.)));
+        }
+        line
+    }
 }
 
 /// "5 instances · about 6.8 GB to copy"
@@ -420,29 +620,56 @@ pub(crate) fn tally(ctx: &ImportCtx, source: &SourcePlan) -> String {
     }
 }
 
-/// The note under the grid: a just-moved version, or the tally
+/// The note under the grid: the tally, and above it a just-moved version
+/// with a way back
 pub(crate) fn instances_note(ctx: &ImportCtx, source: &SourcePlan) -> Element {
-    if let Some(toast) = ctx.toast.read().clone() {
-        return rect()
-            .horizontal()
-            .width(Size::fill())
-            .cross_align(Alignment::Center)
-            .spacing(8.)
-            .padding(Gaps::new_symmetric(6., 10.))
-            .corner_radius(rounded(8.))
-            .background(colors::brand().with_a(30))
-            .child(
-                Icon::new(IconType::InfoCircle)
-                    .size(14.)
-                    .color(colors::brand()),
-            )
-            .child(
-                label()
-                    .text(toast)
-                    .font_size(text_size(12.5))
-                    .color(colors::fg_primary()),
-            )
-            .into_element();
-    }
-    super::frame::note_line(IconType::InfoCircle, tally(ctx, source), None)
+    let tally = super::frame::note_line(IconType::InfoCircle, tally(ctx, source), None);
+    let Some(toast) = ctx.toast.read().clone() else {
+        return tally;
+    };
+    let mut plan = ctx.plan;
+    let mut toast_state = ctx.toast;
+    let undo = toast.undo.clone();
+    rect()
+        .vertical()
+        .width(Size::fill())
+        .spacing(8.)
+        .child(
+            rect()
+                .horizontal()
+                .width(Size::fill())
+                .content(Content::Flex)
+                .cross_align(Alignment::Center)
+                .spacing(10.)
+                .padding(Gaps::new_symmetric(7., 12.))
+                .corner_radius(rounded(9.))
+                .background(colors::component_bg())
+                .border(
+                    border_all_color(1., colors::brand().with_a(140))
+                        .alignment(BorderAlignment::Inner),
+                )
+                .child(
+                    Icon::new(IconType::InfoCircle)
+                        .size(14.)
+                        .color(colors::brand_text()),
+                )
+                .child(
+                    label()
+                        .text(toast.text)
+                        .font_size(text_size(12.5))
+                        .max_lines(1)
+                        .text_overflow(TextOverflow::Ellipsis)
+                        .width(Size::flex(1.))
+                        .color(colors::fg_primary()),
+                )
+                .child(text_action(
+                    t("oneclient.onboarding.import.card.undo").to_string(),
+                    move || {
+                        plan.set(undo.clone());
+                        toast_state.set(None);
+                    },
+                )),
+        )
+        .child(tally)
+        .into_element()
 }

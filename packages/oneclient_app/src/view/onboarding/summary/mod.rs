@@ -18,7 +18,7 @@ use crate::routes::Route;
 use crate::theme::theme_display_name;
 use crate::utils::{home_cluster, sort_clusters_for_home};
 use crate::view::onboarding::{
-    ImportPlan, PlannedImport, bundle_plan, left_out_parts, matching_new_cluster_id,
+    ImportPlan, PlannedImport, bundle_plan, left_out_by_source, matching_new_cluster_id,
     onboarding_sources, part_label, planned_imports, use_onboarding_flow,
 };
 
@@ -210,7 +210,10 @@ impl Component for OnboardingSummary {
 
 /// What the summary lists under "Coming with you": each main version, each
 /// source's new instances, and what was left out
-fn import_rows(planned: &[PlannedImport<'_>], plan: &ImportPlan) -> Vec<(String, String)> {
+pub(super) fn import_rows(
+    planned: &[PlannedImport<'_>],
+    plan: &ImportPlan,
+) -> Vec<(String, String)> {
     let mut rows: Vec<(String, String)> = Vec::new();
     for job in planned.iter().rev() {
         if let Some(target) = job.into {
@@ -257,18 +260,59 @@ fn import_rows(planned: &[PlannedImport<'_>], plan: &ImportPlan) -> Vec<(String,
         };
         rows.push((launcher.display_name().to_string(), value));
     }
-    let left: Vec<String> = left_out_parts(plan)
-        .into_iter()
-        .filter(|p| *p != oneclient_core::Part::ClientSettings)
-        .map(|p| part_label(p, oneclient_core::ExternalLauncher::Lunar))
-        .collect();
-    if !planned.is_empty() && !left.is_empty() {
+    // The client's HUD is set up in game, once, from the instance that
+    // hands it over
+    for job in planned
+        .iter()
+        .filter(|j| j.parts.contains(oneclient_core::Part::ClientSettings))
+    {
         rows.push((
-            t("oneclient.onboarding.summary.imports.left_behind").to_string(),
-            left.join(", "),
+            tf(
+                "oneclient.onboarding.summary.imports.hud",
+                &[&job.instance.launcher.display_name()],
+            ),
+            t("oneclient.onboarding.summary.imports.hud_value").to_string(),
         ));
     }
+    if !planned.is_empty() {
+        for (launcher, parts) in left_out_by_source(plan) {
+            rows.push((
+                tf(
+                    "oneclient.onboarding.summary.imports.left_behind",
+                    &[&launcher.display_name()],
+                ),
+                parts_list(&parts, launcher),
+            ));
+        }
+    }
     rows
+}
+
+/// "Screenshots, replays": the first part as it is named, the rest in
+/// sentence case
+pub(crate) fn parts_list(
+    parts: &[oneclient_core::Part],
+    launcher: oneclient_core::ExternalLauncher,
+) -> String {
+    parts
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let name = part_label(*p, launcher);
+            if i == 0 {
+                return name;
+            }
+            let mut chars = name.chars();
+            match chars.next() {
+                // Keep names that start with a name ("Lunar Client HUD")
+                Some(first) if !name.starts_with(launcher.display_name()) => {
+                    first.to_lowercase().chain(chars).collect()
+                }
+                _ => name,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn build_plans(

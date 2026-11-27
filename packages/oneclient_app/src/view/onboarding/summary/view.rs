@@ -7,7 +7,9 @@ use crate::i18n::{t, tf};
 use crate::routes::Route;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
-use crate::view::onboarding::{onboarding_illustration, onboarding_slide, step_heading};
+use crate::view::onboarding::{
+    onboarding_compact, onboarding_illustration, onboarding_slide, step_heading,
+};
 
 pub(super) struct SummaryView<'a> {
     pub items: &'a [ClusterBundles],
@@ -106,13 +108,34 @@ pub(super) fn summary_view(
     };
 
     let failed = failure.is_some();
+    // Narrow windows give the review the whole width; what is being brought
+    // over is the part worth checking, so it comes first whenever there is any
+    let compact = onboarding_compact();
+    let imports_first = !imports.is_empty();
+    let general = summary_section(
+        t("oneclient.onboarding.summary.general.title"),
+        None,
+        vec![
+            summary_line(t("oneclient.onboarding.summary.general.language"), language),
+            summary_line(
+                t("oneclient.onboarding.summary.general.account"),
+                &account_name,
+            ),
+        ],
+    )
+    .into_element();
+    let (first, second) = if imports_first {
+        (imports_section, general)
+    } else {
+        (general, imports_section)
+    };
 
     let content = rect()
         .vertical()
         .width(Size::fill())
         .height(Size::flex(1.0))
         .content(Content::Flex)
-        .spacing(20.)
+        .spacing(if compact { 14. } else { 20. })
         .child(step_heading(
             t("oneclient.onboarding.summary.title"),
             t("oneclient.onboarding.summary.subtitle"),
@@ -122,89 +145,106 @@ pub(super) fn summary_view(
                 .width(Size::fill())
                 .height(Size::flex(1.0))
                 .spacing(20.)
-                .child(summary_section(
-                    t("oneclient.onboarding.summary.general.title"),
-                    None,
-                    vec![
-                        summary_line(t("oneclient.onboarding.summary.general.language"), language),
-                        summary_line(
-                            t("oneclient.onboarding.summary.general.account"),
-                            &account_name,
-                        ),
-                    ],
-                ))
-                .child(migration_section)
-                .child(imports_section)
-                .child(summary_section(
-                    t("oneclient.onboarding.summary.accessibility.title"),
-                    None,
-                    vec![
-                        summary_line(
-                            t("oneclient.onboarding.summary.accessibility.theme"),
-                            &theme,
-                        ),
-                        summary_line(
-                            t("oneclient.onboarding.summary.accessibility.animations"),
-                            if reduce_motion {
-                                t("oneclient.common.off")
+                .child(
+                    // A gutter keeps the scrollbar off the cards
+                    rect()
+                        .vertical()
+                        .width(Size::fill())
+                        .spacing(20.)
+                        .padding(Gaps::new(0., 12., 4., 0.))
+                        .child(first)
+                        .child(migration_section)
+                        .child(second)
+                        .child(summary_section(
+                            t("oneclient.onboarding.summary.accessibility.title"),
+                            None,
+                            vec![
+                                summary_line(
+                                    t("oneclient.onboarding.summary.accessibility.theme"),
+                                    &theme,
+                                ),
+                                summary_line(
+                                    t("oneclient.onboarding.summary.accessibility.animations"),
+                                    if reduce_motion {
+                                        t("oneclient.common.off")
+                                    } else {
+                                        t("oneclient.common.on")
+                                    },
+                                ),
+                                summary_line(
+                                    t("oneclient.onboarding.summary.accessibility.parallax"),
+                                    if parallax {
+                                        t("oneclient.common.on")
+                                    } else {
+                                        t("oneclient.common.off")
+                                    },
+                                ),
+                            ],
+                        ))
+                        .child(summary_section(
+                            t("oneclient.onboarding.summary.packages.title"),
+                            Some(t("oneclient.onboarding.summary.packages.note")),
+                            if version_rows.is_empty() {
+                                vec![summary_line(
+                                    t("oneclient.onboarding.summary.packages.empty"),
+                                    "",
+                                )]
                             } else {
-                                t("oneclient.common.on")
+                                version_rows
                             },
-                        ),
-                        summary_line(
-                            t("oneclient.onboarding.summary.accessibility.parallax"),
-                            if parallax {
-                                t("oneclient.common.on")
-                            } else {
-                                t("oneclient.common.off")
-                            },
-                        ),
-                    ],
-                ))
-                .child(summary_section(
-                    t("oneclient.onboarding.summary.packages.title"),
-                    Some(t("oneclient.onboarding.summary.packages.note")),
-                    if version_rows.is_empty() {
-                        vec![summary_line(
-                            t("oneclient.onboarding.summary.packages.empty"),
-                            "",
-                        )]
-                    } else {
-                        version_rows
-                    },
-                )),
+                        )),
+                ),
         )
         .maybe_child(failure.map(|reason| failure_notice(&reason)));
+
+    let page = if compact {
+        rect()
+            .horizontal()
+            .width(Size::fill())
+            .height(Size::fill())
+            .main_align(Alignment::Center)
+            .padding(Gaps::new(16., 28., 12., 28.))
+            .child(
+                rect()
+                    .vertical()
+                    .width(Size::fill())
+                    .max_width(Size::px(760.))
+                    .height(Size::fill())
+                    .content(Content::Flex)
+                    .child(content),
+            )
+    } else {
+        rect()
+            .horizontal()
+            .width(Size::fill())
+            .height(Size::fill())
+            .content(Content::Flex)
+            .child(
+                rect()
+                    .width(Size::flex(1.0))
+                    .height(Size::fill())
+                    .center()
+                    .padding(Gaps::new_all(48.))
+                    .child(onboarding_illustration(IconType::OnboardingComplete)),
+            )
+            .child(
+                rect()
+                    .vertical()
+                    .width(Size::flex(1.0))
+                    .max_width(Size::px(760. + 104.))
+                    .height(Size::fill())
+                    .content(Content::Flex)
+                    .padding(Gaps::new(48., 80., 24., 24.))
+                    .child(content),
+            )
+    };
 
     rect()
         .vertical()
         .width(Size::fill())
         .height(Size::fill())
         .content(Content::Flex)
-        .child(onboarding_slide(
-            rect()
-                .horizontal()
-                .width(Size::fill())
-                .height(Size::fill())
-                .content(Content::Flex)
-                .child(
-                    rect()
-                        .width(Size::flex(1.0))
-                        .height(Size::fill())
-                        .center()
-                        .padding(Gaps::new_all(48.))
-                        .child(onboarding_illustration(IconType::OnboardingComplete)),
-                )
-                .child(
-                    rect()
-                        .vertical()
-                        .width(Size::flex(1.0))
-                        .height(Size::fill())
-                        .content(Content::Flex)
-                        .padding(Gaps::new(48., 80., 24., 24.))
-                        .child(content),
-                ),
-        ))
+        .child(onboarding_slide(page))
         .child(
             rect()
                 .horizontal()
@@ -212,7 +252,11 @@ pub(super) fn summary_view(
                 .main_align(Alignment::End)
                 .cross_align(Alignment::Center)
                 .spacing(12.)
-                .padding(Gaps::new(0., 40., 32., 40.))
+                .padding(if compact {
+                    Gaps::new(0., 28., 20., 28.)
+                } else {
+                    Gaps::new(0., 40., 32., 40.)
+                })
                 .child(if failed {
                     Button::new()
                         .secondary()
@@ -310,8 +354,8 @@ fn summary_section(title: &str, note: Option<&str>, rows: Vec<Element>) -> impl 
         .maybe_child(note.map(|text| {
             label()
                 .text(text.to_string())
-                .font_size(text_size(11.))
-                .color(colors::fg_secondary())
+                .font_size(text_size(12.5))
+                .color(colors::fg_secondary_readable())
                 .into_element()
         }))
         .child(
@@ -328,26 +372,29 @@ fn summary_section(title: &str, note: Option<&str>, rows: Vec<Element>) -> impl 
         .into_element()
 }
 
+/// A name and its value; long values wrap rather than push the name away
 fn summary_line(label_text: &str, value: &str) -> Element {
     rect()
         .horizontal()
         .width(Size::fill())
         .content(Content::Flex)
         .cross_align(Alignment::Center)
+        .spacing(12.)
         .padding(Gaps::new_symmetric(10., 12.))
         .child(
-            rect().width(Size::flex(1.0)).child(
-                label()
-                    .text(label_text.to_string())
-                    .font_size(text_size(14.))
-                    .color(colors::fg_primary()),
-            ),
+            label()
+                .text(label_text.to_string())
+                .font_size(text_size(14.))
+                .width(Size::flex(1.0))
+                .color(colors::fg_primary()),
         )
         .child(
             label()
                 .text(value.to_string())
                 .font_size(text_size(14.))
                 .font_weight(FontWeight::MEDIUM)
+                .max_width(Size::percent(55.))
+                .text_align(TextAlign::End)
                 .color(colors::fg_primary()),
         )
         .into_element()

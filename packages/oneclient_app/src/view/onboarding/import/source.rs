@@ -6,7 +6,7 @@ use oneclient_core::{
     ExternalDetection, ExternalLauncher, detect_external_folder, same_external_folder,
 };
 
-use super::plan::{ImportPlan, Screen, Stage};
+use super::plan::{ImportPlan, Screen, SourceId, Stage};
 use super::sources::{
     instances_text, is_featured, launcher_logo, launcher_rank, newest_of, played_ago, source_id,
 };
@@ -18,14 +18,9 @@ use crate::ui::border_all_color;
 use crate::view::onboarding::{onboarding_compact, onboarding_dense};
 
 pub(crate) const GRID_GAP: f32 = 12.;
-const SUPPORTED_TILE_H: f32 = 36.;
+const SUPPORTED_TILE_H: f32 = 40.;
 const SUPPORTED_GAP: f32 = 6.;
 const SUPPORTED_PAD: f32 = 10.;
-const SUPPORTED_HEADER_H: f32 = 34.;
-const SUPPORTED_TOP: f32 = 8.;
-/// What a picker page spends outside its body: the onboarding bar, the
-/// frame's padding, the heading and the Back/Next bar
-const PAGE_CHROME_H: f32 = 310.;
 
 /// Everything a source card needs to start that source's screens
 #[derive(Clone)]
@@ -35,6 +30,8 @@ pub(crate) struct Starter {
     pub(crate) items: Vec<ClusterBundles>,
     /// OneClient's versions are known, so defaults can be worked out
     pub(crate) ready: bool,
+    /// Why the last folder picked could not be read
+    pub(crate) folder_error: State<Option<String>>,
 }
 
 impl Starter {
@@ -43,6 +40,8 @@ impl Starter {
     pub(crate) fn start(&self, detection: &ExternalDetection, on: Stage) {
         let mut plan = self.plan;
         let mut direction = self.direction;
+        let mut folder_error = self.folder_error;
+        folder_error.set_if_modified(None);
         let id = source_id(detection);
         let mut plan = plan.write();
         if on != Stage::Another {
@@ -61,6 +60,30 @@ pub(crate) fn now_secs() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
+/// The source the first page's Next goes into: the one picked before; the
+/// one played last until the player has answered; none after "Start fresh"
+pub(crate) fn highlighted(sources: &[ExternalDetection], plan: &ImportPlan) -> Option<SourceId> {
+    if let Some(first) = &plan.first
+        && sources.iter().any(|d| source_id(d) == *first)
+    {
+        return Some(first.clone());
+    }
+    if plan.fresh {
+        return None;
+    }
+    played_last(sources).map(source_id)
+}
+
+/// The readable install played most recently, featured or not
+fn played_last(sources: &[ExternalDetection]) -> Option<&ExternalDetection> {
+    sources
+        .iter()
+        .filter(|d| d.problem.is_none())
+        .filter_map(|d| newest_of(d).map(|at| (at, d)))
+        .max_by_key(|(at, _)| *at)
+        .map(|(_, d)| d)
+}
+
 /// Three across, two on narrow windows so launcher names fit
 pub(crate) fn columns() -> usize {
     let width = Platform::get().current_window().root_size.read().width;
@@ -71,29 +94,21 @@ fn card_height() -> f32 {
     if onboarding_dense() { 76. } else { 152. }
 }
 
-/// Cards in rows; a shorter last row sits in the middle unless `left`
-pub(crate) fn card_rows(cards: Vec<Element>, left: bool) -> Vec<Element> {
+/// Cards in rows, the last row's cards from the left like any other
+pub(crate) fn card_rows(cards: Vec<Element>) -> Vec<Element> {
     let height = card_height();
     let per_row = columns();
     let mut rows: Vec<Element> = Vec::new();
     let mut cards = cards.into_iter().peekable();
     while cards.peek().is_some() {
         let row: Vec<Element> = cards.by_ref().take(per_row).collect();
-        let short = (per_row - row.len()) as f32;
-        let (gap, tail) = if left {
-            (0., short)
-        } else {
-            (short / 2., short / 2.)
-        };
+        let short = per_row - row.len();
         let mut line = rect()
             .horizontal()
             .width(Size::fill())
             .height(Size::px(height))
             .content(Content::Flex)
             .spacing(GRID_GAP);
-        if gap > 0. {
-            line = line.child(rect().width(Size::flex(gap)));
-        }
         for card in row {
             line = line.child(
                 rect()
@@ -102,8 +117,8 @@ pub(crate) fn card_rows(cards: Vec<Element>, left: bool) -> Vec<Element> {
                     .child(card),
             );
         }
-        if tail > 0. {
-            line = line.child(rect().width(Size::flex(tail)));
+        for _ in 0..short {
+            line = line.child(rect().width(Size::flex(1.)));
         }
         rows.push(line.into_element());
     }
@@ -131,7 +146,7 @@ pub(crate) fn launcher_card(
         logo: PickLogo::Launcher(launcher),
         title: launcher.display_name().to_string(),
         meta,
-        trailing: Trailing::Radio(active),
+        active,
         badge: latest.then(|| t("oneclient.onboarding.import.source.recent").to_string()),
         ghost: false,
         disabled: unreadable,
@@ -144,16 +159,13 @@ pub(crate) fn source_grid(
     sources: &[ExternalDetection],
     plan: State<ImportPlan>,
     starter: Starter,
+    highlighted: Option<SourceId>,
+    forward: EventHandler<bool>,
 ) -> Element {
     let featured: Vec<&ExternalDetection> =
         sources.iter().filter(|d| is_featured(d.launcher)).collect();
-    let latest = sources
-        .iter()
-        .filter_map(|d| newest_of(d).map(|at| (at, d.launcher)))
-        .max_by_key(|(at, _)| *at)
-        .map(|(_, launcher)| launcher);
+    let latest = played_last(sources).map(|d| d.launcher);
     let others = sources.len() - featured.len();
-    let first = plan.read().first.clone();
 
     let mut cards: Vec<Element> = featured
         .iter()
@@ -162,7 +174,7 @@ pub(crate) fn source_grid(
             let detection = (*d).clone();
             launcher_card(
                 d,
-                first.as_deref() == Some(source_id(d).as_str()),
+                highlighted.as_deref() == Some(source_id(d).as_str()),
                 latest == Some(d.launcher),
                 move |()| starter.start(&detection, Stage::Source),
             )
@@ -179,7 +191,7 @@ pub(crate) fn source_grid(
             } else {
                 tf("oneclient.onboarding.import.source.other.found", &[&others])
             },
-            trailing: Trailing::Chevron,
+            active: false,
             badge: None,
             ghost: true,
             disabled: false,
@@ -193,14 +205,19 @@ pub(crate) fn source_grid(
     );
 
     let mut fresh_plan = plan;
+    let fresh = plan.read().fresh && plan.read().first.is_none();
     rect()
         .vertical()
         .width(Size::fill())
         .spacing(GRID_GAP)
-        .children(card_rows(cards, false))
+        .children(card_rows(cards))
         .child(FreshChoice {
-            active: first.is_none(),
-            on_press: (move |()| fresh_plan.write().choose_first(None)).into(),
+            active: fresh,
+            on_press: (move |()| {
+                fresh_plan.write().start_fresh();
+                forward.call(false);
+            })
+            .into(),
         })
         .into_element()
 }
@@ -213,7 +230,7 @@ pub(crate) fn more_page(
     dispatch: Actions,
 ) -> Element {
     let first = plan.read().first.clone();
-    let mut cards: Vec<Element> = sources
+    let cards: Vec<Element> = sources
         .iter()
         .filter(|d| !is_featured(d.launcher))
         .map(|d| {
@@ -227,6 +244,7 @@ pub(crate) fn more_page(
             )
         })
         .collect();
+    let error = starter.folder_error.read().clone();
     let pick_folder: EventHandler<()> = {
         let listed = sources.to_vec();
         (move |()| {
@@ -240,35 +258,65 @@ pub(crate) fn more_page(
         })
         .into()
     };
-    cards.push(folder_card(pick_folder.clone()));
 
     rect()
         .vertical()
         .width(Size::fill())
         .spacing(GRID_GAP)
-        .children(card_rows(cards, false))
-        .maybe_child(supported_section(sources, pick_folder).map(|section| {
-            rect()
-                .width(Size::fill())
-                .padding(Gaps::new(SUPPORTED_TOP, 0., 0., 0.))
-                .child(section)
-                .into_element()
-        }))
+        .children(card_rows(cards))
+        .maybe_child(supported_section(sources, pick_folder.clone()))
+        .child(folder_action(pick_folder, error))
         .into_element()
 }
 
-pub(crate) fn folder_card(on_press: EventHandler<()>) -> Element {
-    PickCard {
-        logo: PickLogo::Icon(IconType::Folder),
-        title: t("oneclient.onboarding.import.more.folder.title").to_string(),
-        meta: t("oneclient.onboarding.import.more.folder.description").to_string(),
-        trailing: Trailing::Chevron,
-        badge: None,
-        ghost: true,
-        disabled: false,
-        on_press,
-    }
-    .into_element()
+/// "Choose your launcher's folder": a way onward rather than a launcher,
+/// so a slim row in the column's width, with what went wrong last time
+pub(crate) fn folder_action(on_press: EventHandler<()>, error: Option<String>) -> Element {
+    rect()
+        .vertical()
+        .width(Size::fill())
+        .spacing(8.)
+        .child(
+            rect()
+                .width(Size::fill())
+                .height(Size::px(if onboarding_dense() { 64. } else { 72. }))
+                .child(
+                    PickCard {
+                        logo: PickLogo::Icon(IconType::Folder),
+                        title: t("oneclient.onboarding.import.more.folder.title").to_string(),
+                        meta: t("oneclient.onboarding.import.more.folder.description").to_string(),
+                        active: false,
+                        badge: None,
+                        ghost: true,
+                        disabled: false,
+                        on_press,
+                    }
+                    .slim(),
+                ),
+        )
+        .maybe_child(error.map(|error| {
+            rect()
+                .horizontal()
+                .width(Size::fill())
+                .content(Content::Flex)
+                .cross_align(Alignment::Center)
+                .spacing(8.)
+                .padding(Gaps::new(0., 4., 0., 4.))
+                .child(
+                    Icon::new(IconType::AlertCircle)
+                        .size(14.)
+                        .color(colors::danger()),
+                )
+                .child(
+                    label()
+                        .text(error)
+                        .font_size(text_size(12.5))
+                        .width(Size::flex(1.))
+                        .color(colors::fg_primary()),
+                )
+                .into_element()
+        }))
+        .into_element()
 }
 
 /// The launchers OneClient reads that were not found on this PC
@@ -282,31 +330,14 @@ fn missing_launchers(sources: &[ExternalDetection]) -> Vec<ExternalLauncher> {
     missing
 }
 
-/// Five across, three on narrow windows so launcher names fit
+/// Three across, two on narrow windows so launcher names fit
 fn supported_columns() -> usize {
-    if columns() < 3 { 3 } else { 5 }
-}
-
-/// Whether the "Find your launcher" page fits the window without
-/// scrolling: the found cards, the folder card and the supported grid
-pub(crate) fn more_page_fits(sources: &[ExternalDetection]) -> bool {
-    let found = sources.iter().filter(|d| !is_featured(d.launcher)).count() + 1;
-    let card_rows = found.div_ceil(columns()) as f32;
-    let tile_rows = missing_launchers(sources)
-        .len()
-        .div_ceil(supported_columns()) as f32;
-    let body = card_rows * (card_height() + GRID_GAP)
-        + SUPPORTED_TOP
-        + SUPPORTED_HEADER_H
-        + tile_rows * (SUPPORTED_TILE_H + SUPPORTED_GAP)
-        + SUPPORTED_PAD * 2.;
-    let window = Platform::get().current_window().root_size.read().height;
-    body + PAGE_CHROME_H <= window
+    if onboarding_compact() { 2 } else { 3 }
 }
 
 /// The supported launchers that were not found, so a player can see theirs
-/// is supported before pointing at its folder. Grouped in one quiet panel
-/// under the cards; pressing one opens the folder picker
+/// is supported before pointing at its folder. Pressing one opens the
+/// folder picker
 fn supported_section(sources: &[ExternalDetection], on_pick: EventHandler<()>) -> Option<Element> {
     let missing = missing_launchers(sources);
     if missing.is_empty() {
@@ -346,34 +377,30 @@ fn supported_section(sources: &[ExternalDetection], on_pick: EventHandler<()>) -
             .spacing(SUPPORTED_GAP)
             .padding(Gaps::new_all(SUPPORTED_PAD))
             .corner_radius(rounded(16.))
-            .background(colors::page_elevated().with_a(140))
+            .background(colors::component_bg())
             .border(
                 border_all_color(1., colors::component_border()).alignment(BorderAlignment::Inner),
             )
             .child(
                 rect()
-                    .horizontal()
+                    .vertical()
                     .width(Size::fill())
-                    .height(Size::px(SUPPORTED_HEADER_H - SUPPORTED_GAP))
-                    .content(Content::Flex)
-                    .cross_align(Alignment::Center)
-                    .spacing(8.)
-                    .padding(Gaps::new_symmetric(0., 6.))
+                    .spacing(2.)
+                    .padding(Gaps::new(4., 8., 6., 8.))
                     .child(
                         label()
                             .text(t("oneclient.onboarding.import.more.supported.title"))
-                            .font_size(text_size(13.))
+                            .font_size(text_size(14.))
                             .font_weight(FontWeight::SEMI_BOLD)
                             .color(colors::fg_primary()),
                     )
                     .child(
                         label()
                             .text(t("oneclient.onboarding.import.more.supported.description"))
-                            .font_size(text_size(12.))
-                            .max_lines(1)
-                            .text_overflow(TextOverflow::Ellipsis)
-                            .width(Size::flex(1.))
-                            .color(colors::fg_secondary()),
+                            .font_size(text_size(12.5))
+                            .max_lines(2)
+                            .width(Size::fill())
+                            .color(colors::fg_secondary_readable()),
                     ),
             )
             .children(rows)
@@ -381,7 +408,7 @@ fn supported_section(sources: &[ExternalDetection], on_pick: EventHandler<()>) -
     )
 }
 
-/// A supported launcher that was not found: dimmed until pointed at
+/// A supported launcher that was not found: picking it asks for its folder
 #[derive(PartialEq)]
 struct SupportedTile {
     launcher: ExternalLauncher,
@@ -401,40 +428,45 @@ impl Component for SupportedTile {
             .content(Content::Flex)
             .cross_align(Alignment::Center)
             .spacing(10.)
-            .padding(Gaps::new_symmetric(0., 6.))
+            .padding(Gaps::new_symmetric(0., 8.))
             .corner_radius(rounded(10.))
             .background(if hovered {
                 colors::component_bg_hover()
             } else {
                 Color::TRANSPARENT
             })
+            .border(
+                border_all_color(
+                    1.,
+                    if hovered {
+                        colors::component_border_hover()
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                )
+                .alignment(BorderAlignment::Inner),
+            )
             .a11y_role(AccessibilityRole::Button)
             .cursor(CursorIcon::Pointer)
             .on_pointer_enter(move |_| hovering.set(true))
             .on_pointer_leave(move |_| hovering.set(false))
             .on_press(move |_| on_press.call(()))
-            .child(
-                rect()
-                    .opacity(match (hovered, colors::is_light()) {
-                        (true, _) => 1.,
-                        (false, true) => 0.7,
-                        (false, false) => 0.55,
-                    })
-                    .child(logo_tile(launcher_logo(self.launcher, 18.), 28.)),
-            )
+            .child(logo_tile(launcher_logo(self.launcher, 18.), 28.))
             .child(
                 label()
                     .text(self.launcher.display_name())
                     .font_size(text_size(13.))
+                    .font_weight(FontWeight::MEDIUM)
                     .max_lines(1)
                     .text_overflow(TextOverflow::Ellipsis)
                     .width(Size::flex(1.))
-                    .color(if hovered {
-                        colors::fg_primary()
-                    } else {
-                        colors::fg_secondary()
-                    }),
+                    .color(colors::fg_primary()),
             )
+            .child(Icon::new(IconType::Folder).size(15.).color(if hovered {
+                colors::fg_primary()
+            } else {
+                colors::fg_secondary()
+            }))
     }
 }
 
@@ -444,19 +476,14 @@ pub(crate) enum PickLogo {
     Icon(IconType),
 }
 
-#[derive(PartialEq, Clone, Copy)]
-pub(crate) enum Trailing {
-    Chevron,
-    Radio(bool),
-}
-
-/// One choice on the "where are you coming from" pages
+/// One choice on the "where are you coming from" pages. Pressing it goes
+/// on at once; the one Next would go into is highlighted
 #[derive(PartialEq)]
 pub(crate) struct PickCard {
     pub(crate) logo: PickLogo,
     pub(crate) title: String,
     pub(crate) meta: String,
-    pub(crate) trailing: Trailing,
+    pub(crate) active: bool,
     pub(crate) badge: Option<String>,
     /// A way onward rather than a launcher: drawn quieter
     pub(crate) ghost: bool,
@@ -465,167 +492,194 @@ pub(crate) struct PickCard {
     pub(crate) on_press: EventHandler<()>,
 }
 
+impl PickCard {
+    /// Always one line, whatever the window: for actions that sit under a
+    /// grid rather than in it
+    pub(crate) fn slim(self) -> SlimPickCard {
+        SlimPickCard(self)
+    }
+}
+
+#[derive(PartialEq)]
+pub(crate) struct SlimPickCard(PickCard);
+
+impl Component for SlimPickCard {
+    fn render(&self) -> impl IntoElement {
+        let hovering = use_state(|| false);
+        pick_card(&self.0, hovering, true)
+    }
+}
+
 impl Component for PickCard {
     fn render(&self) -> impl IntoElement {
-        let mut hovering = use_state(|| false);
-        let on_press = self.on_press.clone();
-        let hovered = *hovering.read() && !self.disabled;
-        let active = self.trailing == Trailing::Radio(true);
-        let (bg, border) = if active {
-            (colors::brand().with_a(36), colors::brand())
-        } else if hovered {
-            (
-                colors::component_bg_hover(),
-                colors::component_border_hover(),
-            )
-        } else if self.ghost {
-            (Color::TRANSPARENT, colors::component_border())
-        } else {
-            (colors::component_bg(), colors::component_border())
-        };
-        // Small windows lay each card out in one line so two rows still fit
-        let compact = onboarding_dense();
-        let logo = match self.logo {
-            PickLogo::Launcher(launcher) => {
-                launcher_logo(launcher, if compact { 26. } else { 34. })
-            }
-            PickLogo::Icon(icon) => Icon::new(icon)
-                .size(if compact { 18. } else { 22. })
-                .color(colors::fg_primary())
-                .into_element(),
-        };
+        let hovering = use_state(|| false);
+        pick_card(self, hovering, onboarding_dense())
+    }
+}
 
-        let mut card = rect()
-            .width(Size::fill())
-            .height(Size::fill())
-            .content(Content::Flex)
-            .corner_radius(rounded(if compact { 14. } else { 16. }))
-            .background(bg)
-            .border(border_all_color(1.5, border).alignment(BorderAlignment::Inner))
-            .a11y_role(match self.trailing {
-                Trailing::Radio(_) => AccessibilityRole::RadioButton,
-                Trailing::Chevron => AccessibilityRole::Button,
-            });
-        if self.disabled {
-            card = card.opacity(0.55).cursor(CursorIcon::NotAllowed);
-        } else {
-            card = card
-                .cursor(CursorIcon::Pointer)
-                .on_pointer_enter(move |_| hovering.set(true))
-                .on_pointer_leave(move |_| hovering.set(false))
-                .on_press(move |_| on_press.call(()));
-        }
-
-        if compact {
-            return card
-                .horizontal()
-                .cross_align(Alignment::Center)
-                .spacing(12.)
-                .padding(Gaps::new_symmetric(0., 14.))
-                .child(logo_tile(logo, 42.))
-                .child(
-                    rect()
-                        .vertical()
-                        .width(Size::flex(1.))
-                        .spacing(2.)
-                        .child(
-                            label()
-                                .text(self.title.clone())
-                                .font_size(text_size(14.))
-                                .font_weight(FontWeight::SEMI_BOLD)
-                                .max_lines(1)
-                                .text_overflow(TextOverflow::Ellipsis)
-                                .width(Size::fill())
-                                .color(colors::fg_primary()),
-                        )
-                        .child(
-                            label()
-                                .text(self.meta.clone())
-                                .font_size(text_size(11.))
-                                .max_lines(1)
-                                .text_overflow(TextOverflow::Ellipsis)
-                                .width(Size::fill())
-                                .color(colors::fg_secondary()),
-                        ),
-                )
-                .child(trailing_mark(self.trailing));
-        }
-
-        card.vertical()
-            .padding(Gaps::new_all(18.))
+fn pick_card(card_data: &PickCard, mut hovering: State<bool>, one_line: bool) -> Rect {
+    let on_press = card_data.on_press.clone();
+    let hovered = *hovering.read() && !card_data.disabled;
+    let (bg, border) = if card_data.active {
+        (colors::brand().with_a(36), colors::brand())
+    } else if hovered {
+        (
+            colors::component_bg_hover(),
+            colors::component_border_hover(),
+        )
+    } else if card_data.ghost {
+        (Color::TRANSPARENT, colors::component_border())
+    } else {
+        (colors::component_bg(), colors::component_border())
+    };
+    let logo = match card_data.logo {
+        PickLogo::Launcher(launcher) => launcher_logo(launcher, if one_line { 26. } else { 34. }),
+        PickLogo::Icon(icon) => Icon::new(icon)
+            .size(if one_line { 18. } else { 22. })
+            .color(colors::fg_primary())
+            .into_element(),
+    };
+    let badge = |badge: String| {
+        rect()
+            .padding(Gaps::new_symmetric(3., 9.))
+            .corner_radius(rounded(999.))
+            .background(colors::brand().with_a(56))
             .child(
-                rect()
-                    .horizontal()
-                    .width(Size::fill())
-                    .content(Content::Flex)
-                    .cross_align(Alignment::Start)
-                    .spacing(8.)
-                    .child(rect().width(Size::flex(1.)).child(logo_tile(logo, 52.)))
-                    .maybe_child(self.badge.clone().map(|badge| {
-                        rect()
-                            .padding(Gaps::new_symmetric(3., 9.))
-                            .corner_radius(rounded(999.))
-                            .background(colors::brand().with_a(56))
-                            .child(
-                                label()
-                                    .text(badge)
-                                    .font_size(text_size(11.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .color(colors::fg_primary()),
-                            )
-                            .into_element()
-                    }))
-                    .child(trailing_mark(self.trailing)),
+                label()
+                    .text(badge)
+                    .font_size(text_size(11.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .max_lines(1)
+                    .color(colors::fg_primary()),
             )
-            .child(rect().height(Size::flex(1.)))
+            .into_element()
+    };
+
+    let mut card = rect()
+        .width(Size::fill())
+        .height(Size::fill())
+        .content(Content::Flex)
+        .corner_radius(rounded(if one_line { 14. } else { 16. }))
+        .background(bg)
+        .border(border_all_color(1.5, border).alignment(BorderAlignment::Inner))
+        .a11y_role(AccessibilityRole::Button);
+    if card_data.disabled {
+        card = card.opacity(0.55).cursor(CursorIcon::NotAllowed);
+    } else {
+        card = card
+            .cursor(CursorIcon::Pointer)
+            .on_pointer_enter(move |_| hovering.set(true))
+            .on_pointer_leave(move |_| hovering.set(false))
+            .on_press(move |_| on_press.call(()));
+    }
+
+    if one_line {
+        return card
+            .horizontal()
+            .cross_align(Alignment::Center)
+            .spacing(12.)
+            .padding(Gaps::new_symmetric(0., 14.))
+            .child(logo_tile(logo, 42.))
             .child(
                 rect()
                     .vertical()
-                    .width(Size::fill())
-                    .spacing(3.)
+                    .width(Size::flex(1.))
+                    .spacing(2.)
                     .child(
-                        label()
-                            .text(self.title.clone())
-                            .font_size(text_size(17.))
-                            .font_weight(FontWeight::SEMI_BOLD)
-                            .max_lines(1)
-                            .text_overflow(TextOverflow::Ellipsis)
+                        rect()
+                            .horizontal()
                             .width(Size::fill())
-                            .color(colors::fg_primary()),
+                            .content(Content::Flex)
+                            .cross_align(Alignment::Center)
+                            .spacing(8.)
+                            .child(
+                                label()
+                                    .text(card_data.title.clone())
+                                    .font_size(text_size(14.))
+                                    .font_weight(FontWeight::SEMI_BOLD)
+                                    .max_lines(1)
+                                    .text_overflow(TextOverflow::Ellipsis)
+                                    .color(colors::fg_primary()),
+                            )
+                            .maybe_child(card_data.badge.clone().map(badge)),
                     )
                     .child(
                         label()
-                            .text(self.meta.clone())
+                            .text(card_data.meta.clone())
                             .font_size(text_size(12.))
                             .max_lines(1)
                             .text_overflow(TextOverflow::Ellipsis)
                             .width(Size::fill())
-                            .color(colors::fg_secondary()),
+                            .color(colors::fg_secondary_readable()),
                     ),
             )
+            .child(chevron(hovered || card_data.active));
     }
+
+    card.vertical()
+        .padding(Gaps::new_all(18.))
+        .child(
+            rect()
+                .horizontal()
+                .width(Size::fill())
+                .content(Content::Flex)
+                .cross_align(Alignment::Start)
+                .spacing(8.)
+                .child(rect().width(Size::flex(1.)).child(logo_tile(logo, 52.)))
+                .maybe_child(card_data.badge.clone().map(badge))
+                .child(chevron(hovered || card_data.active)),
+        )
+        .child(rect().height(Size::flex(1.)))
+        .child(
+            rect()
+                .vertical()
+                .width(Size::fill())
+                .spacing(3.)
+                .child(
+                    label()
+                        .text(card_data.title.clone())
+                        .font_size(text_size(17.))
+                        .font_weight(FontWeight::SEMI_BOLD)
+                        .max_lines(1)
+                        .text_overflow(TextOverflow::Ellipsis)
+                        .width(Size::fill())
+                        .color(colors::fg_primary()),
+                )
+                .child(
+                    label()
+                        .text(card_data.meta.clone())
+                        .font_size(text_size(12.))
+                        .max_lines(1)
+                        .text_overflow(TextOverflow::Ellipsis)
+                        .width(Size::fill())
+                        .color(colors::fg_secondary_readable()),
+                ),
+        )
 }
 
-fn trailing_mark(trailing: Trailing) -> Element {
-    match trailing {
-        Trailing::Radio(on) => radio_dot(on),
-        Trailing::Chevron => rect()
-            .center()
-            .width(Size::px(20.))
-            .height(Size::px(20.))
-            .child(
-                Icon::new(IconType::ChevronRight)
-                    .size(18.)
-                    .color(colors::fg_secondary()),
-            )
-            .into_element(),
-    }
+/// Every choice here goes on at once, so each ends in a chevron
+fn chevron(strong: bool) -> Element {
+    rect()
+        .center()
+        .width(Size::px(20.))
+        .height(Size::px(20.))
+        .child(
+            Icon::new(IconType::ChevronRight)
+                .size(18.)
+                .color(if strong {
+                    colors::fg_primary()
+                } else {
+                    colors::fg_secondary()
+                }),
+        )
+        .into_element()
 }
 
-/// Not importing anything: under an "or" rule, a centred card in the same
-/// style as the launchers, so it is a real answer and clearly a separate one
+/// Not importing anything: under an "or" rule, a card in the same style as
+/// the launchers, so it is a real answer and clearly a separate one
 #[derive(PartialEq)]
 pub(crate) struct FreshChoice {
+    /// It was the answer last time
     pub(crate) active: bool,
     pub(crate) on_press: EventHandler<()>,
 }
@@ -672,7 +726,7 @@ impl Component for FreshChoice {
                             .text(t("oneclient.onboarding.import.source.or"))
                             .font_size(text_size(13.))
                             .font_weight(FontWeight::MEDIUM)
-                            .color(colors::fg_secondary()),
+                            .color(colors::fg_secondary_readable()),
                     )
                     .child(rule()),
             )
@@ -699,7 +753,7 @@ impl Component for FreshChoice {
                             .border(
                                 border_all_color(1.5, border).alignment(BorderAlignment::Inner),
                             )
-                            .a11y_role(AccessibilityRole::RadioButton)
+                            .a11y_role(AccessibilityRole::Button)
                             .cursor(CursorIcon::Pointer)
                             .on_pointer_enter(move |_| hovering.set(true))
                             .on_pointer_leave(move |_| hovering.set(false))
@@ -729,21 +783,21 @@ impl Component for FreshChoice {
                                             .text(t(
                                                 "oneclient.onboarding.import.source.fresh.description",
                                             ))
-                                            .font_size(text_size(if compact { 11. } else { 12. }))
+                                            .font_size(text_size(12.))
                                             .max_lines(1)
                                             .text_overflow(TextOverflow::Ellipsis)
                                             .width(Size::fill())
-                                            .color(colors::fg_secondary()),
+                                            .color(colors::fg_secondary_readable()),
                                     ),
                             )
-                            .child(radio_dot(self.active)),
+                            .child(chevron(hovered || self.active)),
                     ),
             )
     }
 }
 
 /// Reads a launcher install the player picked; a recognised one joins the
-/// list and starts its screens
+/// list and starts its screens, anything else is said under the button
 pub(crate) fn pick_launcher_folder(
     dispatch: Actions,
     mut extra: State<Vec<ExternalDetection>>,
@@ -751,6 +805,7 @@ pub(crate) fn pick_launcher_folder(
     starter: Starter,
     on: Stage,
 ) {
+    let mut error = starter.folder_error;
     spawn(async move {
         let Some(handle) = rfd::AsyncFileDialog::new()
             .set_title(t("oneclient.clusters.instance.import.dialog.title"))
@@ -777,10 +832,9 @@ pub(crate) fn pick_launcher_folder(
                 };
                 starter.start(&detection, on);
             }
-            Ok(_) => dispatch
-                .notify(t("oneclient.onboarding.import.more.folder.unknown"))
-                .error()
-                .send(),
+            Ok(_) => error.set(Some(
+                t("oneclient.onboarding.import.more.folder.unknown").to_string(),
+            )),
             Err(err) => dispatch
                 .notify(t("oneclient.clusters.instance.import.read_failed"))
                 .body(err.to_string())
@@ -799,30 +853,5 @@ pub(crate) fn logo_tile(logo: Element, size: f32) -> Element {
         .background(colors::page_elevated())
         .border(border_all_color(1., colors::component_border()))
         .child(logo)
-        .into_element()
-}
-
-pub(crate) fn radio_dot(active: bool) -> Element {
-    rect()
-        .center()
-        .width(Size::px(20.))
-        .height(Size::px(20.))
-        .corner_radius(rounded(999.))
-        .border(border_all_color(
-            1.5,
-            if active {
-                colors::brand()
-            } else {
-                colors::control_border()
-            },
-        ))
-        .maybe_child(active.then(|| {
-            rect()
-                .width(Size::px(10.))
-                .height(Size::px(10.))
-                .corner_radius(rounded(999.))
-                .background(colors::brand())
-                .into_element()
-        }))
         .into_element()
 }
