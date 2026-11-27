@@ -159,6 +159,9 @@ impl Component for Switch {
                                 colors::fg_secondary()
                             } else if on {
                                 colors::on_brand_strong()
+                            } else if colors::is_light() {
+                                // A white knob all but vanishes on a light track
+                                colors::fg_secondary()
                             } else {
                                 Color::WHITE
                             })

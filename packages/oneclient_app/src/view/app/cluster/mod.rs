@@ -20,6 +20,7 @@ pub use logs::{ClusterLogs, OpenGameOutput};
 pub use overview::ClusterOverview;
 
 pub(crate) use bisect::{BisectBanner, BisectQuestion, FindProblemModRow};
+pub(crate) use features::features_chip;
 pub use cluster_settings::ClusterSettings;
 pub use datapacks::ClusterDataPacks;
 pub(crate) use folder_list::{confirm_dialog, dialog, supports_datapacks};

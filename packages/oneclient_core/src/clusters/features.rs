@@ -257,6 +257,23 @@ pub async fn enable_with_progress(
     Ok(())
 }
 
+/// The loader turning the features off would put the instance back on, when
+/// turning them on switched it: what `disable` restores, as long as the
+/// player has not added mods of their own since
+pub async fn loader_before(
+    state: &LauncherState,
+    cluster_id: ClusterId,
+) -> LauncherResult<Option<GameLoader>> {
+    let cluster = state.clusters.get(cluster_id).await?;
+    let Some(previous) = feature_dao::get(&state.services.db, cluster_id).await? else {
+        return Ok(None);
+    };
+    Ok((previous.loader_set == Some(cluster.mc_loader as i64))
+        .then_some(previous.loader_before)
+        .flatten()
+        .and_then(|loader| GameLoader::from_repr(loader as u8)))
+}
+
 pub async fn disable(state: &LauncherState, cluster_id: ClusterId) -> LauncherResult<()> {
     if state.games.is_active(cluster_id) {
         return Err(invalid(

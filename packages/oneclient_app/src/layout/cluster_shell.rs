@@ -2,6 +2,7 @@ use freya::animation::*;
 use freya::prelude::*;
 use freya::router::*;
 use oneclient_common::parse_mc_version;
+use oneclient_db::models::ClusterKind;
 
 use crate::components::{Button, Icon, IconType, TabBar, TabItem};
 use crate::hooks::{
@@ -180,6 +181,8 @@ impl Component for ClusterShell {
             cluster_header(
                 title,
                 subtitle,
+                // Its own versions always have them; elsewhere it is news
+                cluster.uses_bundles() && cluster.kind != ClusterKind::OneClient,
                 cluster_id,
                 dispatch,
                 launch_state,
@@ -313,6 +316,7 @@ impl Component for ClusterContentOutlet {
 fn cluster_header(
     title: String,
     subtitle: String,
+    features: bool,
     cluster_id: i64,
     dispatch: crate::Actions,
     launch_state: (&'static str, bool),
@@ -336,11 +340,20 @@ fn cluster_header(
                 .main_align(Alignment::Center)
                 .spacing(6.)
                 .child(
-                    label()
-                        .text(title)
-                        .font_size(text_size(28.))
-                        .font_weight(FontWeight::BOLD)
-                        .color(colors::fg_primary()),
+                    rect()
+                        .horizontal()
+                        .cross_align(Alignment::Center)
+                        .spacing(12.)
+                        .child(
+                            label()
+                                .text(title)
+                                .font_size(text_size(28.))
+                                .font_weight(FontWeight::BOLD)
+                                .color(colors::fg_primary()),
+                        )
+                        .maybe_child(
+                            features.then(|| crate::view::app::cluster::features_chip(cluster_id)),
+                        ),
                 )
                 .child(
                     label()

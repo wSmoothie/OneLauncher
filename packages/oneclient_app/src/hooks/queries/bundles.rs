@@ -361,3 +361,30 @@ pub(crate) fn use_feature_support(
 ) -> UseQuery<FeatureSupportQuery> {
     use_query(Query::new((cluster_id, revision), FeatureSupportQuery))
 }
+
+/// The loader turning OneClient features off would switch an instance back
+/// to, for saying so before it happens
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct FeatureLoaderQuery;
+
+impl QueryCapability for FeatureLoaderQuery {
+    type Ok = Option<oneclient_common::domain::GameLoader>;
+    type Err = LauncherError;
+    type Keys = (ClusterId, bool);
+
+    async fn run(&self, &(cluster_id, _): &Self::Keys) -> Result<Self::Ok, Self::Err> {
+        let state = crate::launcher::state()?;
+        off_ui(async move {
+            oneclient_core::clusters::features::loader_before(&state, cluster_id).await
+        })
+        .await
+    }
+}
+
+/// Keyed by whether the features are on, so it is read again after a change
+pub(crate) fn use_feature_loader_before(
+    cluster_id: ClusterId,
+    on: bool,
+) -> UseQuery<FeatureLoaderQuery> {
+    use_query(Query::new((cluster_id, on), FeatureLoaderQuery))
+}
