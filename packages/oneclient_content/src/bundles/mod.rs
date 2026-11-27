@@ -1,4 +1,5 @@
 mod error;
+mod feature_install;
 pub(crate) mod install;
 mod manager;
 mod manifest;
@@ -9,6 +10,7 @@ mod types;
 mod updates;
 
 pub use error::BundleError;
+pub use feature_install::{install_feature_bundles, unlink_feature_artifact};
 pub use install::{
     can_undo_artifact, clusters_sharing_artifact, clusters_sharing_global_folders, delete_artifact,
     detach_undo_artifacts, effective_enabled, enabled_bundle_bytes,
@@ -26,7 +28,7 @@ pub use manifest::BundleManifest as RemoteBundleManifest;
 pub use optional::{
     PendingOptionalMod, pending_optional_mods, resolve_optional_mods, skip_optional_mods,
 };
-pub use overrides::bundle_override_paths;
+pub use overrides::{ReleaseReport, bundle_override_paths, release_bundle_overrides};
 pub(crate) use updates::compare_version_like;
 pub use types::{
     ApplyBundleUpdatesResult, BundleArchive, BundleFile, BundleFileKind, BundleFileType,

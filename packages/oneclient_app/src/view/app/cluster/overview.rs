@@ -1,9 +1,10 @@
-use freya::prelude::*;
+use freya::{prelude::*, router::RouterContext};
 
-use crate::components::ScrollArea;
+use crate::components::{Button, ScrollArea};
 use crate::hooks::{try_cluster_analytics, use_cluster_analytics};
 use crate::i18n::{t, tf};
 use crate::layout::cluster_content;
+use crate::routes::Route;
 use crate::theme::{colors, text_size};
 use crate::ui::centered_note;
 use crate::view::app::{analytics_body, analytics_placeholder};
@@ -47,7 +48,11 @@ impl Component for ClusterOverview {
                             .vertical()
                             .width(Size::fill())
                             .spacing(24.)
-                            .child(overview_header(&cluster.name))
+                            .child(overview_header(
+                                &cluster.name,
+                                cluster_id,
+                                cluster.uses_bundles(),
+                            ))
                             .child(body),
                     ),
             )
@@ -55,16 +60,38 @@ impl Component for ClusterOverview {
     }
 }
 
-fn overview_header(name: &str) -> Element {
+pub(super) fn overview_header(name: &str, cluster_id: i64, features_on: bool) -> Element {
     rect()
         .vertical()
         .spacing(2.)
         .child(
-            label()
-                .text(t("oneclient.cluster.overview.title"))
-                .font_size(text_size(20.))
-                .font_weight(FontWeight::SEMI_BOLD)
-                .color(colors::fg_primary()),
+            rect()
+                .horizontal()
+                .cross_align(Alignment::Center)
+                .spacing(12.)
+                .child(
+                    label()
+                        .text(t("oneclient.cluster.overview.title"))
+                        .font_size(text_size(20.))
+                        .font_weight(FontWeight::SEMI_BOLD)
+                        .color(colors::fg_primary()),
+                )
+                .maybe_child(features_on.then(|| {
+                    Button::new()
+                        .small()
+                        .secondary()
+                        .child(
+                            label()
+                                .text("\u{2726}")
+                                .font_family(feature_mark_font()),
+                        )
+                        .text(t("oneclient.cluster.settings.features.title"))
+                        .on_press(move |_| {
+                            let _ =
+                                RouterContext::get().push(Route::ClusterSettings { cluster_id });
+                        })
+                        .into_element()
+                })),
         )
         .child(
             label()
@@ -73,4 +100,15 @@ fn overview_header(name: &str) -> Element {
                 .color(colors::fg_secondary()),
         )
         .into_element()
+}
+
+// The bundled UI fonts omit the four-point star.
+fn feature_mark_font() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "Segoe UI Symbol"
+    } else if cfg!(target_os = "macos") {
+        "Apple Symbols"
+    } else {
+        "DejaVu Sans"
+    }
 }

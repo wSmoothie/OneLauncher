@@ -110,3 +110,18 @@ pub async fn delete_by_name(pool: &SqlitePool, name: &str) -> Result<(), DbError
 
     Ok(())
 }
+
+pub async fn restore_java_if_unchanged(
+    pool: &SqlitePool,
+    profile: &str,
+    expected: &str,
+    previous: Option<&str>,
+) -> DbResult<()> {
+    sqlx::query("UPDATE setting_profiles SET java_path = ? WHERE name = ? AND java_path = ?")
+        .bind(previous)
+        .bind(profile)
+        .bind(expected)
+        .execute(pool)
+        .await?;
+    Ok(())
+}

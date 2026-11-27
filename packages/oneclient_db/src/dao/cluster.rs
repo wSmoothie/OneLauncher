@@ -259,8 +259,26 @@ pub async fn set_stage(pool: &SqlitePool, id: i64, stage: i64) -> Result<Cluster
     .await
 }
 
-pub async fn set_takes_bundles(pool: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE clusters SET takes_bundles = 1 WHERE id = ?")
+pub async fn set_takes_bundles(pool: &SqlitePool, id: i64, on: bool) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE clusters SET takes_bundles = ? WHERE id = ?")
+        .bind(on)
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn set_loader(
+    pool: &SqlitePool,
+    id: i64,
+    loader: i64,
+    version: Option<&str>,
+    stage: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE clusters SET mc_loader = ?, mc_loader_version = ?, stage = ? WHERE id = ?")
+        .bind(loader)
+        .bind(version)
+        .bind(stage)
         .bind(id)
         .execute(pool)
         .await?;
@@ -412,7 +430,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_modded_cluster_takes_bundles_only_once_turned_on() {
+    async fn takes_bundles_round_trips() {
         let pool = pool().await;
         let seeded = seed(&pool, "1.21.1", "Improved").await;
         sqlx::query("UPDATE clusters SET kind = 2 WHERE id = ?")
@@ -424,11 +442,15 @@ mod tests {
         assert!(modded.is_isolated());
         assert!(!modded.uses_bundles());
 
-        set_takes_bundles(&pool, seeded.id).await.unwrap();
+        set_takes_bundles(&pool, seeded.id, true).await.unwrap();
 
         let improved = get_by_id(&pool, seeded.id).await.unwrap().unwrap();
         assert!(improved.is_isolated());
         assert!(improved.uses_bundles());
+
+        set_takes_bundles(&pool, seeded.id, false).await.unwrap();
+        let plain = get_by_id(&pool, seeded.id).await.unwrap().unwrap();
+        assert!(!plain.uses_bundles());
     }
 
     #[tokio::test]

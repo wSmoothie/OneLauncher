@@ -211,6 +211,14 @@ impl Component for ClusterSettings {
                     .child(section_header(t(
                         "oneclient.cluster.settings.section.instance",
                     )))
+                    .child(super::features::FeaturesRow {
+                        id: cluster_id,
+                        name: cluster.name.clone(),
+                        version: cluster.mc_version.clone(),
+                        loader,
+                        kind: cluster.kind,
+                        on: cluster.uses_bundles(),
+                    })
                     .child(instance_row)
                     .child(
                         CheckUpdatesRow {

@@ -587,6 +587,7 @@ pub async fn apply_bundle_updates_with(
     session: Option<&oneclient_events::GroupedProgressSession>,
     deadline: Option<Instant>,
 ) -> ContentResult<ApplyBundleUpdatesResult> {
+    let _mutation = crate::packages::package_mutation_guard().await;
     if bundle_cluster(cluster_id, ctx).await?.is_none() {
         return Ok(ApplyBundleUpdatesResult::default());
     }
@@ -716,11 +717,23 @@ pub async fn apply_bundle_updates_with(
         return Ok(result);
     }
 
+    let feature_managed = super::install::feature_managed(cluster_id, ctx).await?;
+    let existing_hashes: HashSet<_> = if feature_managed {
+        oneclient_db::dao::cluster_feature::existing_hashes(&ctx.db, cluster_id)
+            .await?
+            .into_iter()
+            .collect()
+    } else {
+        HashSet::new()
+    };
     let wants = match PackageStore::get_cluster(cluster_id, ctx).await {
         Ok(cluster) => crate::modpacks::imported_wants(&cluster).await,
         Err(_) => Vec::new(),
     };
     for removal in check.removals_available {
+        if existing_hashes.contains(&removal.hash) {
+            continue;
+        }
         if let Ok(true) =
             crate::modpacks::hand_to_wanting_pack(cluster_id, &removal.hash, &wants, ctx).await
         {
@@ -743,17 +756,21 @@ pub async fn apply_bundle_updates_with(
     }
 
     for update in check.updates_available {
-        let applied = match install_package_from_bundle(
+        if existing_hashes.contains(&update.installed_hash) {
+            continue;
+        }
+        let applied = match install_update_file(
             &update.new_file,
             update.cluster_id,
             &update.bundle_name,
-            true,
-            None,
+            Some(&update.installed_hash),
+            feature_managed,
             ctx,
         )
         .await
         {
-            Ok(hash) => reconcile_update(&update, &hash, &suppressing, ctx).await,
+            Ok(Some(hash)) => reconcile_update(&update, &hash, &suppressing, ctx).await,
+            Ok(None) => continue,
             Err(err) => Err(err),
         };
         match applied {
@@ -775,17 +792,18 @@ pub async fn apply_bundle_updates_with(
     }
 
     for addition in check.additions_available {
-        let applied = match install_package_from_bundle(
+        let applied = match install_update_file(
             &addition.new_file,
             addition.cluster_id,
             &addition.bundle_name,
-            true,
             None,
+            feature_managed,
             ctx,
         )
         .await
         {
-            Ok(hash) => reconcile_addition(&addition, &hash, &suppressing, ctx).await,
+            Ok(Some(hash)) => reconcile_addition(&addition, &hash, &suppressing, ctx).await,
+            Ok(None) => continue,
             Err(err) => Err(err),
         };
         match applied {
@@ -814,14 +832,20 @@ pub async fn apply_bundle_updates_with(
         if let Ok(archives) = bundles.archives_for(ctx, &cluster.mc_version, loader).await {
             let accepted = accepted_bundles(cluster_id, ctx).await?;
             for archive in archives.iter().filter(|a| takes_bundle(a, &accepted)) {
-                if let Err(err) = overrides::sync_bundle_overrides(
-                    &archive.bundle.path,
-                    &archive.manifest.name,
-                    &cluster,
-                    Some(&ctx.events),
-                )
-                .await
-                {
+                let sync = if feature_managed {
+                    super::install::extract_bundle_overrides_for_cluster(archive, cluster_id, ctx)
+                        .await
+                } else {
+                    overrides::sync_bundle_overrides(
+                        &archive.bundle.path,
+                        &archive.manifest.name,
+                        &cluster,
+                        Some(&ctx.events),
+                    )
+                    .await
+                    .map(|_| ())
+                };
+                if let Err(err) = sync {
                     tracing::warn!(
                         bundle = %archive.manifest.name,
                         error = %err,
@@ -839,6 +863,25 @@ pub async fn apply_bundle_updates_with(
     }
 
     Ok(result)
+}
+
+async fn install_update_file(
+    file: &BundleFile,
+    cluster_id: i64,
+    bundle: &str,
+    replacing: Option<&str>,
+    feature_managed: bool,
+    ctx: &ContentCtx,
+) -> ContentResult<Option<String>> {
+    if !feature_managed {
+        return install_package_from_bundle(file, cluster_id, bundle, true, None, ctx)
+            .await
+            .map(Some);
+    }
+
+    let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
+    oneclient_db::dao::cluster_feature::record_bundle(&ctx.db, cluster_id, bundle).await?;
+    super::feature_install::link(&cluster, bundle, file, None, ctx, replacing).await
 }
 
 #[tracing::instrument(level = "debug", skip_all, fields(cluster_id, offers = offers.len()))]

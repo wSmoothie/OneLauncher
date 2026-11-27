@@ -1,3 +1,4 @@
+pub mod features;
 mod java_override;
 mod loader_update;
 mod migrate;

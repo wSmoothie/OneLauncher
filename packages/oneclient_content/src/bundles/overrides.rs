@@ -90,6 +90,95 @@ async fn sync_bundle_overrides_at(
     .await
 }
 
+pub(super) async fn sync_feature_overrides(
+    archive_path: &Path,
+    bundle_name: &str,
+    cluster: &ClusterRow,
+) -> ContentResult<OverrideSyncReport> {
+    sync_layered_overrides(
+        archive_path,
+        bundle_name,
+        &cluster_root(cluster)?,
+        &[OVERRIDES_PREFIX],
+        &|_| true,
+        false,
+        None,
+    )
+    .await
+}
+
+#[derive(Debug, Default)]
+pub struct ReleaseReport {
+    pub removed: Vec<String>,
+    pub kept_edited: Vec<String>,
+}
+
+async fn merged_targets(root: &Path) -> ContentResult<Vec<(String, PathBuf)>> {
+    let merged = root.join(MERGED_DIR);
+    if !polyio::try_exists(&merged).await? {
+        return Ok(Vec::new());
+    }
+    let mut entries = polyio::read_dir(merged).await?;
+    let mut targets = Vec::new();
+    while let Some(entry) = entries.next_entry().await? {
+        let dir = entry.path();
+        if let Ok(path) = polyio::read(dir.join(MERGED_TARGET)).await {
+            let rel = String::from_utf8_lossy(&path).trim().to_owned();
+            if !rel.is_empty() && merged_dir(root, &rel) == dir {
+                targets.push((rel, dir));
+            }
+        }
+    }
+    Ok(targets)
+}
+
+pub async fn release_bundle_overrides(
+    root: &Path,
+    bundle_name: &str,
+) -> ContentResult<ReleaseReport> {
+    let mut lock = OverrideLock::load(root).await;
+    let mut report = ReleaseReport::default();
+    for (rel, hash) in lock.bundles.remove(bundle_name).unwrap_or_default() {
+        if claimed_elsewhere(&lock, &rel) {
+            continue;
+        }
+        let dest = root.join(polyio::sanitize_path(&rel));
+        if !polyio::try_exists(&dest).await? {
+            continue;
+        }
+        if sha1_file(&dest).await? == hash {
+            polyio::remove_file(&dest).await?;
+            report.removed.push(rel);
+        } else {
+            report.kept_edited.push(rel);
+        }
+    }
+
+    for (rel, _) in merged_targets(root).await? {
+        let part = merge_part_path(root, &rel, bundle_name);
+        if !polyio::try_exists(&part).await? {
+            continue;
+        }
+        let dest = root.join(polyio::sanitize_path(&rel));
+        let untouched = match (compose_merged(root, &rel).await, current_sha1(&dest).await) {
+            (Some(bytes), Some(hash)) => sha1_bytes(&bytes) == hash,
+            _ => false,
+        };
+        polyio::remove_file(&part).await?;
+        if untouched {
+            match compose_merged(root, &rel).await {
+                Some(bytes) => polyio::write_atomic(&dest, bytes).await?,
+                None => polyio::remove_file(&dest).await?,
+            }
+            report.removed.push(rel);
+        } else if polyio::try_exists(&dest).await? {
+            report.kept_edited.push(rel);
+        }
+    }
+    lock.save(root).await?;
+    Ok(report)
+}
+
 pub async fn bundle_override_paths(
     bundles: &BundlesManager,
     ctx: &ContentCtx,

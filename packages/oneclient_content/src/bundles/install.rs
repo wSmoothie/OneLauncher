@@ -58,7 +58,11 @@ pub fn wanted_bundle_files<'a>(
         .collect()
 }
 
-fn wants_file(file: &BundleFile, user_override: Option<OverrideType>, taken: bool) -> bool {
+pub(super) fn wants_file(
+    file: &BundleFile,
+    user_override: Option<OverrideType>,
+    taken: bool,
+) -> bool {
     if taken {
         effective_enabled(file, user_override)
     } else {
@@ -393,7 +397,7 @@ pub async fn install_package_from_bundle(
     Ok(hash)
 }
 
-async fn resolve_bundle_version(
+pub(super) async fn resolve_bundle_version(
     provider: ProviderId,
     project_id: &str,
     version_id: &str,
@@ -489,8 +493,24 @@ pub async fn extract_bundle_overrides_for_cluster(
     ctx: &ContentCtx,
 ) -> ContentResult<()> {
     let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
-    overrides::sync_bundle_overrides(&archive.bundle.path, &archive.manifest.name, &cluster, None)
+    if feature_managed(cluster_id, ctx).await? {
+        oneclient_db::dao::cluster_feature::record_bundle(
+            &ctx.db,
+            cluster_id,
+            &archive.manifest.name,
+        )
         .await?;
+        overrides::sync_feature_overrides(&archive.bundle.path, &archive.manifest.name, &cluster)
+            .await?;
+    } else {
+        overrides::sync_bundle_overrides(
+            &archive.bundle.path,
+            &archive.manifest.name,
+            &cluster,
+            None,
+        )
+        .await?;
+    }
     Ok(())
 }
 
@@ -807,11 +827,16 @@ async fn heal_bundle_activity_among(
     all_archives: &[BundleArchive],
     ctx: &ContentCtx,
 ) -> ContentResult<()> {
-    clear_reconciler_disables(cluster_id, archives, ctx).await?;
-    adopt_external_ids(cluster_id, archives, ctx).await?;
+    let protected = feature_managed(cluster_id, ctx).await?;
+    if !protected {
+        clear_reconciler_disables(cluster_id, archives, ctx).await?;
+        adopt_external_ids(cluster_id, archives, ctx).await?;
+    }
     clear_stale_disables(cluster_id, ctx).await?;
 
-    supersede_outdated_user_copies(cluster_id, archives, all_archives, ctx).await?;
+    if !protected {
+        supersede_outdated_user_copies(cluster_id, archives, all_archives, ctx).await?;
+    }
 
     let tracked = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id).await?;
     if tracked.iter().all(|row| row.enabled != 0)
@@ -1063,7 +1088,7 @@ pub(crate) async fn install_bundle_files(
     .await
 }
 
-fn file_child(
+pub(super) fn file_child(
     file: &BundleFile,
     progress: Option<&GroupedProgressSession>,
 ) -> Option<GroupedProgressChild> {
@@ -1425,6 +1450,12 @@ pub(crate) async fn bundle_cluster(
     Ok(cluster.uses_bundles().then_some(cluster))
 }
 
+pub(super) async fn feature_managed(cluster_id: i64, ctx: &ContentCtx) -> ContentResult<bool> {
+    Ok(oneclient_db::dao::cluster_feature::get(&ctx.db, cluster_id)
+        .await?
+        .is_some())
+}
+
 #[tracing::instrument(skip(bundles, progress, ctx))]
 pub async fn install_cluster_bundles(
     cluster_id: i64,
@@ -1449,6 +1480,10 @@ pub async fn install_cluster_bundles(
     let archives = bundles
         .archives_for(ctx, &cluster.mc_version, loader)
         .await?;
+    if feature_managed(cluster_id, ctx).await? {
+        return super::feature_install::install(cluster_id, &archives, progress, ctx, deadline)
+            .await;
+    }
     tracing::info!(
         cluster_id,
         mc_version = %cluster.mc_version,
@@ -1696,7 +1731,7 @@ pub async fn detach_undo_artifacts(
     Ok(true)
 }
 
-async fn removable_content_type(
+pub(super) async fn removable_content_type(
     cluster_id: i64,
     hash: &str,
     ctx: &ContentCtx,

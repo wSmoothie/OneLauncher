@@ -50,8 +50,7 @@ pub use actions::{
 };
 pub use queries::ALL_VERSIONS;
 pub use queries::PackageUpdatesQuery;
-pub(crate) use queries::take_bundles;
-pub(crate) use queries::use_folder_watch;
+pub(crate) use queries::{take_bundles, use_feature_support, use_folder_watch};
 pub use queries::wardrobe;
 pub use queries::{
     AddOfflineAccountKeys, AvailableBundlesQuery, BROWSE_PAGE_SIZE, BeginMicrosoftLoginMutation,

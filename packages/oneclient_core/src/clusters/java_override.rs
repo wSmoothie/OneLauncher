@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use oneclient_cluster::ProfileUpdate;
 use oneclient_cluster::profiles::get_profile_or_default;
 use oneclient_common::patch::Patch;
@@ -11,17 +9,35 @@ use crate::state::LauncherState;
 
 #[tracing::instrument(skip(state, progress))]
 pub async fn apply_bundle_java_override(
-    state: &Arc<LauncherState>,
+    state: &LauncherState,
     cluster_id: i64,
     search_for_java: bool,
     auto_install_java: bool,
     progress: Option<&GroupedProgressSession>,
 ) -> LauncherResult<()> {
-    let db = &state.services.db;
     let cluster = state.clusters.get(cluster_id).await?;
     if !cluster.uses_bundles() {
         return Ok(());
     }
+    apply_for_cluster(
+        state,
+        &cluster,
+        search_for_java,
+        auto_install_java,
+        progress,
+    )
+    .await
+}
+
+pub(super) async fn apply_for_cluster(
+    state: &LauncherState,
+    cluster: &oneclient_cluster::Cluster,
+    search_for_java: bool,
+    auto_install_java: bool,
+    progress: Option<&GroupedProgressSession>,
+) -> LauncherResult<()> {
+    let cluster_id = cluster.id;
+    let db = &state.services.db;
     let Some(profile_name) = cluster.setting_profile_name.as_deref() else {
         return Ok(());
     };
@@ -87,6 +103,9 @@ pub async fn apply_bundle_java_override(
         let runtime = state
             .java
             .prepare(major, false, search_for_java, auto_install_java, progress)
+            .await?;
+
+        oneclient_db::dao::cluster_feature::record_java(db, cluster_id, &runtime.absolute_path)
             .await?;
 
         state

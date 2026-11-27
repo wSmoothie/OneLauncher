@@ -5,6 +5,7 @@ pub(crate) mod package_manager;
 mod bisect;
 mod cluster_settings;
 mod datapacks;
+mod features;
 mod folder_list;
 mod imported_modpacks;
 mod modpack_settings;
