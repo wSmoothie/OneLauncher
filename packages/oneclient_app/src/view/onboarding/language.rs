@@ -10,7 +10,7 @@ use crate::theme::{colors, rounded, text_size};
 use crate::translations;
 use crate::ui::border_all_color;
 use crate::view::onboarding::{
-    onboarding_illustration, onboarding_nav, onboarding_page, step_heading, use_onboarding_flow,
+    onboarding_illustration, onboarding_nav, onboarding_page, step_heading,
 };
 
 const LIST_MAX_H: f32 = 360.;
@@ -23,14 +23,7 @@ impl Component for OnboardingLanguage {
         let current = use_settings_snapshot().settings.language;
         let dispatch = use_dispatch();
         let language = use_onboarding_selection().language;
-        let flow = use_onboarding_flow();
-        let back = if flow.imports {
-            Route::OnboardingImport {}
-        } else if flow.migration {
-            Route::OnboardingMigration {}
-        } else {
-            Route::OnboardingTerms {}
-        };
+        let back = Route::OnboardingTerms {};
 
         let rows: Vec<Element> = translations::choices()
             .into_iter()

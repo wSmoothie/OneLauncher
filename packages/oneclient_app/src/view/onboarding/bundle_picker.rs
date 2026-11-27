@@ -21,7 +21,7 @@ use crate::view::app::{
 use crate::view::app::cluster::package_manager::make_row;
 use crate::view::onboarding::{
     UNCREATED_CLUSTER, bundle_taken, is_default_file, onboarding_nav, onboarding_slide,
-    step_heading, version_chip,
+    step_heading, use_onboarding_flow, version_chip,
 };
 
 type MetaMap = HashMap<String, oneclient_content::packages::CachedPackageMeta>;
@@ -461,6 +461,14 @@ impl Component for OnboardingBundlePicker {
         let selected = selection.selected;
         let user_touched = selection.user_touched;
         let editing = use_state(|| None::<Editing>);
+        let flow = use_onboarding_flow();
+        let back = if flow.imports {
+            Route::OnboardingImport {}
+        } else if flow.migration {
+            Route::OnboardingMigration {}
+        } else {
+            Route::OnboardingAccount {}
+        };
 
         let clusters = onboarding_bundles_items(&bundles_query).unwrap_or_default();
         let bundles_loaded = onboarding_bundles_items(&bundles_query).is_some();
@@ -571,7 +579,7 @@ impl Component for OnboardingBundlePicker {
                     ),
             ))
             .child(onboarding_nav(
-                Some(Route::OnboardingAccount {}),
+                Some(back),
                 Route::OnboardingBundles {},
                 bundles_loaded,
             ))

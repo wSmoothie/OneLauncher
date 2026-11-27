@@ -151,7 +151,7 @@ impl Component for OnboardingMigration {
                 let next = if flow.imports {
                     Route::OnboardingImport {}
                 } else {
-                    Route::OnboardingLanguage {}
+                    Route::OnboardingBundlePicker {}
                 };
                 let _ = RouterContext::get().replace(next);
             }))
@@ -442,7 +442,7 @@ fn migration_nav(next_enabled: bool, on_next: impl FnMut() + 'static) -> impl In
                 .secondary()
                 .width(Size::px(128.))
                 .on_press(move |_| {
-                    let _ = RouterContext::get().replace(Route::OnboardingTerms {});
+                    let _ = RouterContext::get().replace(Route::OnboardingAccount {});
                 })
                 .text(t("oneclient.common.back")),
         )

@@ -453,7 +453,7 @@ impl Component for OnboardingImport {
         let leave_back = if flow.migration {
             Route::OnboardingMigration {}
         } else {
-            Route::OnboardingTerms {}
+            Route::OnboardingAccount {}
         };
 
         let on_back = move || {
@@ -495,7 +495,7 @@ impl Component for OnboardingImport {
                             // Starting fresh: nothing to bring
                             None => {
                                 picks.set(Some(ImportPicks::new()));
-                                let _ = RouterContext::get().replace(Route::OnboardingLanguage {});
+                                let _ = RouterContext::get().replace(Route::OnboardingBundlePicker {});
                             }
                             Some(_) if matchable => stage.set(Stage::Match),
                             Some(_) => stage.set(Stage::Extras),
@@ -516,7 +516,7 @@ impl Component for OnboardingImport {
                             }
                             categories.set(Some(wanted));
                         }
-                        let _ = RouterContext::get().replace(Route::OnboardingLanguage {});
+                        let _ = RouterContext::get().replace(Route::OnboardingBundlePicker {});
                     }
                 }
             }

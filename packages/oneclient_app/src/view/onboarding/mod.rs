@@ -87,10 +87,10 @@ pub fn onboarding_step_index(route: &Route, flow: OnboardingFlow, picks_location
         Route::OnboardingWelcome {} => 0,
         Route::OnboardingLocation {} => 1,
         Route::OnboardingTerms {} => 1 + location,
-        Route::OnboardingMigration {} => 2 + location,
-        Route::OnboardingImport {} => 2 + location + migration,
-        Route::OnboardingLanguage {} => 2 + shift,
-        Route::OnboardingAccount {} => 3 + shift,
+        Route::OnboardingLanguage {} => 2 + location,
+        Route::OnboardingAccount {} => 3 + location,
+        Route::OnboardingMigration {} => 4 + location,
+        Route::OnboardingImport {} => 4 + location + migration,
         Route::OnboardingBundlePicker {} => 4 + shift,
         Route::OnboardingBundles {} => 5 + shift,
         Route::OnboardingPreferences {} => 6 + shift,
@@ -472,7 +472,11 @@ mod tests {
             routes.push(Route::OnboardingLocation {});
         }
 
-        routes.push(Route::OnboardingTerms {});
+        routes.extend([
+            Route::OnboardingTerms {},
+            Route::OnboardingLanguage {},
+            Route::OnboardingAccount {},
+        ]);
 
         if steps.migration {
             routes.push(Route::OnboardingMigration {});
@@ -482,8 +486,6 @@ mod tests {
         }
 
         routes.extend([
-            Route::OnboardingLanguage {},
-            Route::OnboardingAccount {},
             Route::OnboardingBundlePicker {},
             Route::OnboardingBundles {},
             Route::OnboardingPreferences {},

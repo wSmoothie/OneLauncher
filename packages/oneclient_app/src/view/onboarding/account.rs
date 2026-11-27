@@ -7,7 +7,7 @@ use crate::i18n::t;
 use crate::routes::Route;
 use crate::theme::{colors, text_size};
 use crate::view::onboarding::{
-    onboarding_illustration, onboarding_nav, onboarding_page, step_heading,
+    onboarding_illustration, onboarding_nav, onboarding_page, step_heading, use_onboarding_flow,
 };
 
 #[derive(PartialEq)]
@@ -20,6 +20,14 @@ impl Component for OnboardingAccount {
 
         let account = try_default_account(&account_query);
         let has_account = account.is_some();
+        let flow = use_onboarding_flow();
+        let next = if flow.migration {
+            Route::OnboardingMigration {}
+        } else if flow.imports {
+            Route::OnboardingImport {}
+        } else {
+            Route::OnboardingBundlePicker {}
+        };
 
         let content = rect()
             .vertical()
@@ -44,7 +52,7 @@ impl Component for OnboardingAccount {
             content,
             onboarding_nav(
                 Some(Route::OnboardingLanguage {}),
-                Route::OnboardingBundlePicker {},
+                next,
                 has_account,
             ),
         );

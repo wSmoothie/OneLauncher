@@ -15,9 +15,7 @@ use crate::platform::open_url;
 use crate::routes::Route;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
-use crate::view::onboarding::{
-    onboarding_illustration, onboarding_page, step_heading, use_onboarding_flow,
-};
+use crate::view::onboarding::{onboarding_illustration, onboarding_page, step_heading};
 
 #[derive(Clone, Copy, PartialEq)]
 enum LegalTab {
@@ -33,7 +31,6 @@ impl Component for OnboardingTerms {
         let settings = use_settings_snapshot().settings;
         let dispatch = use_dispatch();
         let query = use_terms();
-        let flow = use_onboarding_flow();
 
         let document = terms_document(&query);
         let error = terms_error(&query);
@@ -45,10 +42,6 @@ impl Component for OnboardingTerms {
         let returning = settings.seen_onboarding;
         let next = if returning {
             Route::Home {}
-        } else if flow.migration {
-            Route::OnboardingMigration {}
-        } else if flow.imports {
-            Route::OnboardingImport {}
         } else {
             Route::OnboardingLanguage {}
         };
