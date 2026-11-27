@@ -51,6 +51,7 @@ pub struct Button {
 
     enabled: bool,
     focusable: bool,
+    focus_id: Option<AccessibilityId>,
     foreground: Option<Color>,
     alt: Option<Box<str>>,
     tooltip: Option<Box<str>>,
@@ -113,6 +114,7 @@ impl Button {
             variant,
             enabled: true,
             focusable: true,
+            focus_id: None,
             foreground: None,
             alt: None,
             tooltip: None,
@@ -192,6 +194,12 @@ impl Button {
 
     pub fn enabled(mut self, enabled: impl Into<bool>) -> Self {
         self.enabled = enabled.into();
+        self
+    }
+
+    /// Its accessibility id, for moving focus to it
+    pub fn focus_id(mut self, id: AccessibilityId) -> Self {
+        self.focus_id = Some(id);
         self
     }
 
@@ -277,7 +285,8 @@ impl Component for Button {
         let mut hovering = use_state(|| false);
         let mut pressing = use_state(|| false);
 
-        let a11y_id = use_a11y();
+        let own_id = use_a11y();
+        let a11y_id = self.focus_id.unwrap_or(own_id);
         let focus = use_focus(a11y_id);
 
         let tooltip = use_tooltip_anchor(self.tooltip.clone(), self.tooltip_placement);

@@ -4,7 +4,7 @@
 use freya::prelude::*;
 use oneclient_core::ExternalLauncher;
 
-use super::plan::{ImportPlan, Stage};
+use super::plan::{ImportPlan, Screen, Stage};
 use super::sources::launcher_logo;
 use crate::components::{Button, Icon, IconType, ScrollArea};
 use crate::i18n::t;
@@ -182,6 +182,18 @@ fn heading(title: &str, subtitle: &str) -> Element {
         .into_element()
 }
 
+/// Where keyboard focus is, on anything pickable in the step: the
+/// launcher's strong foreground, 2 px, inside the element's own edge so a
+/// scroll area never clips it
+pub(crate) fn focus_ring() -> Border {
+    border_all_color(2., colors::fg_strong()).alignment(BorderAlignment::Inner)
+}
+
+/// The ring when `focus` came from the keyboard; pointer focus shows none
+pub(crate) fn keyboard_ring(focus: Focus) -> Option<Border> {
+    (focus == Focus::Keyboard).then(focus_ring)
+}
+
 /// A quiet line under the body: an icon and a sentence
 pub(crate) fn note_line(icon: IconType, text: String, accent: Option<Color>) -> Element {
     rect()
@@ -262,7 +274,7 @@ pub(crate) fn crumbs(
     launcher: ExternalLauncher,
     source: &str,
     current: Stage,
-    picked_on: Stage,
+    opened_from: &Screen,
     plan: State<ImportPlan>,
     direction: State<Option<f32>>,
 ) -> Option<Element> {
@@ -272,7 +284,7 @@ pub(crate) fn crumbs(
         return None;
     }
     let steps: [(Stage, String); 4] = [
-        (picked_on, launcher.display_name().to_string()),
+        (opened_from.stage, launcher.display_name().to_string()),
         (
             Stage::Instances,
             t("oneclient.onboarding.import.steps.instances").to_string(),
@@ -315,6 +327,7 @@ pub(crate) fn crumbs(
             done: i < at,
             here: i == at,
             target,
+            exact: (i == 0).then(|| opened_from.clone()),
             source: source.to_string(),
             plan,
             direction,
@@ -332,6 +345,8 @@ struct Crumb {
     done: bool,
     here: bool,
     target: Stage,
+    /// The source's own crumb goes back to exactly where it was opened
+    exact: Option<Screen>,
     source: String,
     plan: State<ImportPlan>,
     direction: State<Option<f32>>,
@@ -340,6 +355,8 @@ struct Crumb {
 impl Component for Crumb {
     fn render(&self) -> impl IntoElement {
         let mut hovering = use_state(|| false);
+        let a11y_id = use_a11y();
+        let focus = use_focus(a11y_id);
         let (done, here) = (self.done, self.here);
 
         let badge = || {
@@ -440,17 +457,25 @@ impl Component for Crumb {
         if done {
             let source = self.source.clone();
             let target = self.target;
+            let exact = self.exact.clone();
             let mut plan = self.plan;
             let mut direction = self.direction;
             crumb = crumb
+                .a11y_id(a11y_id)
+                .a11y_focusable(true)
                 .a11y_role(AccessibilityRole::Button)
                 .cursor(CursorIcon::Pointer)
                 .on_pointer_enter(move |_| hovering.set(true))
                 .on_pointer_leave(move |_| hovering.set(false))
                 .on_press(move |_| {
                     direction.set(Some(-1.));
-                    plan.write().back_to(target, Some(&source));
-                });
+                    let mut plan = plan.write();
+                    match &exact {
+                        Some(screen) => plan.back_to_screen(screen),
+                        None => plan.back_to(target, Some(&source)),
+                    }
+                })
+                .maybe(focus() == Focus::Keyboard, |el| el.border(focus_ring()));
         }
         crumb
     }

@@ -11,6 +11,7 @@ use oneclient_core::clusters::features::{FeatureSupport, UnsupportedReason};
 use oneclient_core::{ExternalInstance, ExternalLauncher};
 
 use super::Toast;
+use super::frame::keyboard_ring;
 use super::plan::{ImportKey, ImportPlan, InstancePick, SourceId, features_possible};
 use super::sources::{details_line, launcher_logo, loader_chip, played_ago};
 use crate::components::{
@@ -68,6 +69,8 @@ pub(crate) struct InstanceCard {
 impl Component for InstanceCard {
     fn render(&self) -> impl IntoElement {
         let mut hovering = use_state(|| false);
+        let a11y_id = use_a11y();
+        let focus = use_focus(a11y_id);
         let reduce_motion = *use_onboarding_selection().reduce_motion.read();
         let instance = &self.instance;
         let unsupported = instance.unsupported_loader.is_some();
@@ -106,20 +109,21 @@ impl Component for InstanceCard {
             1. - (1. - p).powi(3)
         };
 
+        // In with the row as it grows, and out with it as it shrinks, so a
+        // card put back fades its footer rather than dropping it
         let footer_in = use_animation_with_dependencies(&selected, |conf, on| {
             conf.on_change(OnChange::Rerun);
-            if *on {
-                conf.on_creation(OnCreation::Finish);
-            }
-            AnimNum::new(0., 1.)
+            conf.on_creation(OnCreation::Finish);
+            let (from, to) = if *on { (0., 1.) } else { (1., 0.) };
+            AnimNum::new(from, to)
                 .time(160)
                 .ease(Ease::Out)
                 .function(Function::Cubic)
         });
-        let footer_p = if reduce_motion {
-            1.
-        } else {
-            footer_in.get().value()
+        let footer_p = match (reduce_motion, selected) {
+            (true, true) => 1.,
+            (true, false) => 0.,
+            _ => footer_in.get().value(),
         };
 
         let plan = self.plan;
@@ -134,6 +138,9 @@ impl Component for InstanceCard {
             .overflow(Overflow::Clip)
             .background(bg)
             .border(border_all_color(1.5, border).alignment(BorderAlignment::Inner))
+            .border(keyboard_ring(focus()))
+            .a11y_id(a11y_id)
+            .a11y_focusable(!unsupported)
             .a11y_role(AccessibilityRole::CheckBox);
         if unsupported {
             card = card.opacity(0.5).cursor(CursorIcon::NotAllowed);
@@ -149,11 +156,17 @@ impl Component for InstanceCard {
                 });
         }
 
-        let footer = selected.then(|| {
+        // Opens and closes with its row, clipped, so while it goes it never
+        // sits over the card's text
+        let footer_h = if dense { DENSE_FOOTER_H } else { FOOTER_H };
+        let footer = (selected || footer_p > 0.01).then(|| {
             rect()
                 .width(Size::fill())
+                .height(Size::px(footer_h * footer_p))
+                .overflow(Overflow::Clip)
                 .opacity(footer_p)
-                .offset_y((1. - footer_p) * 6.)
+                // Leaving: seen, not used
+                .interactive(selected)
                 .child(self.footer(dense))
                 .into_element()
         });
@@ -443,7 +456,7 @@ pub(crate) fn check_box(checked: bool) -> Element {
     let (bg, border) = if checked {
         (colors::brand(), colors::brand())
     } else {
-        (colors::component_bg(), colors::component_border_pressed())
+        (colors::component_bg(), colors::control_outline())
     };
     rect()
         .center()
@@ -600,6 +613,11 @@ impl Component for Destination {
         let mut hovering = use_state(|| false);
         let mut trigger_area = use_state(|| None::<Area>);
         let mut list_area = use_state(|| None::<Area>);
+        let trigger_id = use_a11y();
+        let trigger_focus = use_focus(trigger_id);
+        let option_ids = [use_a11y(), use_a11y()];
+        // Opened from the keyboard: focus goes into the menu
+        let mut by_keyboard = use_state(|| false);
         let mut menu = self.menu;
         let open = menu.read().as_deref() == Some(self.key.as_str());
         if !open && list_area.peek().is_some() {
@@ -612,7 +630,9 @@ impl Component for Destination {
             _ => t("oneclient.onboarding.import.card.new_instance").to_string(),
         };
         let key = self.key.clone();
+        let sized_key = self.key.clone();
         let mut close_key = self.menu;
+        let (_, _, main_possible) = self.main_option();
 
         // Below the card when it fits above the tally and Back/Next, else
         // above it; never past the window's sides
@@ -647,16 +667,28 @@ impl Component for Destination {
             } else {
                 Color::TRANSPARENT
             })
+            .border(keyboard_ring(trigger_focus()))
+            .a11y_id(trigger_id)
+            .a11y_focusable(true)
             .a11y_role(AccessibilityRole::Button)
             .cursor(CursorIcon::Pointer)
             .on_sized(move |e: Event<SizedEventData>| {
+                // The card scrolled while its menu was open: the menu
+                // closes rather than float away from it
+                let moved = trigger_area
+                    .peek()
+                    .is_some_and(|was: Area| (was.min_y() - e.area.min_y()).abs() > 0.5);
                 trigger_area.set_if_modified(Some(e.area));
+                if moved && menu.peek().as_deref() == Some(sized_key.as_str()) {
+                    menu.set(None);
+                }
             })
             .on_pointer_enter(move |_| hovering.set(true))
             .on_pointer_leave(move |_| hovering.set(false))
             .on_press(move |e: Event<PressEventData>| {
                 e.stop_propagation();
                 let now = menu.peek().as_deref() == Some(key.as_str());
+                by_keyboard.set(matches!(&*e, PressEventData::Keyboard(_)));
                 menu.set(if now { None } else { Some(key.clone()) });
             })
             .child(
@@ -677,12 +709,39 @@ impl Component for Destination {
         rect()
             .width(Size::fill())
             .on_global_key_down(move |e: Event<KeyboardEventData>| {
-                if open && e.key == Key::Named(NamedKey::Escape) {
-                    close_key.set(None);
+                if !open {
+                    return;
+                }
+                match &e.key {
+                    Key::Named(NamedKey::Escape) => {
+                        close_key.set(None);
+                        trigger_id.request_focus();
+                    }
+                    // Up and down move between the two choices; one that
+                    // can't be picked is skipped
+                    Key::Named(NamedKey::ArrowDown | NamedKey::ArrowUp) => {
+                        let at = option_ids.iter().position(|id| id.is_focused());
+                        let next = match at {
+                            Some(0) if main_possible => 1,
+                            Some(_) => 0,
+                            None => 0,
+                        };
+                        option_ids[next].request_focus();
+                    }
+                    _ => {}
                 }
             })
             .child(trigger)
-            .maybe_child(open.then(|| self.menu_list(offset_x, offset_y, list_area)))
+            .maybe_child(open.then(|| {
+                self.menu_list(
+                    offset_x,
+                    offset_y,
+                    list_area,
+                    trigger_id,
+                    option_ids,
+                    *by_keyboard.read(),
+                )
+            }))
     }
 }
 
@@ -707,7 +766,13 @@ impl Destination {
         };
         let mut notes: Vec<String> = Vec::new();
         match &self.claimed_by {
-            Some(other) => notes.push(tf("oneclient.onboarding.import.card.main_taken", &[other])),
+            Some(other) => {
+                notes.push(tf(
+                    "oneclient.onboarding.import.card.main_note",
+                    &[&version],
+                ));
+                notes.push(tf("oneclient.onboarding.import.card.main_taken", &[other]));
+            }
             None => notes.push(tf(
                 "oneclient.onboarding.import.card.main_note",
                 &[&version],
@@ -735,9 +800,13 @@ impl Destination {
         offset_x: f32,
         offset_y: f32,
         mut list_area: State<Option<Area>>,
+        trigger_id: AccessibilityId,
+        option_ids: [AccessibilityId; 2],
+        by_keyboard: bool,
     ) -> Element {
         let target = self.target.as_ref().map(|(id, _)| *id);
         let (main_label, main_note, main_possible) = self.main_option();
+        let is_main = self.main.is_some() && self.main == target;
 
         let choose = |main: Option<i64>| {
             let mut plan = self.plan;
@@ -759,6 +828,7 @@ impl Destination {
                     }));
                 }
                 menu.set(None);
+                trigger_id.request_focus();
             }
         };
         let mut close = self.menu;
@@ -810,17 +880,26 @@ impl Destination {
                                 text: t("oneclient.onboarding.import.card.new_instance")
                                     .to_string(),
                                 note: Some(
-                                    t("oneclient.onboarding.import.card.new_note").to_string(),
+                                    if self.instance.hints.mods > 0 {
+                                        t("oneclient.onboarding.import.card.new_note")
+                                    } else {
+                                        t("oneclient.onboarding.import.card.new_note_plain")
+                                    }
+                                    .to_string(),
                                 ),
                                 on: self.main.is_none(),
                                 disabled: false,
+                                a11y_id: option_ids[0],
+                                auto_focus: by_keyboard && !is_main,
                                 on_press: EventHandler::new(choose(None)),
                             })
                             .child(MenuOption {
                                 text: main_label,
                                 note: Some(main_note),
-                                on: self.main.is_some() && self.main == target,
+                                on: is_main,
                                 disabled: !main_possible,
+                                a11y_id: option_ids[1],
+                                auto_focus: by_keyboard && is_main,
                                 on_press: EventHandler::new(choose(target)),
                             }),
                     ),
@@ -836,14 +915,19 @@ struct MenuOption {
     on: bool,
     /// Shown with its reason, not pickable
     disabled: bool,
+    a11y_id: AccessibilityId,
+    /// Takes focus as the menu opens (from the keyboard)
+    auto_focus: bool,
     on_press: EventHandler<Event<PressEventData>>,
 }
 
 impl Component for MenuOption {
     fn render(&self) -> impl IntoElement {
         let mut hovering = use_state(|| false);
+        let focus = use_focus(self.a11y_id);
         let on_press = self.on_press.clone();
         let disabled = self.disabled;
+        let lit = (*hovering.read() || focus().is_focused()) && !disabled;
         let mut option = rect()
             .horizontal()
             .width(Size::fill())
@@ -851,11 +935,15 @@ impl Component for MenuOption {
             .spacing(8.)
             .padding(Gaps::new(8., 10., 8., 10.))
             .corner_radius(rounded(7.))
-            .background(if *hovering.read() && !disabled {
+            .background(if lit {
                 colors::component_bg_hover()
             } else {
                 Color::TRANSPARENT
             })
+            .border(keyboard_ring(focus()).filter(|_| !disabled))
+            .a11y_id(self.a11y_id)
+            .a11y_focusable(!disabled)
+            .a11y_auto_focus(self.auto_focus && !disabled)
             .a11y_role(AccessibilityRole::MenuItem);
         option = if disabled {
             option
@@ -880,7 +968,7 @@ impl Component for MenuOption {
                             .font_size(text_size(13.))
                             .font_weight(FontWeight::MEDIUM)
                             .color(if disabled {
-                                colors::fg_secondary_readable()
+                                colors::fg_primary_disabled()
                             } else {
                                 colors::fg_primary()
                             }),
@@ -924,12 +1012,33 @@ impl Component for FeaturesControl {
         let possible = features_possible(self.support.as_ref());
         let tip: String = if self.main {
             t("oneclient.onboarding.import.card.features.included_tip").to_string()
-        } else if possible {
-            t("oneclient.onboarding.import.card.features.tip").to_string()
-        } else {
+        } else if !possible {
             unsupported_text(&self.instance, self.support.as_ref())
+        } else {
+            match &self.support {
+                None | Some(FeatureSupport::Unknown) => {
+                    t("oneclient.cluster.settings.features.checking").to_string()
+                }
+                // Said before it happens, not after
+                Some(FeatureSupport::SupportedWithLoaderSwitch(loader)) => format!(
+                    "{} {}",
+                    t("oneclient.onboarding.import.card.features.tip"),
+                    tf(
+                        "oneclient.cluster.settings.features.loader_switch",
+                        &[&match loader {
+                            GameLoader::Vanilla => {
+                                t("oneclient.onboarding.import.vanilla").to_string()
+                            }
+                            loader => loader.to_string(),
+                        }],
+                    )
+                ),
+                _ => t("oneclient.onboarding.import.card.features.tip").to_string(),
+            }
         };
-        let tooltip = use_tooltip_anchor(Some(tip.into()), TooltipPlacement::Bottom);
+        // Right-aligned to the switch at the card's right edge, so it never
+        // reaches past the column
+        let tooltip = use_tooltip_anchor(Some(tip.into()), TooltipPlacement::BottomEnd);
 
         let mut area = tooltip
             .attach(rect())
@@ -976,41 +1085,46 @@ impl Component for FeaturesControl {
         let source = self.source.clone();
         let key = self.key.clone();
         let on = self.on;
-        area = area.child(
-            label()
-                .text(t("oneclient.onboarding.import.card.features.label"))
-                .font_size(text_size(12.5))
-                .font_weight(FontWeight::MEDIUM)
-                .max_lines(1)
-                .color(colors::fg_primary()),
-        );
-        area.child(toggle_controlled(
-            on,
-            EventHandler::new(move |()| {
-                plan.write().set_features(&source, &key, !on);
-            }),
-        ))
+        // The mark and a short word, like "Features included", so the
+        // destination beside it keeps its words
+        area = area
+            .child(
+                Icon::new(IconType::IconLogo)
+                    .size(13.)
+                    .color(colors::brand_text()),
+            )
+            .child(
+                label()
+                    .text(t("oneclient.onboarding.import.card.features.label"))
+                    .font_size(text_size(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .max_lines(1)
+                    .color(colors::fg_primary()),
+            );
+        area.child(
+            toggle_controlled(
+                on,
+                EventHandler::new(move |()| {
+                    plan.write().set_features(&source, &key, !on);
+                }),
+            )
+            .roomy(),
+        )
     }
 }
 
-/// "Features: not for Forge": what the card says when it can't have them
+/// "Features need Fabric": what the card says when it can't have them,
+/// in the words of what would be needed
 fn short_unsupported(instance: &ExternalInstance, support: Option<&FeatureSupport>) -> String {
     match support {
-        Some(FeatureSupport::Unsupported(UnsupportedReason::WrongLoader { .. })) => tf(
-            "oneclient.onboarding.import.card.features.not_for",
-            &[&loader_name(instance)],
+        Some(FeatureSupport::Unsupported(UnsupportedReason::WrongLoader { supported })) => tf(
+            "oneclient.onboarding.import.card.features.needs",
+            &[&supported.to_string()],
         ),
         _ => tf(
-            "oneclient.onboarding.import.card.features.not_for",
+            "oneclient.onboarding.import.card.features.not_yet",
             &[&instance.mc_version],
         ),
-    }
-}
-
-fn loader_name(instance: &ExternalInstance) -> String {
-    match instance.loader {
-        GameLoader::Vanilla => t("oneclient.onboarding.import.vanilla").to_string(),
-        loader => loader.to_string(),
     }
 }
 

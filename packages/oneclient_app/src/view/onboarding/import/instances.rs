@@ -9,10 +9,10 @@ use oneclient_core::{ExternalDetection, ExternalInstance, SourceKind};
 
 use super::ImportCtx;
 use super::card::{InstanceCard, row_height, status_text};
-use super::frame::{FadedScroll, SCROLL_GUTTER};
+use super::frame::{FadedScroll, SCROLL_GUTTER, keyboard_ring};
 use super::plan::{ImportKey, SourcePlan, importable, main_target};
 use super::source::GRID_GAP;
-use super::sources::{import_key, size_text};
+use super::sources::{count_text, import_key, size_text};
 use crate::components::{Icon, IconType, TextInput};
 use crate::hooks::use_onboarding_selection;
 use crate::i18n::{t, tf};
@@ -167,34 +167,15 @@ pub(crate) fn instances_body(
         let open = *ctx.show_unsupported.read();
         let mut toggle = ctx.show_unsupported;
         body.push(
-            rect()
-                .horizontal()
-                .cross_align(Alignment::Center)
-                .spacing(6.)
-                .padding(Gaps::new(6., 8., 2., 0.))
-                .a11y_role(AccessibilityRole::Button)
-                .cursor(CursorIcon::Pointer)
-                .on_press(move |_| toggle.toggle())
-                .child(
-                    Icon::new(if open {
-                        IconType::ChevronDown
-                    } else {
-                        IconType::ChevronRight
-                    })
-                    .size(16.)
-                    .color(colors::fg_secondary_readable()),
-                )
-                .child(
-                    label()
-                        .text(tf(
-                            "oneclient.onboarding.import.instances.unsupported",
-                            &[&unsupported.len()],
-                        ))
-                        .font_size(text_size(13.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .color(colors::fg_secondary_readable()),
-                )
-                .into_element(),
+            Disclosure {
+                open,
+                text: tf(
+                    "oneclient.onboarding.import.instances.unsupported",
+                    &[&unsupported.len()],
+                ),
+                on_press: EventHandler::new(move |()| toggle.toggle()),
+            }
+            .into_element(),
         );
         if open {
             body.push(unsupported_rows(&unsupported));
@@ -262,9 +243,9 @@ fn unsupported_rows(instances: &[&ExternalInstance]) -> Element {
                 );
             }
             row.child(
-                Icon::new(IconType::Minus)
+                Icon::new(IconType::AlertCircle)
                     .size(14.)
-                    .color(colors::fg_secondary()),
+                    .color(colors::fg_secondary_readable()),
             )
             .child(
                 label()
@@ -404,16 +385,86 @@ fn toolbar(
 
 /// A word that does something, in the accent's readable text colour
 fn text_action(text: String, mut on_press: impl FnMut() + 'static) -> Element {
-    label()
-        .text(text)
-        .font_size(text_size(13.))
-        .font_weight(FontWeight::SEMI_BOLD)
-        .max_lines(1)
-        .color(colors::brand_text())
-        .a11y_role(AccessibilityRole::Button)
-        .cursor(CursorIcon::Pointer)
-        .on_press(move |_| on_press())
-        .into_element()
+    TextAction {
+        text,
+        on_press: EventHandler::new(move |()| on_press()),
+    }
+    .into_element()
+}
+
+#[derive(PartialEq)]
+struct TextAction {
+    text: String,
+    on_press: EventHandler<()>,
+}
+
+impl Component for TextAction {
+    fn render(&self) -> impl IntoElement {
+        let a11y_id = use_a11y();
+        let focus = use_focus(a11y_id);
+        let on_press = self.on_press.clone();
+        rect()
+            .padding(Gaps::new_symmetric(2., 4.))
+            .corner_radius(rounded(6.))
+            .border(keyboard_ring(focus()))
+            .a11y_id(a11y_id)
+            .a11y_focusable(true)
+            .a11y_role(AccessibilityRole::Button)
+            .cursor(CursorIcon::Pointer)
+            .on_press(move |_| on_press.call(()))
+            .child(
+                label()
+                    .text(self.text.clone())
+                    .font_size(text_size(13.))
+                    .font_weight(FontWeight::SEMI_BOLD)
+                    .max_lines(1)
+                    .color(colors::brand_text()),
+            )
+    }
+}
+
+/// "Can't be brought over (1)", which opens to say why
+#[derive(PartialEq)]
+struct Disclosure {
+    open: bool,
+    text: String,
+    on_press: EventHandler<()>,
+}
+
+impl Component for Disclosure {
+    fn render(&self) -> impl IntoElement {
+        let a11y_id = use_a11y();
+        let focus = use_focus(a11y_id);
+        let on_press = self.on_press.clone();
+        rect()
+            .horizontal()
+            .cross_align(Alignment::Center)
+            .spacing(6.)
+            .padding(Gaps::new(6., 8., 4., 2.))
+            .corner_radius(rounded(6.))
+            .border(keyboard_ring(focus()))
+            .a11y_id(a11y_id)
+            .a11y_focusable(true)
+            .a11y_role(AccessibilityRole::Button)
+            .cursor(CursorIcon::Pointer)
+            .on_press(move |_| on_press.call(()))
+            .child(
+                Icon::new(if self.open {
+                    IconType::ChevronDown
+                } else {
+                    IconType::ChevronRight
+                })
+                .size(16.)
+                .color(colors::fg_secondary_readable()),
+            )
+            .child(
+                label()
+                    .text(self.text.clone())
+                    .font_size(text_size(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .color(colors::fg_secondary_readable()),
+            )
+    }
 }
 
 /// Select all / Clear selection for `keys`; "these" when they are what a
@@ -601,13 +652,39 @@ impl Component for CardRow {
     }
 }
 
-/// "5 instances · about 6.8 GB to copy"
+/// "5 instances · about 6.8 GB to copy"; with some going into OneClient's
+/// versions, "3 into OneClient · 2 new instances · about 6.8 GB to copy",
+/// which also says picks further down the grid are there
 pub(crate) fn tally(ctx: &ImportCtx, source: &SourcePlan) -> String {
+    tally_text(source, ctx.bytes_to_copy(source))
+}
+
+pub(crate) fn tally_text(source: &SourcePlan, bytes: Option<u64>) -> String {
     let n = source.selected_count();
     if n == 0 {
         return t("oneclient.onboarding.import.tally.nothing").to_string();
     }
-    match ctx.bytes_to_copy(source) {
+    let mains = source.selected().filter(|(_, p)| p.main.is_some()).count();
+    if mains > 0 {
+        let own = n - mains;
+        let mut parts = vec![tf("oneclient.onboarding.import.tally.into", &[&mains])];
+        if own > 0 {
+            parts.push(count_text(
+                own,
+                "oneclient.onboarding.import.tally.new.one",
+                "oneclient.onboarding.import.tally.new.other",
+            ));
+        }
+        parts.push(match bytes {
+            Some(bytes) => tf(
+                "oneclient.onboarding.import.tally.copy",
+                &[&size_text(bytes)],
+            ),
+            None => t("oneclient.onboarding.import.tally.measuring_short").to_string(),
+        });
+        return parts.join(" · ");
+    }
+    match bytes {
         Some(bytes) if n == 1 => tf(
             "oneclient.onboarding.import.tally.one",
             &[&size_text(bytes)],

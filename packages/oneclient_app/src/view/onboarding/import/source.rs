@@ -6,9 +6,10 @@ use oneclient_core::{
     ExternalDetection, ExternalLauncher, detect_external_folder, same_external_folder,
 };
 
-use super::plan::{ImportPlan, Screen, SourceId, Stage};
+use super::frame::{FadedScroll, SCROLL_GUTTER, keyboard_ring};
+use super::plan::{ImportKey, ImportPlan, Screen, SourceId, Stage};
 use super::sources::{
-    instances_text, is_featured, launcher_logo, launcher_rank, newest_of, played_ago, source_id,
+    instances_text, is_featured, launcher_logo, newest_of, played_ago, source_id,
 };
 use crate::components::{Icon, IconType};
 use crate::hooks::{Actions, ClusterBundles};
@@ -32,6 +33,11 @@ pub(crate) struct Starter {
     pub(crate) ready: bool,
     /// Why the last folder picked could not be read
     pub(crate) folder_error: State<Option<String>>,
+    /// What the instance screens keep while showing one source; a new
+    /// source starts without them
+    pub(crate) search: State<String>,
+    pub(crate) menu: State<Option<ImportKey>>,
+    pub(crate) show_unsupported: State<bool>,
 }
 
 impl Starter {
@@ -42,6 +48,7 @@ impl Starter {
         let mut direction = self.direction;
         let mut folder_error = self.folder_error;
         folder_error.set_if_modified(None);
+        self.forget_screen_state();
         let id = source_id(detection);
         let mut plan = plan.write();
         if on != Stage::Another {
@@ -53,6 +60,18 @@ impl Starter {
         plan.open_source(detection, &self.items, on, now_secs());
         direction.set(Some(1.));
         plan.go(Screen::new(Stage::Instances, Some(id)));
+    }
+}
+
+impl Starter {
+    /// Search, an open menu and the "can't be brought over" list belong to
+    /// the source they were used on
+    pub(crate) fn forget_screen_state(&self) {
+        let (mut search, mut menu, mut unsupported) =
+            (self.search, self.menu, self.show_unsupported);
+        search.set_if_modified(String::new());
+        menu.set_if_modified(None);
+        unsupported.set_if_modified(false);
     }
 }
 
@@ -155,17 +174,31 @@ pub(crate) fn launcher_card(
     .into_element()
 }
 
+/// The cards the first page shows: the featured launchers found, and the
+/// one Next goes into even when it is not featured, so Next never opens a
+/// launcher the page does not show
+pub(crate) fn shown_sources<'a>(
+    sources: &'a [ExternalDetection],
+    highlighted: Option<&str>,
+) -> Vec<&'a ExternalDetection> {
+    sources
+        .iter()
+        .filter(|d| is_featured(d.launcher) || highlighted == Some(source_id(d).as_str()))
+        .collect()
+}
+
 pub(crate) fn source_grid(
     sources: &[ExternalDetection],
     plan: State<ImportPlan>,
     starter: Starter,
     highlighted: Option<SourceId>,
+    scanned: bool,
     forward: EventHandler<bool>,
 ) -> Element {
-    let featured: Vec<&ExternalDetection> =
-        sources.iter().filter(|d| is_featured(d.launcher)).collect();
+    let featured = shown_sources(sources, highlighted.as_deref());
     let latest = played_last(sources).map(|d| d.launcher);
     let others = sources.len() - featured.len();
+    let nothing_found = scanned && sources.is_empty();
 
     let mut cards: Vec<Element> = featured
         .iter()
@@ -182,35 +215,51 @@ pub(crate) fn source_grid(
         .collect();
     let mut more_plan = plan;
     let mut direction = starter.direction;
-    cards.push(
-        PickCard {
-            logo: PickLogo::Icon(IconType::SearchMd),
-            title: t("oneclient.onboarding.import.source.other.title").to_string(),
-            meta: if others == 0 {
-                t("oneclient.onboarding.import.source.other.description").to_string()
-            } else {
-                tf("oneclient.onboarding.import.source.other.found", &[&others])
-            },
-            active: false,
-            badge: None,
-            ghost: true,
-            disabled: false,
-            on_press: (move |()| {
-                direction.set(Some(1.));
-                more_plan.write().go(Screen::new(Stage::More, None));
-            })
-            .into(),
-        }
-        .into_element(),
-    );
+    let find = PickCard {
+        logo: PickLogo::Icon(IconType::SearchMd),
+        title: if nothing_found {
+            t("oneclient.onboarding.import.more.title").to_string()
+        } else {
+            t("oneclient.onboarding.import.source.other.title").to_string()
+        },
+        meta: if others == 0 {
+            t("oneclient.onboarding.import.source.other.description").to_string()
+        } else {
+            tf("oneclient.onboarding.import.source.other.found", &[&others])
+        },
+        active: false,
+        badge: None,
+        ghost: true,
+        disabled: false,
+        on_press: (move |()| {
+            direction.set(Some(1.));
+            more_plan.write().go(Screen::new(Stage::More, None));
+        })
+        .into(),
+    };
+    // With nothing found, the way to find it is a row of its own, the
+    // column's width like Start fresh under it
+    let grid: Vec<Element> = if cards.is_empty() {
+        vec![
+            rect()
+                .width(Size::fill())
+                .height(Size::px(if onboarding_dense() { 64. } else { 80. }))
+                .child(find.slim())
+                .into_element(),
+        ]
+    } else {
+        cards.push(find.into_element());
+        card_rows(cards)
+    };
 
     let mut fresh_plan = plan;
-    let fresh = plan.read().fresh && plan.read().first.is_none();
+    // Lit whenever it is what Next does ("Skip importing")
+    let fresh = scanned && highlighted.is_none();
     rect()
         .vertical()
         .width(Size::fill())
         .spacing(GRID_GAP)
-        .children(card_rows(cards))
+        .children(grid)
         .child(FreshChoice {
             active: fresh,
             on_press: (move |()| {
@@ -222,6 +271,10 @@ pub(crate) fn source_grid(
         .into_element()
 }
 
+/// Past this many found launchers, they scroll with the list instead of
+/// staying above it
+const PINNED_CARDS: usize = 4;
+
 pub(crate) fn more_page(
     sources: &[ExternalDetection],
     plan: State<ImportPlan>,
@@ -230,9 +283,14 @@ pub(crate) fn more_page(
     dispatch: Actions,
 ) -> Element {
     let first = plan.read().first.clone();
+    let lit = highlighted(sources, &plan.read());
+    let on_first_page: Vec<SourceId> = shown_sources(sources, lit.as_deref())
+        .into_iter()
+        .map(source_id)
+        .collect();
     let cards: Vec<Element> = sources
         .iter()
-        .filter(|d| !is_featured(d.launcher))
+        .filter(|d| !on_first_page.contains(&source_id(d)))
         .map(|d| {
             let starter = starter.clone();
             let detection = d.clone();
@@ -245,27 +303,64 @@ pub(crate) fn more_page(
         })
         .collect();
     let error = starter.folder_error.read().clone();
-    let pick_folder: EventHandler<()> = {
+    let pick_folder: EventHandler<Option<ExternalLauncher>> = {
         let listed = sources.to_vec();
-        (move |()| {
+        (move |wanted: Option<ExternalLauncher>| {
             pick_launcher_folder(
                 dispatch.clone(),
                 extra,
                 listed.clone(),
                 starter.clone(),
                 Stage::More,
+                wanted,
             );
         })
         .into()
     };
+    let pinned_cards = cards.len() <= PINNED_CARDS;
+    let rows = card_rows(cards);
+    let (pinned, scrolled) = if pinned_cards {
+        (rows, Vec::new())
+    } else {
+        (Vec::new(), rows)
+    };
+    let on_folder = pick_folder.clone();
 
+    // The way to point at a folder, and what went wrong with the last one,
+    // stay above the list so neither can be out of sight
     rect()
         .vertical()
         .width(Size::fill())
+        .height(Size::fill())
+        .content(Content::Flex)
         .spacing(GRID_GAP)
-        .children(card_rows(cards))
-        .maybe_child(supported_section(sources, pick_folder.clone()))
-        .child(folder_action(pick_folder, error))
+        .child(
+            rect()
+                .vertical()
+                .width(Size::fill())
+                .spacing(GRID_GAP)
+                .padding(Gaps::new(2., SCROLL_GUTTER, 0., 0.))
+                .children(pinned)
+                .child(folder_action(
+                    EventHandler::new(move |()| on_folder.call(None)),
+                    error,
+                )),
+        )
+        .child(
+            rect()
+                .width(Size::fill())
+                .height(Size::flex(1.))
+                .child(FadedScroll {
+                    content: rect()
+                        .vertical()
+                        .width(Size::fill())
+                        .spacing(GRID_GAP)
+                        .padding(Gaps::new(0., SCROLL_GUTTER, 12., 0.))
+                        .children(scrolled)
+                        .maybe_child(supported_section(sources, pick_folder))
+                        .into_element(),
+                }),
+        )
         .into_element()
 }
 
@@ -294,39 +389,49 @@ pub(crate) fn folder_action(on_press: EventHandler<()>, error: Option<String>) -
                     .slim(),
                 ),
         )
-        .maybe_child(error.map(|error| {
-            rect()
-                .horizontal()
-                .width(Size::fill())
-                .content(Content::Flex)
-                .cross_align(Alignment::Center)
-                .spacing(8.)
-                .padding(Gaps::new(0., 4., 0., 4.))
-                .child(
-                    Icon::new(IconType::AlertCircle)
-                        .size(14.)
-                        .color(colors::danger()),
-                )
-                .child(
-                    label()
-                        .text(error)
-                        .font_size(text_size(12.5))
-                        .width(Size::flex(1.))
-                        .color(colors::fg_primary()),
-                )
-                .into_element()
-        }))
+        .maybe_child(error.map(error_notice))
         .into_element()
 }
 
-/// The launchers OneClient reads that were not found on this PC
-fn missing_launchers(sources: &[ExternalDetection]) -> Vec<ExternalLauncher> {
+/// What went wrong, in a red-edged box so it is seen where it appears
+pub(crate) fn error_notice(text: String) -> Element {
+    rect()
+        .horizontal()
+        .width(Size::fill())
+        .content(Content::Flex)
+        .cross_align(Alignment::Center)
+        .spacing(10.)
+        .padding(Gaps::new_symmetric(9., 14.))
+        .corner_radius(rounded(10.))
+        .background(colors::danger().with_a(22))
+        .border(
+            border_all_color(1., colors::danger().with_a(110)).alignment(BorderAlignment::Inner),
+        )
+        .a11y_role(AccessibilityRole::Alert)
+        .child(
+            Icon::new(IconType::AlertCircle)
+                .size(15.)
+                .color(colors::danger()),
+        )
+        .child(
+            label()
+                .text(text)
+                .font_size(text_size(12.5))
+                .width(Size::flex(1.))
+                .color(colors::fg_primary()),
+        )
+        .into_element()
+}
+
+/// The launchers OneClient reads that were not found on this PC, by name,
+/// so a player can find theirs at a glance
+pub(crate) fn missing_launchers(sources: &[ExternalDetection]) -> Vec<ExternalLauncher> {
     let mut missing: Vec<ExternalLauncher> = ExternalLauncher::ALL
         .iter()
         .copied()
-        .filter(|l| !is_featured(*l) && !sources.iter().any(|d| d.launcher == *l))
+        .filter(|l| !sources.iter().any(|d| d.launcher == *l))
         .collect();
-    missing.sort_by_key(|l| launcher_rank(*l));
+    missing.sort_by_key(|l| l.display_name().to_lowercase());
     missing
 }
 
@@ -338,7 +443,10 @@ fn supported_columns() -> usize {
 /// The supported launchers that were not found, so a player can see theirs
 /// is supported before pointing at its folder. Pressing one opens the
 /// folder picker
-fn supported_section(sources: &[ExternalDetection], on_pick: EventHandler<()>) -> Option<Element> {
+fn supported_section(
+    sources: &[ExternalDetection],
+    on_pick: EventHandler<Option<ExternalLauncher>>,
+) -> Option<Element> {
     let missing = missing_launchers(sources);
     if missing.is_empty() {
         return None;
@@ -412,13 +520,16 @@ fn supported_section(sources: &[ExternalDetection], on_pick: EventHandler<()>) -
 #[derive(PartialEq)]
 struct SupportedTile {
     launcher: ExternalLauncher,
-    on_press: EventHandler<()>,
+    on_press: EventHandler<Option<ExternalLauncher>>,
 }
 
 impl Component for SupportedTile {
     fn render(&self) -> impl IntoElement {
         let mut hovering = use_state(|| false);
+        let a11y_id = use_a11y();
+        let focus = use_focus(a11y_id);
         let on_press = self.on_press.clone();
+        let launcher = self.launcher;
         let hovered = *hovering.read();
 
         rect()
@@ -446,11 +557,14 @@ impl Component for SupportedTile {
                 )
                 .alignment(BorderAlignment::Inner),
             )
+            .border(keyboard_ring(focus()))
+            .a11y_id(a11y_id)
+            .a11y_focusable(true)
             .a11y_role(AccessibilityRole::Button)
             .cursor(CursorIcon::Pointer)
             .on_pointer_enter(move |_| hovering.set(true))
             .on_pointer_leave(move |_| hovering.set(false))
-            .on_press(move |_| on_press.call(()))
+            .on_press(move |_| on_press.call(Some(launcher)))
             .child(logo_tile(launcher_logo(self.launcher, 18.), 28.))
             .child(
                 label()
@@ -506,18 +620,28 @@ pub(crate) struct SlimPickCard(PickCard);
 impl Component for SlimPickCard {
     fn render(&self) -> impl IntoElement {
         let hovering = use_state(|| false);
-        pick_card(&self.0, hovering, true)
+        let a11y_id = use_a11y();
+        let focus = use_focus(a11y_id);
+        pick_card(&self.0, hovering, true, a11y_id, focus())
     }
 }
 
 impl Component for PickCard {
     fn render(&self) -> impl IntoElement {
         let hovering = use_state(|| false);
-        pick_card(self, hovering, onboarding_dense())
+        let a11y_id = use_a11y();
+        let focus = use_focus(a11y_id);
+        pick_card(self, hovering, onboarding_dense(), a11y_id, focus())
     }
 }
 
-fn pick_card(card_data: &PickCard, mut hovering: State<bool>, one_line: bool) -> Rect {
+fn pick_card(
+    card_data: &PickCard,
+    mut hovering: State<bool>,
+    one_line: bool,
+    a11y_id: AccessibilityId,
+    focus: Focus,
+) -> Rect {
     let on_press = card_data.on_press.clone();
     let hovered = *hovering.read() && !card_data.disabled;
     let (bg, border) = if card_data.active {
@@ -562,6 +686,9 @@ fn pick_card(card_data: &PickCard, mut hovering: State<bool>, one_line: bool) ->
         .corner_radius(rounded(if one_line { 14. } else { 16. }))
         .background(bg)
         .border(border_all_color(1.5, border).alignment(BorderAlignment::Inner))
+        .border(keyboard_ring(focus))
+        .a11y_id(a11y_id)
+        .a11y_focusable(!card_data.disabled)
         .a11y_role(AccessibilityRole::Button);
     if card_data.disabled {
         card = card.opacity(0.55).cursor(CursorIcon::NotAllowed);
@@ -687,6 +814,8 @@ pub(crate) struct FreshChoice {
 impl Component for FreshChoice {
     fn render(&self) -> impl IntoElement {
         let mut hovering = use_state(|| false);
+        let a11y_id = use_a11y();
+        let focus = use_focus(a11y_id);
         let on_press = self.on_press.clone();
         let hovered = *hovering.read();
         let compact = onboarding_dense();
@@ -753,6 +882,9 @@ impl Component for FreshChoice {
                             .border(
                                 border_all_color(1.5, border).alignment(BorderAlignment::Inner),
                             )
+                            .border(keyboard_ring(focus()))
+                            .a11y_id(a11y_id)
+                            .a11y_focusable(true)
                             .a11y_role(AccessibilityRole::Button)
                             .cursor(CursorIcon::Pointer)
                             .on_pointer_enter(move |_| hovering.set(true))
@@ -804,11 +936,19 @@ pub(crate) fn pick_launcher_folder(
     listed: Vec<ExternalDetection>,
     starter: Starter,
     on: Stage,
+    wanted: Option<ExternalLauncher>,
 ) {
     let mut error = starter.folder_error;
+    let title = match wanted {
+        Some(launcher) => tf(
+            "oneclient.onboarding.import.more.folder.dialog",
+            &[&launcher.display_name()],
+        ),
+        None => t("oneclient.clusters.instance.import.dialog.title").to_string(),
+    };
     spawn(async move {
         let Some(handle) = rfd::AsyncFileDialog::new()
-            .set_title(t("oneclient.clusters.instance.import.dialog.title"))
+            .set_title(title)
             .pick_folder()
             .await
         else {
@@ -832,9 +972,13 @@ pub(crate) fn pick_launcher_folder(
                 };
                 starter.start(&detection, on);
             }
-            Ok(_) => error.set(Some(
-                t("oneclient.onboarding.import.more.folder.unknown").to_string(),
-            )),
+            Ok(_) => error.set(Some(match wanted {
+                Some(launcher) => tf(
+                    "oneclient.onboarding.import.more.folder.not_it",
+                    &[&launcher.display_name()],
+                ),
+                None => t("oneclient.onboarding.import.more.folder.unknown").to_string(),
+            })),
             Err(err) => dispatch
                 .notify(t("oneclient.clusters.instance.import.read_failed"))
                 .body(err.to_string())

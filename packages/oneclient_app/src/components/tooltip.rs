@@ -21,6 +21,9 @@ pub enum TooltipPlacement {
     Top,
     #[default]
     Bottom,
+    /// Below, its right edge on the anchor's: for anchors at the right end
+    /// of a card or column, so the bubble never reaches past it
+    BottomEnd,
     Left,
     Right,
 }
@@ -271,7 +274,7 @@ impl Component for TooltipBubble {
                     .text(self.text.to_string())
                     .font_size(text_size(12.))
                     .font_weight(FontWeight::MEDIUM)
-                    .max_lines(2)
+                    .max_lines(4)
                     .color(colors::fg_primary()),
             )
     }
@@ -308,6 +311,14 @@ fn place(anchor: AnchorRect, placement: TooltipPlacement, size: Size2D) -> (f32,
         ),
         TooltipPlacement::Bottom => (
             centered_x,
+            if fits_below || !fits_above {
+                below
+            } else {
+                above
+            },
+        ),
+        TooltipPlacement::BottomEnd => (
+            anchor.x + anchor.width - size.width,
             if fits_below || !fits_above {
                 below
             } else {

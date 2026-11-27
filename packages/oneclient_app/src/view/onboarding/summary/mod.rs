@@ -17,6 +17,7 @@ use crate::i18n::{t, tf};
 use crate::routes::Route;
 use crate::theme::theme_display_name;
 use crate::utils::{home_cluster, sort_clusters_for_home};
+use crate::view::onboarding::import::plan::SourcePlan;
 use crate::view::onboarding::{
     ImportPlan, PlannedImport, bundle_plan, left_out_by_source, matching_new_cluster_id,
     onboarding_sources, part_label, planned_imports, use_onboarding_flow,
@@ -208,84 +209,105 @@ impl Component for OnboardingSummary {
     }
 }
 
-/// What the summary lists under "Coming with you": each main version, each
-/// source's new instances, and what was left out
+/// What the summary lists under "Coming with you", source by source in
+/// the order they were brought over, so each one's story is in one place:
+/// its main versions, "From Prism Launcher" with its new instances, its
+/// HUD, and what it left behind
 pub(super) fn import_rows(
     planned: &[PlannedImport<'_>],
     plan: &ImportPlan,
 ) -> Vec<(String, String)> {
     let mut rows: Vec<(String, String)> = Vec::new();
-    for job in planned.iter().rev() {
-        if let Some(target) = job.into {
-            rows.push((
-                job.instance.name.clone(),
+    let left_out = left_out_by_source(plan);
+    let bringing: Vec<&SourcePlan> = plan
+        .finished()
+        .filter(|source| planned.iter().any(|j| j.source == source.id))
+        .collect();
+    for source in &bringing {
+        let jobs: Vec<&PlannedImport<'_>> =
+            planned.iter().filter(|j| j.source == source.id).collect();
+        let name = source_label(source, &bringing);
+        // Most recently played first
+        for job in jobs.iter().rev() {
+            if let Some(target) = job.into {
+                rows.push((
+                    job.instance.name.clone(),
+                    tf(
+                        "oneclient.onboarding.summary.imports.main",
+                        &[&target.cluster.mc_version],
+                    ),
+                ));
+            }
+        }
+        let own: Vec<&&PlannedImport<'_>> = jobs.iter().filter(|j| j.into.is_none()).collect();
+        if !own.is_empty() {
+            let with = own.iter().filter(|j| j.features.is_some()).count();
+            let count = if own.len() == 1 {
+                t("oneclient.onboarding.summary.imports.new.one").to_string()
+            } else {
                 tf(
-                    "oneclient.onboarding.summary.imports.main",
-                    &[&target.cluster.mc_version],
-                ),
+                    "oneclient.onboarding.summary.imports.new.other",
+                    &[&own.len()],
+                )
+            };
+            let value = if with > 0 {
+                tf(
+                    "oneclient.onboarding.summary.imports.with_features",
+                    &[&count, &with],
+                )
+            } else {
+                count
+            };
+            rows.push((
+                tf("oneclient.onboarding.summary.imports.from", &[&name]),
+                value,
             ));
         }
-    }
-    // In the order the player brought the sources over
-    let launchers: Vec<oneclient_core::ExternalLauncher> = plan
-        .finished()
-        .map(|source| source.launcher)
-        .filter(|launcher| {
-            planned
-                .iter()
-                .any(|j| j.into.is_none() && j.instance.launcher == *launcher)
-        })
-        .collect();
-    for launcher in launchers {
-        let own: Vec<&PlannedImport<'_>> = planned
+        // The client's HUD is set up in game, once, from the instance that
+        // hands it over
+        for job in jobs
             .iter()
-            .filter(|j| j.into.is_none() && j.instance.launcher == launcher)
-            .collect();
-        let with = own.iter().filter(|j| j.features.is_some()).count();
-        let count = if own.len() == 1 {
-            t("oneclient.onboarding.summary.imports.new.one").to_string()
-        } else {
-            tf(
-                "oneclient.onboarding.summary.imports.new.other",
-                &[&own.len()],
-            )
-        };
-        let value = if with > 0 {
-            tf(
-                "oneclient.onboarding.summary.imports.with_features",
-                &[&count, &with],
-            )
-        } else {
-            count
-        };
-        rows.push((launcher.display_name().to_string(), value));
-    }
-    // The client's HUD is set up in game, once, from the instance that
-    // hands it over
-    for job in planned
-        .iter()
-        .filter(|j| j.parts.contains(oneclient_core::Part::ClientSettings))
-    {
-        rows.push((
-            tf(
-                "oneclient.onboarding.summary.imports.hud",
-                &[&job.instance.launcher.display_name()],
-            ),
-            t("oneclient.onboarding.summary.imports.hud_value").to_string(),
-        ));
-    }
-    if !planned.is_empty() {
-        for (launcher, parts) in left_out_by_source(plan) {
+            .filter(|j| j.parts.contains(oneclient_core::Part::ClientSettings))
+        {
             rows.push((
                 tf(
-                    "oneclient.onboarding.summary.imports.left_behind",
-                    &[&launcher.display_name()],
+                    "oneclient.onboarding.summary.imports.hud",
+                    &[&job.instance.launcher.display_name()],
                 ),
-                parts_list(&parts, launcher),
+                t("oneclient.onboarding.summary.imports.hud_value").to_string(),
+            ));
+        }
+        if let Some((_, parts)) = left_out.iter().find(|(id, _)| *id == source.id) {
+            rows.push((
+                tf("oneclient.onboarding.summary.imports.left_behind", &[&name]),
+                parts_list(parts, source.launcher),
             ));
         }
     }
     rows
+}
+
+/// "Prism Launcher"; "Prism Launcher (PrismLauncher-2)" when two installs
+/// of the same launcher are both coming
+fn source_label(source: &SourcePlan, bringing: &[&SourcePlan]) -> String {
+    let name = source.launcher.display_name().to_string();
+    if bringing
+        .iter()
+        .filter(|s| s.launcher == source.launcher)
+        .count()
+        < 2
+    {
+        return name;
+    }
+    let folder = source
+        .id
+        .split_once('|')
+        .and_then(|(_, root)| std::path::Path::new(root).file_name())
+        .map(|folder| folder.to_string_lossy().to_string());
+    match folder {
+        Some(folder) => format!("{name} ({folder})"),
+        None => name,
+    }
 }
 
 /// "Screenshots, replays": the first part as it is named, the rest in
@@ -588,6 +610,155 @@ mod tests {
                 .iter()
                 .any(|(_, pid, ty)| pid == "skyblock-main" && *ty == OverrideType::Removed)
         );
+    }
+
+    mod imports {
+        use super::super::import_rows;
+        use crate::hooks::ClusterBundles;
+        use crate::view::onboarding::import::plan::{ImportPlan, Stage};
+        use crate::view::onboarding::planned_imports;
+        use crate::view::onboarding::test_support::cluster;
+        use oneclient_common::domain::GameLoader;
+        use oneclient_core::{ExternalDetection, ExternalInstance, ExternalLauncher};
+        use std::path::PathBuf;
+
+        const NOW: i64 = 2_000_000_000;
+
+        fn instance(
+            launcher: ExternalLauncher,
+            root: &str,
+            id: &str,
+            version: &str,
+            client: bool,
+        ) -> ExternalInstance {
+            ExternalInstance {
+                launcher,
+                id: id.to_string(),
+                name: id.to_string(),
+                game_dir: PathBuf::from(format!("{root}/{id}")),
+                mc_version: version.to_string(),
+                loader: if client {
+                    GameLoader::Vanilla
+                } else {
+                    GameLoader::Fabric
+                },
+                loader_version: None,
+                icon: None,
+                notes: None,
+                groups: Vec::new(),
+                played_secs: 0,
+                settings: Default::default(),
+                linked_pack: None,
+                unsupported_loader: None,
+                skipped_parts: Vec::new(),
+                layout: Default::default(),
+                hints: oneclient_core::ImportHints {
+                    client_profile: client,
+                    last_played: Some(NOW - 86_400),
+                    ..Default::default()
+                },
+            }
+        }
+
+        fn detection(launcher: ExternalLauncher, root: &str, ids: &[&str]) -> ExternalDetection {
+            let client = launcher == ExternalLauncher::Lunar;
+            ExternalDetection {
+                launcher,
+                root: PathBuf::from(root),
+                instances: ids
+                    .iter()
+                    .map(|id| instance(launcher, root, id, "1.21.11", client))
+                    .collect(),
+                problem: None,
+                settings: None,
+            }
+        }
+
+        fn items() -> Vec<ClusterBundles> {
+            let mut c = cluster(2);
+            c.mc_version = "1.21.11".into();
+            vec![ClusterBundles {
+                cluster: c,
+                archives: Vec::new(),
+            }]
+        }
+
+        #[test]
+        fn two_installs_of_one_launcher_are_counted_apart() {
+            let a = detection(ExternalLauncher::Prism, "C:/Games/PrismLauncher", &["solo"]);
+            let b = detection(
+                ExternalLauncher::Prism,
+                "D:/PrismLauncher-2",
+                &["one", "two"],
+            );
+            let detections = vec![a.clone(), b.clone()];
+            let items = items();
+            let mut plan = ImportPlan::default();
+            let aid = plan.open_source(&a, &items, Stage::Source, NOW);
+            plan.choose_first(Some(aid.clone()));
+            let bid = plan.open_source(&b, &items, Stage::Another, NOW);
+            for id in [&aid, &bid] {
+                plan.source_mut(id).unwrap().done = true;
+            }
+            let planned = planned_imports(&plan, &detections, &items, &|_| None);
+            let rows = import_rows(&planned, &plan);
+            assert_eq!(
+                rows,
+                vec![
+                    (
+                        "From Prism Launcher (PrismLauncher)".to_string(),
+                        "1 new instance".to_string()
+                    ),
+                    (
+                        "From Prism Launcher (PrismLauncher-2)".to_string(),
+                        "2 new instances".to_string()
+                    ),
+                ]
+            );
+        }
+
+        #[test]
+        fn each_sources_rows_stay_together_and_name_where_they_come_from() {
+            let l = detection(ExternalLauncher::Lunar, "C:/lunar", &["lunar-12111"]);
+            let mut l = l;
+            let mut pack = instance(
+                ExternalLauncher::Lunar,
+                "C:/lunar",
+                "hoplite",
+                "1.21.11",
+                false,
+            );
+            pack.hints.last_played = Some(NOW - 2 * 86_400);
+            l.instances.push(pack);
+            let p = detection(ExternalLauncher::Prism, "C:/prism", &["fo"]);
+            let detections = vec![l.clone(), p.clone()];
+            let items = items();
+            let mut plan = ImportPlan::default();
+            let lid = plan.open_source(&l, &items, Stage::Source, NOW);
+            plan.choose_first(Some(lid.clone()));
+            let pid = plan.open_source(&p, &items, Stage::Another, NOW);
+            for id in [&lid, &pid] {
+                plan.source_mut(id).unwrap().done = true;
+            }
+            plan.source_mut(&pid)
+                .unwrap()
+                .parts
+                .remove(oneclient_core::Part::Screenshots);
+            let planned = planned_imports(&plan, &detections, &items, &|_| None);
+            let rows: Vec<String> = import_rows(&planned, &plan)
+                .into_iter()
+                .map(|(name, value)| format!("{name} → {value}"))
+                .collect();
+            assert_eq!(
+                rows,
+                vec![
+                    "lunar-12111 → into OneClient 1.21.11",
+                    "From Lunar Client → 1 new instance",
+                    "From Prism Launcher → 1 new instance",
+                    "Left behind from Prism Launcher → Screenshots",
+                ]
+            );
+        }
     }
 
     #[test]

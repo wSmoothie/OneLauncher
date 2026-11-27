@@ -183,10 +183,14 @@ pub(crate) fn launcher_logo(launcher: ExternalLauncher, size: f32) -> Element {
 
 pub(crate) fn played_ago(secs: Option<i64>) -> Option<String> {
     let at = chrono::DateTime::from_timestamp(secs?, 0)?;
-    Some(tf(
-        "oneclient.onboarding.import.played",
-        &[&relative_since(at)],
-    ))
+    // "played just now": the time reads mid-sentence here
+    let since = relative_since(at);
+    let mut chars = since.chars();
+    let since: String = match chars.next() {
+        Some(first) => first.to_lowercase().chain(chars).collect(),
+        None => since,
+    };
+    Some(tf("oneclient.onboarding.import.played", &[&since]))
 }
 
 pub(crate) fn instances_text(n: usize) -> String {

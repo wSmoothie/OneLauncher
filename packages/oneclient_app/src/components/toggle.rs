@@ -19,6 +19,8 @@ pub fn toggle(value: State<bool>) -> impl IntoElement {
         value,
         on_press: (move |()| v.toggle()).into(),
         disabled: false,
+        focus_id: None,
+        roomy: false,
     }
 }
 
@@ -28,6 +30,8 @@ pub fn toggle_disabled(value: State<bool>) -> impl IntoElement {
         value,
         on_press: (|()| {}).into(),
         disabled: true,
+        focus_id: None,
+        roomy: false,
     }
 }
 
@@ -36,6 +40,8 @@ pub fn toggle_controlled(on: bool, on_toggle: EventHandler<()>) -> ToggleControl
         on,
         on_toggle,
         disabled: false,
+        focus_id: None,
+        roomy: false,
     }
 }
 
@@ -44,11 +50,25 @@ pub struct ToggleControlled {
     on: bool,
     on_toggle: EventHandler<()>,
     disabled: bool,
+    focus_id: Option<AccessibilityId>,
+    roomy: bool,
 }
 
 impl ToggleControlled {
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// Its accessibility id, for moving focus back to it
+    pub fn focus_id(mut self, id: AccessibilityId) -> Self {
+        self.focus_id = Some(id);
+        self
+    }
+
+    /// A 32 px tall target around the 22 px track, where there is room
+    pub fn roomy(mut self) -> Self {
+        self.roomy = true;
         self
     }
 }
@@ -61,6 +81,8 @@ impl Component for ToggleControlled {
             value,
             on_press: self.on_toggle.clone(),
             disabled: self.disabled,
+            focus_id: self.focus_id,
+            roomy: self.roomy,
         }
     }
 }
@@ -70,6 +92,8 @@ struct Switch {
     value: State<bool>,
     on_press: EventHandler<()>,
     disabled: bool,
+    focus_id: Option<AccessibilityId>,
+    roomy: bool,
 }
 
 impl Component for Switch {
@@ -79,7 +103,8 @@ impl Component for Switch {
         let on = *value.read();
         let disabled = self.disabled;
 
-        let a11y_id = use_a11y();
+        let own_id = use_a11y();
+        let a11y_id = self.focus_id.unwrap_or(own_id);
         let focus = use_focus(a11y_id);
 
         let knob_align = if on { Alignment::End } else { Alignment::Start };
@@ -121,10 +146,12 @@ impl Component for Switch {
         rect()
             .horizontal()
             .cross_align(Alignment::Center)
+            // A target big enough to hit, around the drawn track
+            .maybe(self.roomy, |el| el.padding(Gaps::new_symmetric(5., 0.)))
             .spacing(8.)
             .a11y_id(a11y_id)
             .a11y_focusable(!disabled)
-            .a11y_role(AccessibilityRole::Button)
+            .a11y_role(AccessibilityRole::Switch)
             .maybe(!disabled, |el| {
                 el.cursor(CursorIcon::Pointer).on_press(move |_| {
                     on_press.call(());
@@ -134,7 +161,7 @@ impl Component for Switch {
                 label()
                     .text(text)
                     .font_size(text_size(12.))
-                    .color(colors::fg_secondary()),
+                    .color(colors::fg_secondary_readable()),
             )
             .child(
                 rect()

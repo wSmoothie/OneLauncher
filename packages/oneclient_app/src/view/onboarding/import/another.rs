@@ -6,7 +6,8 @@ use oneclient_core::{ExternalDetection, ExternalLauncher, Part};
 
 use super::ImportCtx;
 use super::bring::part_label;
-use super::plan::{Screen, SourcePlan, Stage};
+use super::frame::keyboard_ring;
+use super::plan::{SourcePlan, Stage};
 use super::source::{
     GRID_GAP, PickCard, PickLogo, card_rows, folder_action, logo_tile, pick_launcher_folder,
 };
@@ -99,6 +100,7 @@ pub(crate) fn another_body(ctx: &ImportCtx, dispatch: Actions) -> Element {
         .map(|(i, source)| {
             let mut plan = ctx.plan;
             let mut direction = ctx.direction;
+            let starter = ctx.starter();
             let id = source.id.clone();
             DoneRow {
                 first: i == 0,
@@ -107,8 +109,8 @@ pub(crate) fn another_body(ctx: &ImportCtx, dispatch: Actions) -> Element {
                 summary: summary(source),
                 on_edit: EventHandler::new(move |()| {
                     direction.set(Some(1.));
-                    plan.write()
-                        .go(Screen::new(Stage::Instances, Some(id.clone())));
+                    starter.forget_screen_state();
+                    plan.write().reopen(&id);
                 }),
             }
             .into_element()
@@ -149,6 +151,7 @@ pub(crate) fn another_body(ctx: &ImportCtx, dispatch: Actions) -> Element {
                 listed.clone(),
                 starter.clone(),
                 Stage::Another,
+                None,
             );
         })
     };
@@ -207,6 +210,8 @@ struct DoneRow {
 impl Component for DoneRow {
     fn render(&self) -> impl IntoElement {
         let mut hovering = use_state(|| false);
+        let a11y_id = use_a11y();
+        let focus = use_focus(a11y_id);
         let on_edit = self.on_edit.clone();
         let dense = onboarding_dense();
         // Narrow windows put the summary under the name instead of cutting it
@@ -312,6 +317,9 @@ impl Component for DoneRow {
                         )
                         .alignment(BorderAlignment::Inner),
                     )
+                    .border(keyboard_ring(focus()))
+                    .a11y_id(a11y_id)
+                    .a11y_focusable(true)
                     .a11y_role(AccessibilityRole::Button)
                     .cursor(CursorIcon::Pointer)
                     .on_pointer_enter(move |_| hovering.set(true))
@@ -319,7 +327,12 @@ impl Component for DoneRow {
                     .on_press(move |_| on_edit.call(()))
                     .child(
                         label()
-                            .text(t("oneclient.onboarding.import.another.edit"))
+                            // Nothing to change on one that was skipped
+                            .text(if self.skipped {
+                                t("oneclient.onboarding.import.another.pick")
+                            } else {
+                                t("oneclient.onboarding.import.another.edit")
+                            })
                             .font_size(text_size(13.))
                             .font_weight(FontWeight::SEMI_BOLD)
                             .color(colors::brand_text()),

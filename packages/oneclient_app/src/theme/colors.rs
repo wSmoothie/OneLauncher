@@ -306,9 +306,18 @@ fn needs_dark_text(background: Rgb) -> bool {
 
 fn text_on(background: Rgb) -> Rgb {
     if needs_dark_text(background) {
-        dark_text_rgb()
-    } else {
-        light_text_rgb()
+        return dark_text_rgb();
+    }
+    // A tinted light text can fall just short on a mid-tone accent: lift it
+    // toward white until labels read at 4.5:1
+    let light = light_text_rgb();
+    let mut step = 0.;
+    loop {
+        let candidate = mix(light, (255, 255, 255), step);
+        if step >= 1. || contrast(candidate, background) >= 4.5 {
+            return candidate;
+        }
+        step += 0.1;
     }
 }
 
@@ -421,6 +430,27 @@ pub fn control_off() -> Color {
         component_bg_pressed()
     } else {
         component_bg()
+    }
+}
+
+/// The edge of an empty checkbox or radio: the only sign it can be ticked,
+/// so it reaches 3:1 on cards and on the page, as non-text controls must
+pub fn control_outline() -> Color {
+    let palette = palette();
+    let grounds = [
+        palette.page.rgb(),
+        palette.component.rgb(),
+        palette.page_elevated.rgb(),
+    ];
+    let from = palette.text_secondary.rgb();
+    let text = palette.text.rgb();
+    let mut step = 0.;
+    loop {
+        let candidate = mix(from, text, step);
+        if step >= 1. || grounds.iter().all(|g| contrast(candidate, *g) >= 3.) {
+            return color(candidate);
+        }
+        step += 0.05;
     }
 }
 

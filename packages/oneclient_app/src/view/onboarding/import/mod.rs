@@ -38,6 +38,7 @@ use crate::i18n::{t, tf};
 use crate::routes::Route;
 use crate::view::onboarding::{StageSlide, use_onboarding_flow, use_step_direction};
 
+pub(crate) use frame::FadedScroll;
 use frame::{BodyFit, crumbs, import_nav, note_line, stage_frame};
 use plan::{ImportKey, ImportPlan, LARGE_TERRAIN_BYTES, Screen, SourcePlan, Stage};
 use source::{Starter, more_page, source_grid};
@@ -89,6 +90,9 @@ impl ImportCtx {
             items: self.items.clone(),
             ready: self.ready,
             folder_error: self.folder_error,
+            search: self.search,
+            menu: self.menu,
+            show_unsupported: self.show_unsupported,
         }
     }
 
@@ -98,35 +102,37 @@ impl ImportCtx {
 
     /// What copying the parts left on takes, once measured
     pub(crate) fn bytes_to_copy(&self, source: &SourcePlan) -> Option<u64> {
-        let sizes = self.sizes.as_ref()?;
-        Some(
-            sizes
-                .findings
-                .iter()
-                .filter(|f| source.parts.contains(f.part) && bring::applicable(f.part, source))
-                .filter_map(|f| f.bytes)
-                .sum(),
-        )
+        Some(bring::copy_bytes(self.sizes.as_ref()?, source))
     }
 }
 
-/// The picked instances of a source, for measuring
+/// The picked instances of a source, for measuring: all of them, and those
+/// that come over as instances of their own (the only ones mods, mod
+/// settings and other files are copied from)
 fn picked_instances(
     plan: &ImportPlan,
     detection: Option<&ExternalDetection>,
-) -> Vec<ExternalInstance> {
+) -> (Vec<ExternalInstance>, Vec<ExternalInstance>) {
     let Some(detection) = detection else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let Some(source) = plan.source(&source_id(detection)) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
-    detection
-        .instances
-        .iter()
-        .filter(|i| source.picks.get(&import_key(i)).is_some_and(|p| p.selected))
-        .cloned()
-        .collect()
+    let picked = |own_only: bool| -> Vec<ExternalInstance> {
+        detection
+            .instances
+            .iter()
+            .filter(|i| {
+                source
+                    .picks
+                    .get(&import_key(i))
+                    .is_some_and(|p| p.selected && (!own_only || p.main.is_none()))
+            })
+            .cloned()
+            .collect()
+    };
+    (picked(false), picked(true))
 }
 
 /// Where the step goes when it is left
@@ -163,17 +169,29 @@ impl Component for OnboardingImport {
             .as_ref()
             .and_then(|id| sources.iter().find(|d| source_id(d) == *id))
             .cloned();
-        let picked = picked_instances(&plan.read(), current.as_ref());
+        let (picked, own) = picked_instances(&plan.read(), current.as_ref());
         let measuring = matches!(screen.stage, Stage::Instances | Stage::Bring);
-        let counts_query = use_import_survey(
-            if measuring {
-                picked.clone()
-            } else {
-                Vec::new()
-            },
-            false,
+        let when = |list: &Vec<ExternalInstance>| {
+            if measuring { list.clone() } else { Vec::new() }
+        };
+        // Mods, mod settings and other files only ever come from the
+        // instances that stay instances, so they are measured on those alone
+        let counts_query = use_import_survey(when(&picked), false);
+        let sizes_query = use_import_survey(when(&picked), true);
+        let own_counts_query = use_import_survey(when(&own), false);
+        let own_sizes_query = use_import_survey(when(&own), true);
+        let eligible = |all: Option<ImportSurvey>, own_survey: Option<ImportSurvey>| {
+            let all = all?;
+            if own.is_empty() {
+                return Some(bring::eligible_survey(&all, None));
+            }
+            Some(bring::eligible_survey(&all, Some(&own_survey?)))
+        };
+        let counts = eligible(
+            import_survey(&counts_query),
+            import_survey(&own_counts_query),
         );
-        let sizes_query = use_import_survey(if measuring { picked } else { Vec::new() }, true);
+        let sizes = eligible(import_survey(&sizes_query), import_survey(&own_sizes_query));
         let all_instances: Vec<ExternalInstance> = current
             .as_ref()
             .map(|d| d.instances.clone())
@@ -185,7 +203,6 @@ impl Component for OnboardingImport {
             .collect();
 
         let ui = use_import_ui();
-        let sizes = import_survey(&sizes_query);
         let ctx = ImportCtx {
             names: sources
                 .iter()
@@ -204,7 +221,7 @@ impl Component for OnboardingImport {
             folder_error: ui.folder_error,
             extra,
             support,
-            counts: import_survey(&counts_query),
+            counts,
             sizes: sizes.clone(),
         };
 
@@ -336,7 +353,7 @@ pub(crate) fn import_screen(
             detection.launcher,
             &source.id,
             stage,
-            source.picked_on,
+            &source.opened_from,
             ctx.plan,
             ctx.direction,
         )
@@ -433,17 +450,22 @@ pub(crate) fn import_screen(
                 dispatch.clone(),
             ),
             Some(reassure()),
-            BodyFit::Scroll,
+            BodyFit::Fill,
             None,
         ),
         _ => (
             t("oneclient.onboarding.import.source.title").to_string(),
-            t("oneclient.onboarding.import.source.subtitle").to_string(),
+            if scanned && ctx.sources.is_empty() {
+                t("oneclient.onboarding.import.source.subtitle.none").to_string()
+            } else {
+                t("oneclient.onboarding.import.source.subtitle").to_string()
+            },
             source_grid(
                 &ctx.sources,
                 ctx.plan,
                 ctx.starter(),
                 highlighted.clone(),
+                scanned,
                 leave.forward.clone(),
             ),
             Some(reassure()),
@@ -474,6 +496,15 @@ pub(crate) fn import_screen(
                 .is_some_and(|s| s.selected_count() == 0) =>
         {
             Some((true, skip()))
+        }
+        // Going on decides what was found and whether the largest map
+        // files come, so it waits for the count (and that one size)
+        Stage::Bring
+            if source_plan
+                .as_ref()
+                .is_some_and(|s| !bring::settled(ctx, s)) =>
+        {
+            Some((false, t("oneclient.common.next").to_string()))
         }
         Stage::Bring
             if source_plan

@@ -6,7 +6,7 @@ use oneclient_core::{ExternalLauncher, ImportSurvey, Part, PartFinding};
 
 use super::ImportCtx;
 use super::card::{check_box, tri_check};
-use super::frame::{FadedScroll, SCROLL_GUTTER};
+use super::frame::{FadedScroll, SCROLL_GUTTER, keyboard_ring};
 use super::plan::{ImportPlan, LARGE_TERRAIN_BYTES, SourcePlan};
 use super::source::GRID_GAP;
 use super::sources::{count_text, size_text};
@@ -68,6 +68,53 @@ pub(crate) fn applicable(part: Part, source: &SourcePlan) -> bool {
     part.fits_main() || own > 0
 }
 
+/// What the picks hold that can really be copied: parts a main version
+/// takes from every pick, mods, mod settings and other files only from the
+/// picks that stay instances of their own (`own`; `None` when there are
+/// none). A main-bound instance's 400 mods are never counted or sized
+pub(crate) fn eligible_survey(all: &ImportSurvey, own: Option<&ImportSurvey>) -> ImportSurvey {
+    let mut findings: Vec<PartFinding> = all
+        .findings
+        .iter()
+        .filter(|f| f.part.fits_main())
+        .cloned()
+        .collect();
+    if let Some(own) = own {
+        findings.extend(own.findings.iter().filter(|f| !f.part.fits_main()).cloned());
+    }
+    findings.sort_by_key(|f| Part::ALL.iter().position(|p| *p == f.part));
+    let measured = all.total_bytes.is_some() && own.is_none_or(|own| own.total_bytes.is_some());
+    let total_bytes = measured.then(|| findings.iter().filter_map(|f| f.bytes).sum());
+    ImportSurvey {
+        findings,
+        total_bytes,
+    }
+}
+
+/// The bytes the parts left on would copy
+pub(crate) fn copy_bytes(sizes: &ImportSurvey, source: &SourcePlan) -> u64 {
+    sizes
+        .findings
+        .iter()
+        .filter(|f| source.parts.contains(f.part) && applicable(f.part, source))
+        .filter_map(|f| f.bytes)
+        .sum()
+}
+
+/// Whether going on would carry what the screen really found: the count is
+/// in, and distant terrain, which is left out by default only when large,
+/// has been sized (or the player decided themselves)
+pub(crate) fn settled(ctx: &ImportCtx, source: &SourcePlan) -> bool {
+    let Some(counts) = ctx.counts.as_ref() else {
+        return false;
+    };
+    let terrain_pending = counts.get(Part::FarTerrain).is_some()
+        && applicable(Part::FarTerrain, source)
+        && !source.parts_touched
+        && ctx.sizes.is_none();
+    !terrain_pending
+}
+
 /// The parts found that apply, in screen order
 pub(crate) fn shown_parts(survey: &ImportSurvey, source: &SourcePlan) -> Vec<Part> {
     survey
@@ -76,7 +123,8 @@ pub(crate) fn shown_parts(survey: &ImportSurvey, source: &SourcePlan) -> Vec<Par
         .collect()
 }
 
-fn count_line(finding: &PartFinding, source: &SourcePlan, settings_layouts: usize) -> String {
+/// `(chosen, all)` of the client's HUD layouts
+fn count_line(finding: &PartFinding, source: &SourcePlan, layouts: (usize, usize)) -> String {
     let n = finding.count;
     let mains = source.selected().filter(|(_, p)| p.main.is_some()).count();
     let own = source.selected_count() - mains;
@@ -158,8 +206,12 @@ fn count_line(finding: &PartFinding, source: &SourcePlan, settings_layouts: usiz
             "oneclient.onboarding.import.bring.for_instances.one",
             "oneclient.onboarding.import.bring.for_instances.other",
         ),
+        Part::ClientSettings if layouts.0 < layouts.1 => tf(
+            "oneclient.onboarding.import.bring.layouts.some",
+            &[&layouts.0, &layouts.1],
+        ),
         Part::ClientSettings => count_text(
-            settings_layouts.max(1),
+            layouts.1.max(1),
             "oneclient.onboarding.import.bring.layouts.one",
             "oneclient.onboarding.import.bring.layouts.other",
         ),
@@ -268,34 +320,12 @@ pub(crate) fn bring_body(
     let everything_parts = shown.clone();
     let total = ctx.bytes_to_copy(source);
     let master = master_text(ctx, source, &shown, &on, total);
-    let everything = rect()
-        .horizontal()
-        .width(Size::fill())
-        .height(Size::px(if dense { 46. } else { 54. }))
-        .content(Content::Flex)
-        .cross_align(Alignment::Center)
-        .spacing(12.)
-        .padding(Gaps::new_symmetric(0., 16.))
-        .corner_radius(rounded(12.))
-        .background(if all {
-            colors::brand().with_a(36)
-        } else {
-            colors::component_bg()
-        })
-        .border(
-            border_all_color(
-                1.5,
-                if some {
-                    colors::brand()
-                } else {
-                    colors::component_border()
-                },
-            )
-            .alignment(BorderAlignment::Inner),
-        )
-        .a11y_role(AccessibilityRole::CheckBox)
-        .cursor(CursorIcon::Pointer)
-        .on_press(move |_| {
+    let everything = MasterRow {
+        all,
+        some,
+        text: master,
+        dense,
+        on_press: EventHandler::new(move |()| {
             let mut plan = plan.write();
             if let Some(source) = plan.source_mut(&id) {
                 for part in &everything_parts {
@@ -303,28 +333,8 @@ pub(crate) fn bring_body(
                 }
                 source.parts_touched = true;
             }
-        })
-        .child(tri_check(all, some))
-        .child(
-            label()
-                .text(t("oneclient.onboarding.import.bring.everything"))
-                .font_size(text_size(14.5))
-                .font_weight(FontWeight::SEMI_BOLD)
-                .max_lines(1)
-                .color(colors::fg_primary()),
-        )
-        .child(
-            label()
-                .text(master)
-                .font_size(text_size(12.5))
-                .max_lines(1)
-                .text_overflow(TextOverflow::Ellipsis)
-                .width(Size::flex(1.))
-                .min_width(Size::px(72.))
-                .text_align(TextAlign::End)
-                .color(colors::fg_secondary_readable()),
-        );
-
+        }),
+    };
     let warning = copies_nothing_now(ctx, source).then(|| {
         warning_line(tf(
             "oneclient.onboarding.import.bring.nothing_copied",
@@ -334,10 +344,31 @@ pub(crate) fn bring_body(
 
     let disk = total.map(|bytes| DiskWarning { bytes }.into_element());
 
+    let layouts_chosen = source
+        .settings_profiles
+        .as_ref()
+        .map_or(settings_layouts.len(), |c| {
+            c.len().min(settings_layouts.len())
+        });
+    let layouts = (shown.contains(&Part::ClientSettings)
+        && source.parts.contains(Part::ClientSettings)
+        && settings_layouts.len() > 1)
+        .then(|| {
+            LayoutPicker {
+                source: source.id.clone(),
+                launcher: source.launcher,
+                names: settings_layouts.clone(),
+                chosen: source.settings_profiles.clone(),
+                plan: ctx.plan,
+            }
+            .into_element()
+        });
+    let mut layouts = layouts;
+
     let per_row = if onboarding_compact() { 2 } else { 3 };
-    let rows: Vec<Element> = shown
-        .chunks(per_row)
-        .map(|chunk| {
+    let mut rows: Vec<Element> = Vec::new();
+    for chunk in shown.chunks(per_row) {
+        let row = {
             let mut line = rect()
                 .horizontal()
                 .width(Size::fill())
@@ -356,7 +387,7 @@ pub(crate) fn bring_body(
                     *part == Part::FarTerrain && bytes.is_some_and(|b| b > LARGE_TERRAIN_BYTES);
                 let meta = finding
                     .as_ref()
-                    .map(|f| count_line(f, source, settings_layouts.len()))
+                    .map(|f| count_line(f, source, (layouts_chosen, settings_layouts.len())))
                     .unwrap_or_default();
                 let names = finding.map(|f| f.names).unwrap_or_default();
                 line = line.child(rect().width(Size::flex(1.)).height(Size::fill()).child(
@@ -381,22 +412,15 @@ pub(crate) fn bring_body(
                 line = line.child(rect().width(Size::flex(1.)));
             }
             line.into_element()
-        })
-        .collect();
-
-    let layouts = (shown.contains(&Part::ClientSettings)
-        && source.parts.contains(Part::ClientSettings)
-        && settings_layouts.len() > 1)
-        .then(|| {
-            LayoutPicker {
-                source: source.id.clone(),
-                launcher: source.launcher,
-                names: settings_layouts.clone(),
-                chosen: source.settings_profiles.clone(),
-                plan: ctx.plan,
-            }
-            .into_element()
-        });
+        };
+        rows.push(row);
+        // The layouts are picked right under their tile
+        if chunk.contains(&Part::ClientSettings)
+            && let Some(picker) = layouts.take()
+        {
+            rows.push(picker);
+        }
+    }
 
     // The master row stays put while the parts scroll under it
     rect()
@@ -426,7 +450,6 @@ pub(crate) fn bring_body(
                         .spacing(GRID_GAP)
                         .padding(Gaps::new(0., SCROLL_GUTTER, 12., 0.))
                         .children(rows)
-                        .maybe_child(layouts)
                         .maybe_child(no_hud_slot(source))
                         .into_element(),
                 }),
@@ -435,6 +458,76 @@ pub(crate) fn bring_body(
 }
 
 const MEGABYTE: u64 = 1024 * 1024;
+
+/// "Everything we found": one switch for every part, with how much and
+/// what is not coming. Stays put while the parts scroll under it
+#[derive(PartialEq)]
+struct MasterRow {
+    all: bool,
+    some: bool,
+    text: String,
+    dense: bool,
+    on_press: EventHandler<()>,
+}
+
+impl Component for MasterRow {
+    fn render(&self) -> impl IntoElement {
+        let a11y_id = use_a11y();
+        let focus = use_focus(a11y_id);
+        let on_press = self.on_press.clone();
+        rect()
+            .horizontal()
+            .width(Size::fill())
+            .height(Size::px(if self.dense { 46. } else { 54. }))
+            .content(Content::Flex)
+            .cross_align(Alignment::Center)
+            .spacing(12.)
+            .padding(Gaps::new_symmetric(0., 16.))
+            .corner_radius(rounded(12.))
+            .background(if self.all {
+                colors::brand().with_a(36)
+            } else {
+                colors::component_bg()
+            })
+            .border(
+                border_all_color(
+                    1.5,
+                    if self.some {
+                        colors::brand()
+                    } else {
+                        colors::component_border()
+                    },
+                )
+                .alignment(BorderAlignment::Inner),
+            )
+            .border(keyboard_ring(focus()))
+            .a11y_id(a11y_id)
+            .a11y_focusable(true)
+            .a11y_role(AccessibilityRole::CheckBox)
+            .cursor(CursorIcon::Pointer)
+            .on_press(move |_| on_press.call(()))
+            .child(tri_check(self.all, self.some))
+            .child(
+                label()
+                    .text(t("oneclient.onboarding.import.bring.everything"))
+                    .font_size(text_size(14.5))
+                    .font_weight(FontWeight::SEMI_BOLD)
+                    .max_lines(1)
+                    .color(colors::fg_primary()),
+            )
+            .child(
+                label()
+                    .text(self.text.clone())
+                    .font_size(text_size(12.5))
+                    .max_lines(1)
+                    .text_overflow(TextOverflow::Ellipsis)
+                    .width(Size::flex(1.))
+                    .min_width(Size::px(72.))
+                    .text_align(TextAlign::End)
+                    .color(colors::fg_secondary_readable()),
+            )
+    }
+}
 
 /// A yellow line under the master row when what is left on would not fit
 /// on the drive OneClient keeps its instances on
@@ -577,6 +670,8 @@ struct LayoutChip {
 impl Component for LayoutChip {
     fn render(&self) -> impl IntoElement {
         let mut hovering = use_state(|| false);
+        let a11y_id = use_a11y();
+        let focus = use_focus(a11y_id);
         let on_press = self.on_press.clone();
         rect()
             .horizontal()
@@ -600,6 +695,9 @@ impl Component for LayoutChip {
                 )
                 .alignment(BorderAlignment::Inner),
             )
+            .border(keyboard_ring(focus()))
+            .a11y_id(a11y_id)
+            .a11y_focusable(true)
             .a11y_role(AccessibilityRole::CheckBox)
             .cursor(CursorIcon::Pointer)
             .on_pointer_enter(move |_| hovering.set(true))
@@ -682,6 +780,8 @@ struct PartTile {
 impl Component for PartTile {
     fn render(&self) -> impl IntoElement {
         let mut hovering = use_state(|| false);
+        let a11y_id = use_a11y();
+        let focus = use_focus(a11y_id);
         let tip = (!self.names.is_empty()).then(|| self.names.join(", ").into_boxed_str());
         let tooltip = use_tooltip_anchor(tip, TooltipPlacement::Top);
         let hovered = *hovering.read();
@@ -722,6 +822,9 @@ impl Component for PartTile {
             .corner_radius(rounded(12.))
             .background(bg)
             .border(border_all_color(1., border).alignment(BorderAlignment::Inner))
+            .border(keyboard_ring(focus()))
+            .a11y_id(a11y_id)
+            .a11y_focusable(true)
             .a11y_role(AccessibilityRole::CheckBox)
             .cursor(CursorIcon::Pointer)
             .on_pointer_enter(move |_| hovering.set(true))
@@ -808,4 +911,93 @@ pub(crate) fn bring_note(source: &SourcePlan) -> String {
         note.push_str(&tf("oneclient.onboarding.import.bring.mods_stay", &[&name]));
     }
     note
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use oneclient_core::PartSet;
+
+    use super::*;
+    use crate::view::onboarding::import::plan::{InstancePick, Screen, Stage};
+
+    const MB: u64 = 1024 * 1024;
+
+    fn finding(part: Part, count: usize, mb: u64) -> PartFinding {
+        PartFinding {
+            part,
+            count,
+            counted: true,
+            bytes: Some(mb * MB),
+            instances: 1,
+            names: Vec::new(),
+        }
+    }
+
+    fn survey(findings: Vec<PartFinding>) -> ImportSurvey {
+        let total = findings.iter().filter_map(|f| f.bytes).sum();
+        ImportSurvey {
+            findings,
+            total_bytes: Some(total),
+        }
+    }
+
+    /// `mains` picks going into OneClient's versions, `own` as instances
+    fn source(mains: usize, own: usize) -> SourcePlan {
+        let mut picks = HashMap::new();
+        for i in 0..mains + own {
+            picks.insert(
+                format!("k{i}"),
+                InstancePick {
+                    selected: true,
+                    main: (i < mains).then_some(i as i64 + 1),
+                    features: false,
+                },
+            );
+        }
+        SourcePlan {
+            id: "prism|x".into(),
+            launcher: ExternalLauncher::Prism,
+            picks,
+            parts: PartSet::all(),
+            parts_touched: false,
+            settings_profiles: None,
+            done: false,
+            picked_on: Stage::Source,
+            opened_from: Screen::new(Stage::Source, None),
+            found: None,
+        }
+    }
+
+    #[test]
+    fn a_main_versions_mods_are_never_counted_or_sized() {
+        // Every pick: the main-bound one has 400 mods, the new one 12
+        let all = survey(vec![
+            finding(Part::Worlds, 9, 100),
+            finding(Part::Mods, 412, 500),
+            finding(Part::Other, 3, 10),
+        ]);
+        let own = survey(vec![
+            finding(Part::Worlds, 2, 40),
+            finding(Part::Mods, 12, 50),
+        ]);
+
+        let mixed = eligible_survey(&all, Some(&own));
+        assert_eq!(mixed.get(Part::Mods).map(|f| f.count), Some(12));
+        assert_eq!(mixed.get(Part::Worlds).map(|f| f.count), Some(9));
+        assert!(mixed.get(Part::Other).is_none(), "only the main one had it");
+        assert_eq!(copy_bytes(&mixed, &source(1, 1)), 150 * MB);
+        assert_eq!(mixed.total_bytes, Some(150 * MB));
+
+        // Only main versions: no mods at all
+        let mains = eligible_survey(&all, None);
+        assert!(mains.get(Part::Mods).is_none());
+        assert_eq!(copy_bytes(&mains, &source(2, 0)), 100 * MB);
+
+        // Not measured yet on one side: no total to show
+        let mut pending = own.clone();
+        pending.total_bytes = None;
+        assert_eq!(eligible_survey(&all, Some(&pending)).total_bytes, None);
+    }
 }

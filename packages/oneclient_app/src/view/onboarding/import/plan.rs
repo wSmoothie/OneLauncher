@@ -87,8 +87,11 @@ pub(crate) struct SourcePlan {
     pub(crate) settings_profiles: Option<Vec<String>>,
     /// Walked to the end (or skipped with nothing picked)
     pub(crate) done: bool,
-    /// The page it was picked on, where its first crumb leads
+    /// The page it was picked on
     pub(crate) picked_on: Stage,
+    /// The exact screen its first crumb leads back to: where it was picked,
+    /// or the "Any other launchers?" screen it was last opened from
+    pub(crate) opened_from: Screen,
     /// What "What should come along?" found and offered, once it was left;
     /// `None` until then, when every part counts
     pub(crate) found: Option<PartSet>,
@@ -165,6 +168,26 @@ impl ImportPlan {
         true
     }
 
+    /// Back to exactly `screen`, when it is still behind the current one;
+    /// otherwise to the latest screen of its stage
+    pub(crate) fn back_to_screen(&mut self, screen: &Screen) {
+        let behind = self.history.len().saturating_sub(1);
+        match self.history[..behind].iter().rposition(|s| s == screen) {
+            Some(at) => self.history.truncate(at + 1),
+            None => self.back_to(screen.stage, screen.source.as_deref()),
+        }
+    }
+
+    /// Opens `source` again from the current screen ("Edit" on the screen
+    /// listing what is coming): its first crumb then leads back here
+    pub(crate) fn reopen(&mut self, source: &str) {
+        let here = self.screen();
+        if let Some(plan) = self.source_mut(source) {
+            plan.opened_from = here;
+        }
+        self.go(Screen::new(Stage::Instances, Some(source.to_string())));
+    }
+
     /// Back to the latest screen of `stage` (for `Instances` and `Bring`,
     /// of `source`); nothing happens when it was never shown
     pub(crate) fn back_to(&mut self, stage: Stage, source: Option<&str>) {
@@ -212,10 +235,15 @@ impl ImportPlan {
         now: i64,
     ) -> SourceId {
         let id = source_id(detection);
-        if self.source(&id).is_none() {
-            let claimed: HashSet<i64> = self.claims(None).into_keys().collect();
-            let plan = default_source_plan(detection, items, &claimed, picked_on, now);
-            self.sources.push(plan);
+        let here = self.screen();
+        match self.source_mut(&id) {
+            Some(plan) => plan.opened_from = here,
+            None => {
+                let claimed: HashSet<i64> = self.claims(None).into_keys().collect();
+                let mut plan = default_source_plan(detection, items, &claimed, picked_on, now);
+                plan.opened_from = here;
+                self.sources.push(plan);
+            }
         }
         id
     }
@@ -452,6 +480,7 @@ pub(crate) fn default_source_plan(
         settings_profiles: None,
         done: false,
         picked_on,
+        opened_from: Screen::new(picked_on, None),
         found: None,
     }
 }
@@ -471,6 +500,8 @@ pub(crate) fn features_possible(support: Option<&FeatureSupport>) -> bool {
 /// One import the summary hands to the background importer
 #[derive(Debug, Clone)]
 pub(crate) struct PlannedImport<'a> {
+    /// The install it comes from
+    pub(crate) source: SourceId,
     pub(crate) instance: &'a ExternalInstance,
     pub(crate) into: Option<&'a ClusterBundles>,
     pub(crate) parts: PartSet,
@@ -514,6 +545,7 @@ pub(crate) fn planned_imports<'a>(
                 (into.is_none() && pick.features && features_possible(support(instance).as_ref()))
                     .then_some(BundleSelection::Defaults);
             planned.push(PlannedImport {
+                source: source.id.clone(),
                 instance,
                 into,
                 parts,
@@ -548,10 +580,10 @@ pub(crate) fn planned_imports<'a>(
 
 /// What the player left behind, per source that left anything, for the
 /// summary: only parts that were found and offered
-pub(crate) fn left_out_by_source(plan: &ImportPlan) -> Vec<(ExternalLauncher, Vec<Part>)> {
+pub(crate) fn left_out_by_source(plan: &ImportPlan) -> Vec<(SourceId, Vec<Part>)> {
     plan.finished()
         .filter(|s| s.selected_count() > 0 && !s.copies_nothing())
-        .map(|s| (s.launcher, s.left_out()))
+        .map(|s| (s.id.clone(), s.left_out()))
         .filter(|(_, parts)| !parts.is_empty())
         .collect()
 }
@@ -841,6 +873,47 @@ mod tests {
     }
 
     #[test]
+    fn a_sources_first_crumb_leads_to_the_exact_screen_it_was_opened_from() {
+        let mut plan = ImportPlan::default();
+        let l = lunar();
+        let p = prism();
+        let lid = plan.open_source(&l, &items(), Stage::Source, NOW);
+        plan.choose_first(Some(lid.clone()));
+        plan.go(Screen::new(Stage::Instances, Some(lid.clone())));
+        plan.go(Screen::new(Stage::Bring, Some(lid.clone())));
+        plan.go(Screen::new(Stage::Another, Some(lid.clone())));
+        // Prism, added from Lunar's "Any other launchers?"
+        let pid = plan.open_source(&p, &items(), Stage::Another, NOW);
+        let from = Screen::new(Stage::Another, Some(lid.clone()));
+        assert_eq!(plan.source(&pid).unwrap().opened_from, from);
+        plan.go(Screen::new(Stage::Instances, Some(pid.clone())));
+        plan.go(Screen::new(Stage::Bring, Some(pid.clone())));
+        plan.go(Screen::new(Stage::Another, Some(pid.clone())));
+
+        // On Prism's own "Any other launchers?", its crumb is not a no-op
+        plan.back_to_screen(&from);
+        assert_eq!(plan.screen(), from);
+
+        // Edit Lunar from there: its crumb leads back to that screen, not
+        // to the first page
+        plan.go(Screen::new(Stage::Instances, Some(pid.clone())));
+        plan.go(Screen::new(Stage::Another, Some(pid.clone())));
+        let edit_from = plan.screen();
+        plan.reopen(&lid);
+        assert_eq!(
+            plan.screen(),
+            Screen::new(Stage::Instances, Some(lid.clone()))
+        );
+        assert_eq!(plan.source(&lid).unwrap().opened_from, edit_from);
+        plan.back_to_screen(&edit_from);
+        assert_eq!(plan.screen(), edit_from);
+        // Back still undoes one screen at a time
+        plan.reopen(&lid);
+        assert!(plan.back());
+        assert_eq!(plan.screen(), edit_from);
+    }
+
+    #[test]
     fn changing_the_first_answer_forgets_unfinished_sources_only() {
         let mut plan = ImportPlan::default();
         let l = plan.open_source(&lunar(), &items(), Stage::Source, NOW);
@@ -915,7 +988,7 @@ mod tests {
 
         assert_eq!(
             left_out_by_source(&plan),
-            vec![(ExternalLauncher::Lunar, vec![Part::Screenshots])]
+            vec![(lid.clone(), vec![Part::Screenshots])]
         );
 
         // Starting fresh imports nothing, whatever was looked at before
@@ -978,10 +1051,7 @@ mod tests {
         );
         assert_eq!(
             left_out_by_source(&plan),
-            vec![(
-                ExternalLauncher::Lunar,
-                vec![Part::Servers, Part::Screenshots]
-            )]
+            vec![(id.clone(), vec![Part::Servers, Part::Screenshots])]
         );
     }
 }
