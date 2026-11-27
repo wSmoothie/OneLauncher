@@ -210,27 +210,35 @@ pub(crate) fn count_text(n: usize, one: &'static str, many: &'static str) -> Str
 pub(crate) fn loader_text(instance: &ExternalInstance) -> String {
     // Lunar runs Badlion and plain vanilla profiles too
     let client = instance.hints.badge.unwrap_or(instance.launcher);
+    if is_client_build(instance) {
+        return client.display_name().to_string();
+    }
     match instance.loader {
-        GameLoader::Vanilla
-            if instance.hints.client_profile
-                && client.kind() == oneclient_core::SourceKind::Client =>
-        {
-            client.display_name().to_string()
-        }
         GameLoader::Vanilla => t("oneclient.onboarding.import.vanilla").to_string(),
         loader => loader.to_string(),
     }
 }
 
-/// The short chip on a card's picture
-pub(crate) fn loader_chip(instance: &ExternalInstance) -> String {
-    if instance.linked_pack.is_some() || instance.hints.not_installed {
-        return t("oneclient.onboarding.import.modpack").to_string();
+/// One of a client's own builds (Lunar 1.8.9, a Lunar-run Badlion), whose
+/// loader is the client's business rather than the player's
+pub(crate) fn is_client_build(instance: &ExternalInstance) -> bool {
+    let client = instance.hints.badge.unwrap_or(instance.launcher);
+    instance.hints.client_profile && client.kind() == oneclient_core::SourceKind::Client
+}
+
+/// The short chip on a card's picture; a client's own builds have none,
+/// their meta line names the client
+pub(crate) fn loader_chip(instance: &ExternalInstance) -> Option<String> {
+    if is_client_build(instance) {
+        return None;
     }
-    match instance.loader {
+    if instance.linked_pack.is_some() || instance.hints.not_installed {
+        return Some(t("oneclient.onboarding.import.modpack").to_string());
+    }
+    Some(match instance.loader {
         GameLoader::Vanilla => t("oneclient.onboarding.import.vanilla").to_string(),
         loader => loader.to_string(),
-    }
+    })
 }
 
 /// `1.21.4 · 84 mods · 2 worlds`

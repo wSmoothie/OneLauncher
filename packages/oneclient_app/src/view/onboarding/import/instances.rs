@@ -17,17 +17,16 @@ use crate::view::onboarding::onboarding_dense;
 /// Past this many, a search box helps find one
 const SEARCH_FROM: usize = 12;
 
-/// Four across on wide windows, three on most, two on narrow ones
+/// Three across in the step's column, two on narrow windows, so a card's
+/// footer keeps room for both its controls
 fn per_row() -> usize {
     let width = Platform::get().current_window().root_size.read().width;
-    if width >= 1300. {
-        4
-    } else if width >= 1000. {
-        3
-    } else {
-        2
-    }
+    if width >= 1000. { 3 } else { 2 }
 }
+
+/// A launcher's own groups only help once there are enough instances to
+/// sort; a handful reads better as one grid
+const GROUP_FROM: usize = 9;
 
 /// The groups the grid is split into: a client's own versions apart from
 /// its modpacks; a launcher's own groups when it has several
@@ -69,7 +68,7 @@ fn groups<'a>(
             names.push(group.clone());
         }
     }
-    if names.len() < 2 {
+    if names.len() < 2 || shown.len() < GROUP_FROM {
         return vec![(None, shown.to_vec())];
     }
     let mut out: Vec<(Option<String>, Vec<&ExternalInstance>)> = names

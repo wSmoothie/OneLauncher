@@ -223,12 +223,16 @@ fn import_rows(planned: &[PlannedImport<'_>], plan: &ImportPlan) -> Vec<(String,
             ));
         }
     }
-    let mut launchers: Vec<oneclient_core::ExternalLauncher> = Vec::new();
-    for job in planned.iter().filter(|j| j.into.is_none()) {
-        if !launchers.contains(&job.instance.launcher) {
-            launchers.push(job.instance.launcher);
-        }
-    }
+    // In the order the player brought the sources over
+    let launchers: Vec<oneclient_core::ExternalLauncher> = plan
+        .finished()
+        .map(|source| source.launcher)
+        .filter(|launcher| {
+            planned
+                .iter()
+                .any(|j| j.into.is_none() && j.instance.launcher == *launcher)
+        })
+        .collect();
     for launcher in launchers {
         let own: Vec<&PlannedImport<'_>> = planned
             .iter()

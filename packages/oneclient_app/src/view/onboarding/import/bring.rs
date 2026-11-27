@@ -263,7 +263,11 @@ pub(crate) fn bring_body(
                 .spacing(GRID_GAP);
             for part in chunk {
                 let finding = survey.get(*part).cloned();
-                let bytes = sizes.and_then(|s| s.get(*part)).and_then(|f| f.bytes);
+                // The HUD handoff is a few small files; its size says nothing
+                let bytes = sizes
+                    .and_then(|s| s.get(*part))
+                    .and_then(|f| f.bytes)
+                    .filter(|_| *part != Part::ClientSettings);
                 let large =
                     *part == Part::FarTerrain && bytes.is_some_and(|b| b > LARGE_TERRAIN_BYTES);
                 let meta = finding
@@ -281,7 +285,7 @@ pub(crate) fn bring_body(
                             meta
                         },
                         size: bytes.map(size_text),
-                        measuring: sizes.is_none(),
+                        measuring: sizes.is_none() && *part != Part::ClientSettings,
                         on: source.parts.contains(*part),
                         names,
                         source: source.id.clone(),

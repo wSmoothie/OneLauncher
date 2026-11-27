@@ -199,7 +199,7 @@ impl InstanceCard {
                     .child(check_box(selected))
                     .into_element()
             }))
-            .child(
+            .maybe_child(loader_chip(instance).map(|chip| {
                 rect()
                     .position(Position::new_absolute().right(10.).top(10.))
                     .layer(Layer::Relative(2))
@@ -208,12 +208,13 @@ impl InstanceCard {
                     .background(colors::page().with_a(180))
                     .child(
                         label()
-                            .text(loader_chip(instance))
+                            .text(chip)
                             .font_size(text_size(11.))
                             .font_weight(FontWeight::MEDIUM)
                             .color(colors::fg_primary()),
-                    ),
-            )
+                    )
+                    .into_element()
+            }))
             .into_element()
     }
 
@@ -700,7 +701,7 @@ impl Destination {
             .child(
                 rect()
                     .layer(Layer::Overlay)
-                    .width(Size::px(260.))
+                    .width(Size::px(310.))
                     .margin(Gaps::new(4., 0., 0., 0.))
                     .padding(Gaps::new_all(4.))
                     .corner_radius(rounded(10.))

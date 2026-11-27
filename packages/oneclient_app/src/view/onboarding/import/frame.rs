@@ -130,6 +130,7 @@ pub(crate) fn note_line(icon: IconType, text: String, accent: Option<Color>) -> 
     rect()
         .horizontal()
         .width(Size::fill())
+        .content(Content::Flex)
         .cross_align(Alignment::Center)
         .spacing(8.)
         .child(
@@ -141,7 +142,6 @@ pub(crate) fn note_line(icon: IconType, text: String, accent: Option<Color>) -> 
             label()
                 .text(text)
                 .font_size(text_size(12.5))
-                .max_lines(2)
                 .width(Size::flex(1.))
                 .color(colors::fg_secondary()),
         )

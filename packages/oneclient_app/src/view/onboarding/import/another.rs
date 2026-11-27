@@ -72,11 +72,14 @@ pub(crate) fn another_body(ctx: &ImportCtx, dispatch: Actions) -> Element {
 
     let rows: Vec<Element> = done
         .iter()
-        .map(|source| {
+        .enumerate()
+        .map(|(i, source)| {
             let mut plan = ctx.plan;
             let mut direction = ctx.direction;
             let id = source.id.clone();
             DoneRow {
+                first: i == 0,
+                skipped: source.selected_count() == 0,
                 launcher: source.launcher,
                 summary: summary(source),
                 on_edit: EventHandler::new(move |()| {
@@ -158,12 +161,16 @@ pub(crate) fn another_body(ctx: &ImportCtx, dispatch: Actions) -> Element {
                 .color(colors::fg_primary())
                 .margin(Gaps::new(8., 0., 0., 2.)),
         )
-        .children(card_rows(cards, None))
+        .children(card_rows(cards, true))
         .into_element()
 }
 
 #[derive(PartialEq)]
 struct DoneRow {
+    /// Rows after the first are ruled off from the one above
+    first: bool,
+    /// Gone through with nothing picked
+    skipped: bool,
     launcher: oneclient_core::ExternalLauncher,
     summary: String,
     on_edit: EventHandler<()>,
@@ -174,11 +181,24 @@ impl Component for DoneRow {
         let mut hovering = use_state(|| false);
         let on_edit = self.on_edit.clone();
         let dense = onboarding_dense();
-        rect()
+        let mut row = rect()
             .horizontal()
             .width(Size::fill())
-            .height(Size::px(if dense { 52. } else { 60. }))
-            .content(Content::Flex)
+            .height(Size::px(if dense { 52. } else { 60. }));
+        if !self.first {
+            row = row.border(
+                Border::new()
+                    .fill(colors::component_border())
+                    .width(BorderWidth {
+                        top: 1.,
+                        right: 0.,
+                        bottom: 0.,
+                        left: 0.,
+                    })
+                    .alignment(BorderAlignment::Inner),
+            );
+        }
+        row.content(Content::Flex)
             .cross_align(Alignment::Center)
             .spacing(12.)
             .padding(Gaps::new_symmetric(0., 16.))
@@ -188,11 +208,23 @@ impl Component for DoneRow {
                     .width(Size::px(20.))
                     .height(Size::px(20.))
                     .corner_radius(rounded(999.))
-                    .background(colors::brand())
+                    .background(if self.skipped {
+                        colors::component_bg_hover()
+                    } else {
+                        colors::brand()
+                    })
                     .child(
-                        crate::components::Icon::new(IconType::Check)
-                            .size(12.)
-                            .color(colors::on_brand()),
+                        crate::components::Icon::new(if self.skipped {
+                            IconType::Minus
+                        } else {
+                            IconType::Check
+                        })
+                        .size(12.)
+                        .color(if self.skipped {
+                            colors::fg_secondary()
+                        } else {
+                            colors::on_brand()
+                        }),
                     ),
             )
             .child(logo_tile(launcher_logo(self.launcher, 22.), 34.))

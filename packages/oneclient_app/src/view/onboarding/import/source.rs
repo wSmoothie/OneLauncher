@@ -71,15 +71,20 @@ fn card_height() -> f32 {
     if onboarding_dense() { 76. } else { 152. }
 }
 
-/// Cards in rows; a shorter last row sits in the middle
-pub(crate) fn card_rows(cards: Vec<Element>, height: Option<f32>) -> Vec<Element> {
-    let height = height.unwrap_or_else(card_height);
+/// Cards in rows; a shorter last row sits in the middle unless `left`
+pub(crate) fn card_rows(cards: Vec<Element>, left: bool) -> Vec<Element> {
+    let height = card_height();
     let per_row = columns();
     let mut rows: Vec<Element> = Vec::new();
     let mut cards = cards.into_iter().peekable();
     while cards.peek().is_some() {
         let row: Vec<Element> = cards.by_ref().take(per_row).collect();
-        let gap = (per_row - row.len()) as f32 / 2.;
+        let short = (per_row - row.len()) as f32;
+        let (gap, tail) = if left {
+            (0., short)
+        } else {
+            (short / 2., short / 2.)
+        };
         let mut line = rect()
             .horizontal()
             .width(Size::fill())
@@ -97,8 +102,8 @@ pub(crate) fn card_rows(cards: Vec<Element>, height: Option<f32>) -> Vec<Element
                     .child(card),
             );
         }
-        if gap > 0. {
-            line = line.child(rect().width(Size::flex(gap)));
+        if tail > 0. {
+            line = line.child(rect().width(Size::flex(tail)));
         }
         rows.push(line.into_element());
     }
@@ -192,7 +197,7 @@ pub(crate) fn source_grid(
         .vertical()
         .width(Size::fill())
         .spacing(GRID_GAP)
-        .children(card_rows(cards, None))
+        .children(card_rows(cards, false))
         .child(FreshChoice {
             active: first.is_none(),
             on_press: (move |()| fresh_plan.write().choose_first(None)).into(),
@@ -241,7 +246,7 @@ pub(crate) fn more_page(
         .vertical()
         .width(Size::fill())
         .spacing(GRID_GAP)
-        .children(card_rows(cards, None))
+        .children(card_rows(cards, false))
         .maybe_child(supported_section(sources, pick_folder).map(|section| {
             rect()
                 .width(Size::fill())
