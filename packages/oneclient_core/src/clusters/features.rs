@@ -120,7 +120,7 @@ pub async fn cluster_support(
         return Ok(FeatureSupport::BuiltIn);
     }
     let has_mods = cluster.mc_loader == GameLoader::Vanilla
-        && has_mods(&state.services.content(), &cluster).await?;
+        && has_mods(&state.services.content(), &cluster, &HashSet::new()).await?;
     Ok(support_for(state, &cluster.mc_version, cluster.mc_loader, has_mods).await)
 }
 
@@ -178,8 +178,8 @@ pub async fn enable_with_progress(
     }
 
     let cluster = state.clusters.get(cluster_id).await?;
-    let contains_mods =
-        cluster.mc_loader == GameLoader::Vanilla && has_mods(&ctx, &cluster).await?;
+    let contains_mods = cluster.mc_loader == GameLoader::Vanilla
+        && has_mods(&ctx, &cluster, &HashSet::new()).await?;
     let (support, archives) =
         available_archives(state, &cluster.mc_version, cluster.mc_loader, contains_mods).await?;
     let loader = match support {
@@ -257,6 +257,70 @@ pub async fn enable_with_progress(
     Ok(())
 }
 
+/// What turning the features off does to the instance's loader, when
+/// turning them on switched it
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoaderAfterDisable {
+    /// It goes back to this loader
+    Back(GameLoader),
+    /// It stays on this one: the player has added mods of their own since
+    Stays(GameLoader),
+}
+
+/// Says ahead of time what [`disable`] will do to the loader, by the same
+/// rule it uses: back to what it was, unless mods other than OneClient's
+/// own are in the instance. `None` when turning them on switched nothing
+pub async fn loader_after_disable(
+    state: &LauncherState,
+    cluster_id: ClusterId,
+) -> LauncherResult<Option<LoaderAfterDisable>> {
+    let cluster = state.clusters.get(cluster_id).await?;
+    let Some(previous) = feature_dao::get(&state.services.db, cluster_id).await? else {
+        return Ok(None);
+    };
+    if previous.loader_set != Some(cluster.mc_loader as i64) {
+        return Ok(None);
+    }
+    let Some(loader) = previous
+        .loader_before
+        .and_then(|loader| GameLoader::from_repr(loader as u8))
+    else {
+        return Ok(None);
+    };
+    let ctx = state.services.content();
+    let ours = feature_owned_hashes(&ctx, cluster_id).await?;
+    Ok(Some(if has_mods(&ctx, &cluster, &ours).await? {
+        LoaderAfterDisable::Stays(cluster.mc_loader)
+    } else {
+        LoaderAfterDisable::Back(loader)
+    }))
+}
+
+/// The artifacts OneClient's features brought into the instance, which
+/// turning them off unlinks: not ones the player had before
+async fn feature_owned_hashes(ctx: &ContentCtx, id: ClusterId) -> LauncherResult<HashSet<String>> {
+    let db = &ctx.db;
+    let existing: HashSet<_> = feature_dao::existing_hashes(db, id)
+        .await?
+        .into_iter()
+        .collect();
+    let owners: HashSet<_> = feature_dao::bundle_names(db, id)
+        .await?
+        .into_iter()
+        .collect();
+    Ok(bundle_dao::list_bundle_tracked(db, id)
+        .await?
+        .into_iter()
+        .filter(|row| {
+            row.bundle_name
+                .as_ref()
+                .is_some_and(|name| feature_bundle(name) && owners.contains(name))
+                && !existing.contains(&row.hash)
+        })
+        .map(|row| row.hash)
+        .collect())
+}
+
 /// The loader turning the features off would put the instance back on, when
 /// turning them on switched it: what `disable` restores, as long as the
 /// player has not added mods of their own since
@@ -328,22 +392,12 @@ async fn release(
     let ctx = state.services.content();
     let db = &ctx.db;
     let id = cluster.id;
-    let existing: HashSet<_> = feature_dao::existing_hashes(db, id)
-        .await?
-        .into_iter()
-        .collect();
     let mut owners: HashSet<_> = feature_dao::bundle_names(db, id)
         .await?
         .into_iter()
         .collect();
-    for row in bundle_dao::list_bundle_tracked(db, id).await? {
-        if let Some(name) = row.bundle_name
-            && feature_bundle(&name)
-            && owners.contains(&name)
-            && !existing.contains(&row.hash)
-        {
-            bundles::unlink_feature_artifact(id, &row.hash, &ctx).await?;
-        }
+    for hash in feature_owned_hashes(&ctx, id).await? {
+        bundles::unlink_feature_artifact(id, &hash, &ctx).await?;
     }
 
     let root = cluster.dir()?;
@@ -364,7 +418,7 @@ async fn release(
         && let Some(loader) = previous
             .loader_before
             .and_then(|loader| GameLoader::from_repr(loader as u8))
-        && !has_mods(&ctx, cluster).await?
+        && !has_mods(&ctx, cluster, &HashSet::new()).await?
     {
         state
             .clusters
@@ -385,23 +439,34 @@ async fn release(
     Ok(())
 }
 
-async fn has_mods(ctx: &ContentCtx, cluster: &Cluster) -> LauncherResult<bool> {
+/// Whether the instance has mods, leaving out the artifacts in `ignore`
+/// (OneClient's own, when saying ahead of time what turning them off does)
+async fn has_mods(
+    ctx: &ContentCtx,
+    cluster: &Cluster,
+    ignore: &HashSet<String>,
+) -> LauncherResult<bool> {
     if cluster.linked_modpack_hash.is_some() {
         return Ok(true);
     }
-    if artifact_dao::list_cluster_artifacts_detailed(&ctx.db, cluster.id)
-        .await?
-        .iter()
-        .any(|artifact| artifact.content_type == ContentType::Mod as i64)
-    {
+    let artifacts = artifact_dao::list_cluster_artifacts_detailed(&ctx.db, cluster.id).await?;
+    if artifacts.iter().any(|artifact| {
+        artifact.content_type == ContentType::Mod as i64 && !ignore.contains(&artifact.hash)
+    }) {
         return Ok(true);
     }
+    let ignored_files: HashSet<String> = artifacts
+        .iter()
+        .filter(|artifact| ignore.contains(&artifact.hash))
+        .map(|artifact| artifact.cluster_file_name.to_ascii_lowercase())
+        .collect();
     let mods = cluster.game_dir()?.join(ContentType::Mod.folder_name());
     if polyio::try_exists(&mods).await? {
         let mut entries = polyio::read_dir(mods).await?;
         while let Some(entry) = entries.next_entry().await? {
             let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if name.ends_with(".jar") || name.ends_with(".jar.disabled") {
+            let jar = name.strip_suffix(".disabled").unwrap_or(&name);
+            if jar.ends_with(".jar") && !ignored_files.contains(jar) {
                 return Ok(true);
             }
         }

@@ -312,6 +312,10 @@ impl Component for ClusterContentOutlet {
     }
 }
 
+/// What the OneClient features chip and the gap before it take beside an
+/// instance's name
+const CHIP_ROOM: f32 = 190.;
+
 #[expect(clippy::too_many_arguments)]
 fn cluster_header(
     title: String,
@@ -344,11 +348,20 @@ fn cluster_header(
                         .horizontal()
                         .cross_align(Alignment::Center)
                         .spacing(12.)
+                        .width(Size::fill())
                         .child(
+                            // A long name gives way to the chip beside it
                             label()
                                 .text(title)
                                 .font_size(text_size(28.))
                                 .font_weight(FontWeight::BOLD)
+                                .max_lines(1)
+                                .text_overflow(TextOverflow::Ellipsis)
+                                .max_width(if features {
+                                    Size::func(|ctx| Some((ctx.parent - CHIP_ROOM).max(0.)))
+                                } else {
+                                    Size::fill()
+                                })
                                 .color(colors::fg_primary()),
                         )
                         .maybe_child(

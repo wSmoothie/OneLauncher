@@ -1,7 +1,7 @@
 use freya::prelude::*;
 use freya::router::RouterContext;
 use oneclient_common::domain::GameLoader;
-use oneclient_core::clusters::features::{FeatureSupport, UnsupportedReason};
+use oneclient_core::clusters::features::{FeatureSupport, LoaderAfterDisable, UnsupportedReason};
 use oneclient_db::models::ClusterKind;
 
 use crate::components::{
@@ -9,9 +9,9 @@ use crate::components::{
     use_tooltip_anchor,
 };
 use crate::hooks::{
-    ClusterAction, mutation_error, mutation_is_running, settled_or_loading, use_cluster_mutation,
-    use_feature_loader_before, use_feature_support, use_game_snapshot, use_installs_snapshot,
-    use_launcher,
+    ClusterAction, mutation_error, mutation_is_running, query_is_loading, settled_or_loading,
+    use_cluster_mutation, use_feature_loader_before, use_feature_support, use_game_snapshot,
+    use_installs_snapshot, use_launcher,
 };
 use crate::i18n::{t, tf};
 use crate::routes::Route;
@@ -41,19 +41,22 @@ impl Component for FeaturesRow {
             settled_or_loading(&query).unwrap_or(FeatureSupport::Unknown)
         };
         let loader_query = use_feature_loader_before(id, self.on);
-        let loader_before = settled_or_loading(&loader_query)
+        let loader_after = settled_or_loading(&loader_query)
             .flatten()
-            .map(loader_name);
+            .map(|after| match after {
+                LoaderAfterDisable::Back(loader) => LoaderAfter::Back(loader_name(loader)),
+                LoaderAfterDisable::Stays(loader) => LoaderAfter::Stays(loader_name(loader)),
+            });
+        let loader_known = !query_is_loading(&loader_query);
         let on = self.on;
         let mutation = use_cluster_mutation();
         let pending = mutation_is_running(&mutation);
         // What the last attempt tried to do, so a failure can say which and
         // try that again
         let mut attempted = use_state(|| None::<bool>);
-        let failed = mutation_error(&mutation)
-            .is_some()
-            .then(|| *attempted.read())
-            .flatten();
+        let error = mutation_error(&mutation);
+        let failed = error.is_some().then(|| *attempted.read()).flatten();
+        let offline = error.as_deref().is_some_and(looks_like_network);
         let game = use_game_snapshot();
         let installs = use_installs_snapshot();
         let busy = if game.is_active(id) || game.is_launch_pending(id) {
@@ -108,14 +111,34 @@ impl Component for FeaturesRow {
             pending,
             busy,
             failed,
+            offline,
             confirming: *confirming.read(),
-            loader_before,
+            loader_after,
+            loader_known,
             on_press: press.into(),
             on_retry: retry.into(),
             on_cancel: (move |()| confirming.set(false)).into(),
             on_confirm: confirm.into(),
         }
     }
+}
+
+/// A failure that more likely than not came from the connection: downloads
+/// are what turning the features on mostly does
+fn looks_like_network(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    [
+        "network",
+        "connect",
+        "request",
+        "download",
+        "dns",
+        "timed out",
+        "timeout",
+        "http",
+    ]
+    .iter()
+    .any(|word| error.contains(word))
 }
 
 fn loader_name(loader: GameLoader) -> String {
@@ -131,6 +154,13 @@ enum Busy {
     Content,
 }
 
+/// What turning the features off does to the loader, in words
+#[derive(Clone, PartialEq)]
+enum LoaderAfter {
+    Back(String),
+    Stays(String),
+}
+
 #[derive(PartialEq)]
 struct FeaturesView {
     name: String,
@@ -142,9 +172,14 @@ struct FeaturesView {
     busy: Option<Busy>,
     /// The last change failed: `true` when it was turning them on
     failed: Option<bool>,
+    /// That failure looks like the connection's
+    offline: bool,
     confirming: bool,
-    /// What turning them off switches the instance back to
-    loader_before: Option<String>,
+    /// What turning them off does to the loader, when turning them on
+    /// switched it
+    loader_after: Option<LoaderAfter>,
+    /// That has been worked out
+    loader_known: bool,
     on_press: EventHandler<()>,
     on_retry: EventHandler<()>,
     on_cancel: EventHandler<()>,
@@ -165,13 +200,8 @@ impl FeaturesView {
                 t("oneclient.cluster.settings.features.enabling").to_owned()
             };
         }
-        if let Some(enabling) = self.failed {
-            return if enabling {
-                t("oneclient.cluster.settings.features.retry").to_owned()
-            } else {
-                t("oneclient.cluster.settings.features.retry_disable").to_owned()
-            };
-        }
+        // What blocks the switch (and Try again) comes first; the failure's
+        // own words return once it clears
         match self.busy {
             Some(Busy::Game) => {
                 return tf("oneclient.cluster.settings.features.close_game", &[&self.name]);
@@ -180,6 +210,21 @@ impl FeaturesView {
                 return t("oneclient.cluster.settings.features.wait_content").to_owned();
             }
             None => {}
+        }
+        if let Some(enabling) = self.failed {
+            let failed = if enabling {
+                t("oneclient.cluster.settings.features.retry")
+            } else {
+                t("oneclient.cluster.settings.features.retry_disable")
+            };
+            return if self.offline {
+                format!(
+                    "{failed} {}",
+                    t("oneclient.cluster.settings.features.check_connection")
+                )
+            } else {
+                failed.to_owned()
+            };
         }
         if self.on {
             return t("oneclient.cluster.settings.features.description").to_owned();
@@ -194,13 +239,10 @@ impl FeaturesView {
                 "oneclient.cluster.settings.features.wrong_loader",
                 &[&self.loader, &self.version, supported],
             ),
-            FeatureSupport::SupportedWithLoaderSwitch(loader) => format!(
-                "{} {}",
-                t("oneclient.cluster.settings.features.description"),
-                tf(
-                    "oneclient.cluster.settings.features.loader_switch",
-                    &[&loader_name(*loader)]
-                )
+            // One line, like the rows it turns into while switching
+            FeatureSupport::SupportedWithLoaderSwitch(loader) => tf(
+                "oneclient.cluster.settings.features.description_switch",
+                &[&loader_name(*loader)],
             ),
             _ => t("oneclient.cluster.settings.features.description").to_owned(),
         }
@@ -209,6 +251,8 @@ impl FeaturesView {
 
 impl Component for FeaturesView {
     fn render(&self) -> impl IntoElement {
+        let switch_id = use_a11y();
+        let cancel_id = use_a11y();
         let built_in = self.support == FeatureSupport::BuiltIn;
         let unavailable = !self.on && matches!(self.support, FeatureSupport::Unsupported(_));
         let available = self.on
@@ -228,6 +272,17 @@ impl Component for FeaturesView {
         };
         let anchor = use_tooltip_anchor(tooltip, TooltipPlacement::Bottom);
 
+        // Every state's control sits in the same box, so the row keeps its
+        // height as the switch goes from off to adding to on
+        let slot = |control: Element| -> Element {
+            rect()
+                .height(Size::px(32.))
+                .min_width(Size::px(44.))
+                .main_align(Alignment::Center)
+                .cross_align(Alignment::End)
+                .child(control)
+                .into_element()
+        };
         let control: Element = if built_in {
             // On, and staying on: the accent, a lock, and the words
             rect()
@@ -279,16 +334,11 @@ impl Component for FeaturesView {
                         .into_element()
                 }))
                 .child(
-                    anchor.attach(
-                        rect()
-                            .min_width(Size::px(44.))
-                            .min_height(Size::px(32.))
-                            .main_align(Alignment::Center)
-                            .cross_align(Alignment::End)
-                            .child(
-                                toggle_controlled(self.on, self.on_press.clone())
-                                    .disabled(disabled),
-                            ),
+                    anchor.attach(rect()).child(
+                        toggle_controlled(self.on, self.on_press.clone())
+                            .disabled(disabled)
+                            .focus_id(switch_id)
+                            .roomy(),
                     ),
                 )
                 .into_element()
@@ -301,9 +351,12 @@ impl Component for FeaturesView {
                 IconType::IconLogo,
                 t("oneclient.cluster.settings.features.title"),
                 self.description(),
-                control,
+                slot(control),
             ))
-            .maybe_child(self.confirming.then(|| self.confirm_dialog()))
+            .maybe_child(
+                self.confirming
+                    .then(|| self.confirm_dialog(switch_id, cancel_id)),
+            )
     }
 }
 
@@ -345,7 +398,24 @@ fn static_switch(on: bool, opacity: f32) -> Element {
 }
 
 impl FeaturesView {
-    fn confirm_dialog(&self) -> Element {
+    /// The sentence about the loader: definite, never "if"
+    fn loader_sentence(&self) -> Option<String> {
+        if !self.loader_known {
+            return Some(t("oneclient.cluster.settings.features.confirm.checking").to_owned());
+        }
+        Some(match self.loader_after.as_ref()? {
+            LoaderAfter::Back(loader) => tf(
+                "oneclient.cluster.settings.features.confirm.loader_back",
+                &[&self.name, loader],
+            ),
+            LoaderAfter::Stays(loader) => tf(
+                "oneclient.cluster.settings.features.confirm.loader_stays",
+                &[&self.name, loader],
+            ),
+        })
+    }
+
+    fn confirm_dialog(&self, switch_id: AccessibilityId, cancel_id: AccessibilityId) -> Element {
         let close = self.on_cancel.clone();
         let cancel = self.on_cancel.clone();
         let confirm = self.on_confirm.clone();
@@ -363,14 +433,23 @@ impl FeaturesView {
                     .color(colors::fg_primary()),
             )
             .span(Span::new(after.to_string()));
-        if let Some(loader) = &self.loader_before {
-            text = text.span(Span::new(format!(
-                " {}",
-                tf("oneclient.cluster.settings.features.loader_back", &[loader])
-            )));
+        if let Some(sentence) = self.loader_sentence() {
+            text = text.span(Span::new(format!(" {sentence}")));
         }
+        // "Any time" only while they could come back on
+        let again = if matches!(self.support, FeatureSupport::Unsupported(_)) {
+            t("oneclient.cluster.settings.features.confirm.again_unavailable")
+        } else {
+            t("oneclient.cluster.settings.features.confirm.again")
+        };
+        text = text.span(Span::new(format!(" {again}")));
+        // Turning off waits until what it does to the loader is known
+        let can_confirm = self.busy.is_none() && self.loader_known;
         OverlayPopup::new()
-            .on_close(move |()| close.call(()))
+            .on_close(move |()| {
+                close.call(());
+                switch_id.request_focus();
+            })
             .child(
                 rect()
                     .width(Size::window_percent(100.))
@@ -416,18 +495,23 @@ impl FeaturesView {
                                     .width(Size::fill())
                                     .main_align(Alignment::End)
                                     .spacing(8.)
+                                    .child(FocusOnOpen { id: cancel_id })
                                     .child(
                                         Button::new()
                                             .secondary()
                                             .min_height(Size::px(36.))
-                                            .on_press(move |_| cancel.call(()))
+                                            .focus_id(cancel_id)
+                                            .on_press(move |_| {
+                                                cancel.call(());
+                                                switch_id.request_focus();
+                                            })
                                             .text(t("oneclient.common.cancel")),
                                     )
                                     .child(
                                         Button::new()
                                             .danger()
                                             .min_height(Size::px(36.))
-                                            .enabled(self.busy.is_none())
+                                            .enabled(can_confirm)
                                             .on_press(move |_| confirm.call(()))
                                             .text(t(
                                                 "oneclient.cluster.settings.features.confirm.button",
@@ -437,6 +521,25 @@ impl FeaturesView {
                     ),
             )
             .into_element()
+    }
+}
+
+/// Puts focus on `id` once the dialog it sits in has opened: the safe
+/// choice, Cancel, rather than the dialog itself
+#[derive(PartialEq)]
+struct FocusOnOpen {
+    id: AccessibilityId,
+}
+
+impl Component for FocusOnOpen {
+    fn render(&self) -> impl IntoElement {
+        let id = self.id;
+        use_hook(move || {
+            spawn(async move {
+                id.request_focus();
+            })
+        });
+        rect()
     }
 }
 

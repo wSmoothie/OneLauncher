@@ -52,8 +52,14 @@ impl Icon {
 
 impl Component for Icon {
     fn render(&self) -> impl IntoElement {
-        let (path, size): (Cow<'static, str>, f32) = match theme::pixel_icon(self.icon.path()) {
-            Some((pixel, cells)) => (pixel.into(), theme::pixel_icon_size(self.size_px, cells)),
+        let (path, size): (Cow<'static, str>, f32) = match theme::pixel_icon(self.icon.path())
+            .map(|(pixel, cells)| (pixel, theme::pixel_icon_size(self.size_px, cells)))
+            // A fine pixel grid (the 32-cell logo) at a small size would
+            // snap up to a whole grid, far bigger than asked: the smooth
+            // icon keeps the size every other icon beside it has
+            .filter(|(_, snapped)| *snapped <= self.size_px * 1.3)
+        {
+            Some((pixel, snapped)) => (pixel.into(), snapped),
             None => (self.icon.path().into(), self.size_px),
         };
         let load = {

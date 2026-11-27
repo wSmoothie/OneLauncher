@@ -128,7 +128,7 @@ fn settings_row_inner(
                     label()
                         .text(description)
                         .font_size(text_size(12.))
-                        .color(colors::fg_secondary()),
+                        .color(colors::fg_secondary_readable()),
                 ),
         )
         .child(trailing)

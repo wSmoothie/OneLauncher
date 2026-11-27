@@ -368,14 +368,14 @@ pub(crate) fn use_feature_support(
 pub(crate) struct FeatureLoaderQuery;
 
 impl QueryCapability for FeatureLoaderQuery {
-    type Ok = Option<oneclient_common::domain::GameLoader>;
+    type Ok = Option<oneclient_core::clusters::features::LoaderAfterDisable>;
     type Err = LauncherError;
     type Keys = (ClusterId, bool);
 
     async fn run(&self, &(cluster_id, _): &Self::Keys) -> Result<Self::Ok, Self::Err> {
         let state = crate::launcher::state()?;
         off_ui(async move {
-            oneclient_core::clusters::features::loader_before(&state, cluster_id).await
+            oneclient_core::clusters::features::loader_after_disable(&state, cluster_id).await
         })
         .await
     }
