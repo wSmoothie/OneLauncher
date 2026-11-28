@@ -233,6 +233,35 @@ impl ImportPlan {
         self.begin_visit(source);
     }
 
+    /// Leaves a finished source out after all ("×" on the screen listing
+    /// what is coming): its picks are forgotten, its screens leave Back's
+    /// path, and it is offered again as if never opened. The first source's
+    /// place goes to the next one still coming; with none left the step
+    /// starts over from the first page
+    pub(crate) fn remove_source(&mut self, id: &str) {
+        let here = self.screen();
+        self.sources.retain(|s| s.id != id);
+        let Some(next) = self.sources.iter().find(|s| s.done).map(|s| s.id.clone()) else {
+            *self = ImportPlan::default();
+            return;
+        };
+        if self.first.as_deref() == Some(id) {
+            self.first = Some(next.clone());
+        }
+        self.history.retain(|s| s.source.as_deref() != Some(id));
+        // The screen showing stays, now under a source that is still coming
+        if here.source.as_deref() == Some(id) {
+            self.history.push(Screen {
+                source: Some(next),
+                ..here
+            });
+        }
+        self.history.dedup();
+        if self.history.is_empty() {
+            self.history.push(Screen::new(Stage::Source, None));
+        }
+    }
+
     /// The screen a visit was opened from
     pub(crate) fn opener(&self, visit: u32) -> Option<&Screen> {
         self.openers
@@ -1194,5 +1223,43 @@ mod tests {
             left_out_by_source(&plan),
             vec![(id.clone(), vec![Part::Servers, Part::Screenshots])]
         );
+    }
+
+    #[test]
+    fn leaving_a_launcher_out_forgets_it_and_keeps_the_screen() {
+        let source = |id: &str, launcher| SourcePlan {
+            id: id.to_string(),
+            launcher,
+            picks: HashMap::new(),
+            parts: PartSet::default(),
+            terrain_touched: false,
+            settings_profiles: None,
+            done: true,
+            picked_on: Stage::Source,
+            found: None,
+        };
+        let lunar = source("lunar|C:/l", ExternalLauncher::Lunar);
+        let prism = source("prism|C:/p", ExternalLauncher::Prism);
+        let mut plan = ImportPlan {
+            first: Some(lunar.id.clone()),
+            sources: vec![lunar.clone(), prism.clone()],
+            ..ImportPlan::default()
+        };
+        plan.go(Screen::new(Stage::Instances, Some(lunar.id.clone())));
+        plan.go(Screen::new(Stage::Another, Some(lunar.id.clone())));
+        plan.go(Screen::new(Stage::Instances, Some(prism.id.clone())));
+        plan.go(Screen::new(Stage::Another, Some(prism.id.clone())));
+
+        // The first one out: the next still coming takes its place, and
+        // Back no longer walks into its screens
+        plan.remove_source(&lunar.id);
+        assert_eq!(plan.first.as_deref(), Some(prism.id.as_str()));
+        assert!(plan.source(&lunar.id).is_none());
+        assert_eq!(plan.screen().stage, Stage::Another);
+        assert!(plan.history.iter().all(|s| s.source.as_deref() != Some(lunar.id.as_str())));
+
+        // The last one out: the step starts over
+        plan.remove_source(&prism.id);
+        assert_eq!(plan, ImportPlan::default());
     }
 }

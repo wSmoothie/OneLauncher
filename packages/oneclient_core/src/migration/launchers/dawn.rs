@@ -98,6 +98,13 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
     instances.sort_by(|a, b| b.hints.last_played.cmp(&a.hints.last_played));
     tracing::info!(instances = instances.len(), "detected Dawn");
 
+    // Dawn draws every profile on the same banner unless it has its own
+    if let Some(banner) = profile_banner().await {
+        for instance in &mut instances {
+            instance.hints.banner.get_or_insert_with(|| banner.clone());
+        }
+    }
+
     // The most recently played profile's settings are what the player
     // knows; other sync groups usually hold the same file
     let newest = instances
@@ -227,6 +234,65 @@ async fn read_profile(
             ..ImportHints::default()
         },
     }
+}
+
+/// Where Dawn's app keeps the pictures it draws profiles with, inside the
+/// jar of its launcher's assets
+const ART_JAR_PREFIX: &str = "shell-desktop-";
+const ART_JAR_SUFFIX: &str = "-assets.jar";
+const BANNER_ENTRY: &str =
+    "composeResources/gg.dawn.launcher.shell.generated.resources/drawable/dawn_hero_background.png";
+
+/// The banner Dawn shows its profiles on, copied once out of the installed
+/// Dawn app into OneClient's caches, so the import screens show profiles the
+/// way Dawn does. `None` when Dawn's app isn't installed here
+pub(super) async fn profile_banner() -> Option<PathBuf> {
+    let jar = tokio::task::spawn_blocking(art_jar).await.ok().flatten()?;
+    let cache = oneclient_common::paths::caches_dir()
+        .ok()?
+        .join("import-art")
+        .join("dawn");
+    // Named after the jar, so a Dawn update brings its new banner
+    let stem = jar.file_stem()?.to_string_lossy().to_string();
+    let out = cache.join(format!("{stem}-banner.png"));
+    if out.is_file() {
+        return Some(out);
+    }
+    let mut zip = polyio::ZipEntryCursor::open(&jar, |name| name == BANNER_ENTRY)
+        .await
+        .ok()?;
+    let bytes = zip.read(BANNER_ENTRY).await.ok()?;
+    polyio::create_dir_all(&cache).await.ok()?;
+    polyio::write(&out, bytes).await.ok()?;
+    Some(out)
+}
+
+/// `<local data>/dawn/<install>/app/.../shell-desktop-*-assets.jar`, looked
+/// for a few folders deep
+fn art_jar() -> Option<PathBuf> {
+    let base = super::env_dir("DAWN_APP_DIR").or_else(|| {
+        directories::BaseDirs::new().map(|dirs| dirs.data_local_dir().join("dawn"))
+    })?;
+    find_art_jar(&base, 5)
+}
+
+fn find_art_jar(dir: &Path, depth: usize) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut folders = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with(ART_JAR_PREFIX) && name.ends_with(ART_JAR_SUFFIX) {
+            return Some(path);
+        }
+        // Chromium's own files are many and never hold the jar
+        if path.is_dir() && name != "jcef" && name != "runtime" {
+            folders.push(path);
+        }
+    }
+    (depth > 0)
+        .then(|| folders.iter().find_map(|f| find_art_jar(f, depth - 1)))
+        .flatten()
 }
 
 /// Where the profile's in-game settings live: its sync group's `feather`

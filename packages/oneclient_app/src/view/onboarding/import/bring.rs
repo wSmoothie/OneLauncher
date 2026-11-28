@@ -7,6 +7,7 @@ use oneclient_core::{ExternalLauncher, ImportSurvey, Part, PartFinding};
 use super::ImportCtx;
 use super::card::{check_box, tri_check};
 use super::frame::{FadedScroll, SCROLL_GUTTER, keyboard_ring};
+use super::instances::Disclosure;
 use super::plan::{ImportPlan, LARGE_TERRAIN_BYTES, SourcePlan};
 use super::source::GRID_GAP;
 use super::sources::{count_text, size_text};
@@ -237,51 +238,14 @@ pub(crate) fn copies_nothing_now(ctx: &ImportCtx, source: &SourcePlan) -> bool {
         .any(|p| p.fits_main() && source.parts.contains(*p))
 }
 
-/// The master row's right side: how much, and when not everything, what
-/// is not coming
-fn master_text(
-    ctx: &ImportCtx,
-    source: &SourcePlan,
-    shown: &[Part],
-    on: &[Part],
-    total: Option<u64>,
-) -> String {
-    let off: Vec<Part> = shown.iter().copied().filter(|p| !on.contains(p)).collect();
-    if on.is_empty() {
-        let own = source.selected().any(|(_, p)| p.main.is_none());
-        return if own {
-            t("oneclient.onboarding.import.bring.only_instances").to_string()
-        } else {
-            t("oneclient.onboarding.import.bring.no_files").to_string()
-        };
-    }
-    let size = match total {
-        Some(bytes) => tf(
-            "oneclient.onboarding.import.bring.about",
-            &[&size_text(bytes)],
-        ),
-        None => t("oneclient.onboarding.import.bring.measuring").to_string(),
-    };
-    if off.is_empty() {
-        return size;
-    }
-    let what = if off.len() <= 2 {
-        let names: Vec<String> = off
-            .iter()
-            .map(|p| part_label(*p, source.launcher))
-            .collect();
-        tf(
-            "oneclient.onboarding.import.bring.all_but",
-            &[&names.join(&format!(" {} ", t("oneclient.onboarding.import.bring.and")))],
-        )
+/// What "Everything we found" says in place of a size when nothing is on:
+/// the instances still come, or nothing does
+fn nothing_text(source: &SourcePlan) -> String {
+    if source.selected().any(|(_, p)| p.main.is_none()) {
+        t("oneclient.onboarding.import.bring.only_instances").to_string()
     } else {
-        tf(
-            "oneclient.onboarding.import.bring.n_of_m",
-            &[&on.len(), &shown.len()],
-        )
-    };
-    let _ = ctx;
-    format!("{what} · {size}")
+        t("oneclient.onboarding.import.bring.no_files").to_string()
+    }
 }
 
 /// "For 2 new instances" in the middle of a line
@@ -319,11 +283,31 @@ pub(crate) fn bring_body(
     let id = source.id.clone();
     let everything_parts = shown.clone();
     let total = ctx.bytes_to_copy(source);
-    let master = master_text(ctx, source, &shown, &on, total);
-    let everything = MasterRow {
+    let layouts_all = settings_layouts.len();
+    let layouts_on = source
+        .settings_profiles
+        .as_ref()
+        .map_or(layouts_all, |c| c.len().min(layouts_all));
+    let pills: Vec<(Part, String, bool)> = shown
+        .iter()
+        .map(|part| {
+            let text = survey
+                .get(*part)
+                .map(|f| pill_text(f, source, (layouts_on, layouts_all)))
+                .unwrap_or_else(|| part_label(*part, source.launcher));
+            (*part, text, on.contains(part))
+        })
+        .collect();
+    let everything = Everything {
         all,
         some,
-        text: master,
+        size: match total {
+            _ if on.is_empty() => nothing_text(source),
+            Some(bytes) => size_text(bytes),
+            None => t("oneclient.onboarding.import.bring.measuring").to_string(),
+        },
+        sized: total.is_some() && !on.is_empty(),
+        pills,
         dense,
         on_press: EventHandler::new(move |()| {
             let mut plan = plan.write();
@@ -368,14 +352,32 @@ pub(crate) fn bring_body(
         });
     let mut layouts = layouts;
 
+    let open = *ctx.bring_open.read();
     let per_row = if onboarding_compact() { 2 } else { 3 };
     let mut rows: Vec<Element> = Vec::new();
-    for chunk in shown.chunks(per_row) {
+    let mut bring_open = ctx.bring_open;
+    let off = shown.len() - on.len();
+    rows.push(
+        Disclosure {
+            open,
+            text: if off == 0 {
+                t("oneclient.onboarding.import.bring.choose").to_string()
+            } else {
+                tf(
+                    "oneclient.onboarding.import.bring.choose_off",
+                    &[&off],
+                )
+            },
+            on_press: EventHandler::new(move |()| bring_open.toggle()),
+        }
+        .into_element(),
+    );
+    for chunk in shown.chunks(per_row).filter(|_| open) {
         let row = {
             let mut line = rect()
                 .horizontal()
                 .width(Size::fill())
-                .height(Size::px(if dense { 64. } else { 78. }))
+                .height(Size::px(if dense { 58. } else { 64. }))
                 .content(Content::Flex)
                 .spacing(GRID_GAP);
             for part in chunk {
@@ -462,33 +464,110 @@ pub(crate) fn bring_body(
 
 const MEGABYTE: u64 = 1024 * 1024;
 
-/// "Everything we found": one switch for every part, with how much and
-/// what is not coming. Stays put while the parts scroll under it
+/// A part in a sentence-sized pill: "32 worlds", "Settings & controls"
+fn pill_text(finding: &PartFinding, source: &SourcePlan, layouts: (usize, usize)) -> String {
+    match finding.part {
+        Part::Worlds
+        | Part::ResourcePacks
+        | Part::Shaders
+        | Part::Screenshots
+        | Part::Replays => count_line(finding, source, layouts),
+        Part::Servers if finding.counted => count_line(finding, source, layouts),
+        Part::Mods => count_text(
+            finding.count,
+            "oneclient.onboarding.import.bring.mods.one",
+            "oneclient.onboarding.import.bring.mods.other",
+        ),
+        part => part_label(part, source.launcher),
+    }
+}
+
+/// "Everything we found": the screen's answer, large, with what it holds
+/// laid out in it and how much it all is. One press takes or leaves all of
+/// it; the parts one by one are below, folded away
 #[derive(PartialEq)]
-struct MasterRow {
+struct Everything {
     all: bool,
     some: bool,
-    text: String,
+    /// "37 GB", or what happens when nothing is on
+    size: String,
+    /// `size` is a size, worth "to copy" under it
+    sized: bool,
+    /// Each part found, in words, and whether it is coming
+    pills: Vec<(Part, String, bool)>,
     dense: bool,
     on_press: EventHandler<()>,
 }
 
-impl Component for MasterRow {
+impl Component for Everything {
     fn render(&self) -> impl IntoElement {
         let a11y_id = use_a11y();
         let focus = use_focus(a11y_id);
+        let mut hovering = use_state(|| false);
         let on_press = self.on_press.clone();
+        let hovered = *hovering.read();
+        let pills: Vec<Element> = self
+            .pills
+            .iter()
+            .map(|(part, text, on)| {
+                rect()
+                    .horizontal()
+                    .cross_align(Alignment::Center)
+                    .spacing(6.)
+                    .padding(Gaps::new_symmetric(5., 10.))
+                    .corner_radius(rounded(999.))
+                    .background(if *on {
+                        colors::page().with_a(150)
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .border(
+                        border_all_color(
+                            1.,
+                            if *on {
+                                Color::TRANSPARENT
+                            } else {
+                                colors::component_border()
+                            },
+                        )
+                        .alignment(BorderAlignment::Inner),
+                    )
+                    .opacity(if *on { 1. } else { 0.55 })
+                    .child(
+                        Icon::new(part_icon(*part))
+                            .size(13.)
+                            .color(if *on {
+                                colors::brand_text()
+                            } else {
+                                colors::fg_secondary()
+                            }),
+                    )
+                    .child(
+                        label()
+                            .text(text.clone())
+                            .font_size(text_size(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .max_lines(1)
+                            .color(if *on {
+                                colors::fg_primary()
+                            } else {
+                                colors::fg_secondary_readable()
+                            }),
+                    )
+                    .into_element()
+            })
+            .collect();
+        let pad = if self.dense { 14. } else { 20. };
         rect()
-            .horizontal()
+            .vertical()
             .width(Size::fill())
-            .height(Size::px(if self.dense { 46. } else { 54. }))
-            .content(Content::Flex)
-            .cross_align(Alignment::Center)
-            .spacing(12.)
-            .padding(Gaps::new_symmetric(0., 16.))
-            .corner_radius(rounded(12.))
+            .spacing(if self.dense { 10. } else { 14. })
+            .padding(Gaps::new_symmetric(pad - 2., pad))
+            .corner_radius(rounded(16.))
             .background(if self.all {
-                colors::brand().with_a(36)
+                colors::brand().with_a(if hovered { 52 } else { 40 })
+            } else if hovered {
+                colors::component_bg_hover()
             } else {
                 colors::component_bg()
             })
@@ -507,27 +586,86 @@ impl Component for MasterRow {
             .a11y_id(a11y_id)
             .a11y_focusable(true)
             .a11y_role(AccessibilityRole::CheckBox)
+            .a11y_alt(t("oneclient.onboarding.import.bring.everything"))
             .cursor(CursorIcon::Pointer)
+            .on_pointer_enter(move |_| hovering.set(true))
+            .on_pointer_leave(move |_| hovering.set(false))
             .on_press(move |_| on_press.call(()))
-            .child(tri_check(self.all, self.some))
             .child(
-                label()
-                    .text(t("oneclient.onboarding.import.bring.everything"))
-                    .font_size(text_size(14.5))
-                    .font_weight(FontWeight::SEMI_BOLD)
-                    .max_lines(1)
-                    .color(colors::fg_primary()),
+                rect()
+                    .horizontal()
+                    .width(Size::fill())
+                    .content(Content::Flex)
+                    .cross_align(Alignment::Center)
+                    .spacing(14.)
+                    .child(tri_check(self.all, self.some))
+                    .child(
+                        rect()
+                            .vertical()
+                            .width(Size::flex(1.))
+                            .spacing(2.)
+                            .child(
+                                label()
+                                    .text(t("oneclient.onboarding.import.bring.everything"))
+                                    .font_size(text_size(if self.dense { 16. } else { 19. }))
+                                    .font_weight(FontWeight::BOLD)
+                                    .max_lines(1)
+                                    .color(colors::fg_primary()),
+                            )
+                            .maybe_child((!self.dense).then(|| {
+                                label()
+                                    .text(t("oneclient.onboarding.import.bring.everything_hint"))
+                                    .font_size(text_size(12.5))
+                                    .max_lines(1)
+                                    .text_overflow(TextOverflow::Ellipsis)
+                                    .width(Size::fill())
+                                    .color(colors::fg_secondary_readable())
+                                    .into_element()
+                            })),
+                    )
+                    .child(
+                        rect()
+                            .vertical()
+                            .cross_align(Alignment::End)
+                            .spacing(1.)
+                            .child(
+                                label()
+                                    .text(self.size.clone())
+                                    .font_size(text_size(if self.sized {
+                                        if self.dense { 16. } else { 20. }
+                                    } else {
+                                        13.
+                                    }))
+                                    .font_weight(if self.sized {
+                                        FontWeight::BOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .max_lines(1)
+                                    .color(if self.sized {
+                                        colors::fg_primary()
+                                    } else {
+                                        colors::fg_secondary_readable()
+                                    }),
+                            )
+                            .maybe_child((self.sized && !self.dense).then(|| {
+                                label()
+                                    .text(t("oneclient.onboarding.import.bring.to_copy"))
+                                    .font_size(text_size(11.5))
+                                    .max_lines(1)
+                                    .color(colors::fg_secondary_readable())
+                                    .into_element()
+                            })),
+                    ),
             )
             .child(
-                label()
-                    .text(self.text.clone())
-                    .font_size(text_size(12.5))
-                    .max_lines(1)
-                    .text_overflow(TextOverflow::Ellipsis)
-                    .width(Size::flex(1.))
-                    .min_width(Size::px(72.))
-                    .text_align(TextAlign::End)
-                    .color(colors::fg_secondary_readable()),
+                rect()
+                    .horizontal()
+                    .width(Size::fill())
+                    .content(Content::wrap_spacing(8.))
+                    .spacing(8.)
+                    .padding(Gaps::new(0., 0., 0., 32.))
+                    .children(pills),
             )
     }
 }
@@ -788,8 +926,8 @@ impl Component for PartTile {
         let tip = (!self.names.is_empty()).then(|| self.names.join(", ").into_boxed_str());
         let tooltip = use_tooltip_anchor(tip, TooltipPlacement::Top);
         let hovered = *hovering.read();
-        // Picked parts keep the neutral fill: a wall of tinted tiles would
-        // drown out the one that is off
+        // The parts are the fine print under "Everything we found": a quiet
+        // edge whether on or off, the tick says which
         let (bg, border) = if self.on {
             (
                 if hovered {
@@ -797,7 +935,11 @@ impl Component for PartTile {
                 } else {
                     colors::component_bg()
                 },
-                colors::brand(),
+                if hovered {
+                    colors::component_border_hover()
+                } else {
+                    colors::component_border()
+                },
             )
         } else if hovered {
             (

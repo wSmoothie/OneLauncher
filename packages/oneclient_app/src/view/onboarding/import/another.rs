@@ -16,7 +16,7 @@ use super::sources::{
     install_folder, install_folder_of, instances_text, launcher_logo, newest_of, played_ago,
     source_id, with_folder,
 };
-use crate::components::{Icon, IconType};
+use crate::components::{Button, Icon, IconType, OverlayPopup};
 use crate::i18n::{t, tf};
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
@@ -110,6 +110,9 @@ pub(crate) fn another_body(ctx: &ImportCtx) -> Element {
                 .filter(|s| s.launcher == source.launcher)
                 .count()
                 > 1;
+            let mut removing = ctx.plan;
+            let mut folder_error = ctx.folder_error;
+            let remove_id = source.id.clone();
             DoneRow {
                 first: i == 0,
                 skipped: source.selected_count() == 0 || source.copies_nothing(),
@@ -122,6 +125,11 @@ pub(crate) fn another_body(ctx: &ImportCtx) -> Element {
                     direction.set(Some(1.));
                     starter.forget_screen_state();
                     plan.write().reopen(&id);
+                }),
+                last: done.len() == 1,
+                on_remove: EventHandler::new(move |()| {
+                    folder_error.set_if_modified(None);
+                    removing.write().remove_source(&remove_id);
                 }),
             }
             .into_element()
@@ -218,6 +226,9 @@ struct DoneRow {
     /// Led by its folder when two installs of the launcher came along
     summary: String,
     on_edit: EventHandler<()>,
+    /// The only one coming: leaving it out starts the step over
+    last: bool,
+    on_remove: EventHandler<()>,
 }
 
 impl Component for DoneRow {
@@ -227,6 +238,11 @@ impl Component for DoneRow {
         let focus = use_focus(a11y_id);
         let on_edit = self.on_edit.clone();
         let dense = onboarding_dense();
+        let mut confirming = use_state(|| false);
+        let mut x_hovering = use_state(|| false);
+        let x_id = use_a11y();
+        let x_focus = use_focus(x_id);
+        let cancel_id = use_a11y();
         // Narrow windows put the summary under the name instead of cutting it
         let stacked = onboarding_compact();
         let mut row = rect()
@@ -351,5 +367,153 @@ impl Component for DoneRow {
                             .color(colors::brand_text()),
                     ),
             )
+            .child(
+                // Leave it out, after a word on what that does
+                rect()
+                    .center()
+                    .width(Size::px(30.))
+                    .height(Size::px(30.))
+                    .corner_radius(rounded(8.))
+                    .background(if *x_hovering.read() {
+                        colors::danger().with_a(28)
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .border(keyboard_ring(x_focus()))
+                    .a11y_id(x_id)
+                    .a11y_focusable(true)
+                    .a11y_role(AccessibilityRole::Button)
+                    .a11y_alt(tf(
+                        "oneclient.onboarding.import.another.remove",
+                        &[&self.launcher.display_name()],
+                    ))
+                    .cursor(CursorIcon::Pointer)
+                    .on_pointer_enter(move |_| x_hovering.set(true))
+                    .on_pointer_leave(move |_| x_hovering.set(false))
+                    .on_press(move |_| confirming.set(true))
+                    .child(
+                        Icon::new(IconType::XClose)
+                            .size(16.)
+                            .color(if *x_hovering.read() {
+                                colors::danger()
+                            } else {
+                                colors::fg_secondary_readable()
+                            }),
+                    ),
+            )
+            .maybe_child(
+                (*confirming.read()).then(|| self.confirm(confirming, x_id, cancel_id)),
+            )
+    }
+}
+
+impl DoneRow {
+    /// "Leave Lunar Client out?": what leaving it out does, before it does
+    fn confirm(
+        &self,
+        mut confirming: State<bool>,
+        x_id: AccessibilityId,
+        cancel_id: AccessibilityId,
+    ) -> Element {
+        let name = self.launcher.display_name();
+        let on_remove = self.on_remove.clone();
+        let mut cancel = confirming;
+        OverlayPopup::new()
+            .on_close(move |()| {
+                confirming.set(false);
+                x_id.request_focus();
+            })
+            .child(
+                rect()
+                    .width(Size::window_percent(100.))
+                    .height(Size::window_percent(100.))
+                    .center()
+                    .child(
+                        rect()
+                            .vertical()
+                            .width(Size::px(420.))
+                            .max_width(Size::window_percent(92.))
+                            .spacing(16.)
+                            .padding(Gaps::new_all(20.))
+                            .corner_radius(rounded(16.))
+                            .background(colors::page_elevated())
+                            .border(border_all_color(1., colors::component_border()))
+                            .child(
+                                label()
+                                    .text(tf(
+                                        "oneclient.onboarding.import.another.remove.title",
+                                        &[&name],
+                                    ))
+                                    .font_size(text_size(18.))
+                                    .font_weight(FontWeight::SEMI_BOLD)
+                                    .width(Size::fill())
+                                    .color(colors::fg_primary()),
+                            )
+                            .child(
+                                label()
+                                    .text(tf(
+                                        if self.last {
+                                            "oneclient.onboarding.import.another.remove.body_last"
+                                        } else {
+                                            "oneclient.onboarding.import.another.remove.body"
+                                        },
+                                        &[&name],
+                                    ))
+                                    .font_size(text_size(13.))
+                                    .width(Size::fill())
+                                    .color(colors::fg_secondary_readable()),
+                            )
+                            .child(
+                                rect()
+                                    .horizontal()
+                                    .width(Size::fill())
+                                    .main_align(Alignment::End)
+                                    .spacing(8.)
+                                    .child(FocusOnOpen { id: cancel_id })
+                                    .child(
+                                        Button::new()
+                                            .secondary()
+                                            .min_height(Size::px(36.))
+                                            .focus_id(cancel_id)
+                                            .on_press(move |_| {
+                                                cancel.set(false);
+                                                x_id.request_focus();
+                                            })
+                                            .text(t("oneclient.common.cancel")),
+                                    )
+                                    .child(
+                                        Button::new()
+                                            .danger()
+                                            .min_height(Size::px(36.))
+                                            .on_press(move |_| {
+                                                confirming.set(false);
+                                                on_remove.call(());
+                                            })
+                                            .text(t(
+                                                "oneclient.onboarding.import.another.remove.confirm",
+                                            )),
+                                    ),
+                            ),
+                    ),
+            )
+            .into_element()
+    }
+}
+
+/// Puts focus on the safe choice, Cancel, once the dialog has opened
+#[derive(PartialEq)]
+struct FocusOnOpen {
+    id: AccessibilityId,
+}
+
+impl Component for FocusOnOpen {
+    fn render(&self) -> impl IntoElement {
+        let id = self.id;
+        use_hook(move || {
+            spawn(async move {
+                id.request_focus();
+            })
+        });
+        rect()
     }
 }

@@ -11,7 +11,6 @@ use super::ImportCtx;
 use super::card::{CardLook, InstanceCard, status_text};
 use super::frame::{JumpScroll, SCROLL_GUTTER, keyboard_ring};
 use super::plan::{ImportKey, SourcePlan, importable, main_target};
-use super::poster::is_lunar_version;
 use super::source::GRID_GAP;
 use super::sources::{count_text, import_key, launcher_logo, size_text};
 use crate::components::{Icon, IconType, TextInput};
@@ -43,18 +42,14 @@ fn prism_like(launcher: ExternalLauncher) -> bool {
 }
 
 /// How a grid's cards look: the way the launcher they come from draws them
-fn look_for(launcher: ExternalLauncher, members: &[&ExternalInstance]) -> CardLook {
+fn look_for(launcher: ExternalLauncher) -> CardLook {
     if onboarding_dense() {
         return CardLook::Banner;
     }
     match launcher {
-        ExternalLauncher::Lunar
-            if !members.is_empty() && members.iter().all(|i| is_lunar_version(i)) =>
-        {
-            CardLook::Poster
-        }
-        // Lunar's modpacks come with their own art
-        ExternalLauncher::Lunar => CardLook::Banner,
+        // Lunar's versions on their posters; its modpacks and custom
+        // profiles beside them, on their own art or their version's poster
+        ExternalLauncher::Lunar => CardLook::Poster,
         // Feather's players are on Dawn now, which draws them both
         ExternalLauncher::Dawn | ExternalLauncher::Feather => CardLook::Dawn,
         launcher if prism_like(launcher) => CardLook::Cell,
@@ -503,10 +498,10 @@ impl Component for TextAction {
 
 /// "Can't be brought over (1)", which opens to say why
 #[derive(PartialEq)]
-struct Disclosure {
-    open: bool,
-    text: String,
-    on_press: EventHandler<()>,
+pub(crate) struct Disclosure {
+    pub(crate) open: bool,
+    pub(crate) text: String,
+    pub(crate) on_press: EventHandler<()>,
 }
 
 impl Component for Disclosure {
@@ -705,7 +700,7 @@ fn grid(
     members: &[&ExternalInstance],
     index: &mut usize,
 ) -> Element {
-    let look = look_for(launcher, members);
+    let look = look_for(launcher);
     let per_row = per_row(look);
     let plan = ctx.plan.read();
     let rows: Vec<Element> = members
@@ -880,10 +875,11 @@ fn client_split(
         .map(|i| import_key(i))
         .collect();
     let (parts, packs_text) = client_split_parts(source, &packs);
-    let lead = if parts.is_empty() {
-        String::new()
-    } else {
-        format!("{} · ", parts.join(" · "))
+    // No modpacks to point at: the line ends with what is already said
+    let lead = match (parts.is_empty(), packs.is_empty()) {
+        (true, _) => String::new(),
+        (false, true) => parts.join(" · "),
+        (false, false) => format!("{} · ", parts.join(" · ")),
     };
     let words = |text: String| {
         label()
