@@ -10,6 +10,7 @@ use super::frame::keyboard_ring;
 use super::plan::{SourcePlan, Stage};
 use super::source::{
     GRID_GAP, PickCard, PickLogo, card_rows, folder_action, logo_tile, pick_launcher_folder,
+    supported_section,
 };
 use super::sources::{
     install_folder, install_folder_of, instances_text, launcher_logo, newest_of, played_ago,
@@ -150,13 +151,20 @@ pub(crate) fn another_body(ctx: &ImportCtx) -> Element {
             .into_element()
         })
         .collect();
-    let pick_folder: EventHandler<()> = {
+    // The same ways in as the first screen: point at a folder, or name the
+    // launcher first, from every one OneClient reads
+    let pick_for: EventHandler<Option<ExternalLauncher>> = {
         let listed = ctx.sources.clone();
         let extra = ctx.extra;
         let starter = ctx.starter();
-        EventHandler::new(move |()| {
-            pick_launcher_folder(extra, listed.clone(), starter.clone(), Stage::Another, None);
+        (move |wanted: Option<ExternalLauncher>| {
+            pick_launcher_folder(extra, listed.clone(), starter.clone(), Stage::Another, wanted);
         })
+        .into()
+    };
+    let pick_folder: EventHandler<()> = {
+        let pick_for = pick_for.clone();
+        EventHandler::new(move |()| pick_for.call(None))
     };
 
     let mut body = rect()
@@ -196,6 +204,7 @@ pub(crate) fn another_body(ctx: &ImportCtx) -> Element {
             ))),
     )
     .child(folder_action(pick_folder, ctx.folder_error.read().clone()))
+    .maybe_child(supported_section(&ctx.sources, pick_for))
     .into_element()
 }
 

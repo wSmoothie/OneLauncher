@@ -2259,7 +2259,6 @@
   "oneclient.onboarding.import.steps.bring": "What comes along",
   "oneclient.onboarding.import.steps.instances": "Instances",
   "oneclient.onboarding.import.steps.more": "More launchers",
-  "oneclient.onboarding.import.tally.measuring": "%s instances · measuring…",
   "oneclient.onboarding.import.tally.into": "%s into OneClient",
   "oneclient.onboarding.import.tally.new.one": "1 new instance",
   "oneclient.onboarding.import.tally.new.other": "%s new instances",

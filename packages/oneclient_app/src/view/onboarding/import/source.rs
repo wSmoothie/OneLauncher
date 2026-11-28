@@ -489,7 +489,7 @@ fn supported_columns() -> usize {
 /// The supported launchers that were not found, so a player can see theirs
 /// is supported before pointing at its folder. Pressing one opens the
 /// folder picker
-fn supported_section(
+pub(crate) fn supported_section(
     sources: &[ExternalDetection],
     on_pick: EventHandler<Option<ExternalLauncher>>,
 ) -> Option<Element> {

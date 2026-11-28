@@ -67,6 +67,8 @@ pub(crate) struct ImportCtx {
     pub(crate) toast: State<Option<Toast>>,
     pub(crate) search: State<String>,
     pub(crate) show_unsupported: State<bool>,
+    /// Prism groups folded away by name
+    pub(crate) collapsed: State<Vec<String>>,
     pub(crate) folder_error: State<Option<String>>,
     pub(crate) extra: State<Vec<ExternalDetection>>,
     /// The instance grid's scroll, so "2 modpacks selected" can show them
@@ -231,6 +233,7 @@ impl Component for OnboardingImport {
             toast: ui.toast,
             search: ui.search,
             show_unsupported: ui.show_unsupported,
+            collapsed: ui.collapsed,
             folder_error: ui.folder_error,
             extra,
             scroll: ui.scroll,
@@ -321,6 +324,7 @@ pub(crate) struct ImportUi {
     pub(crate) toast: State<Option<Toast>>,
     pub(crate) search: State<String>,
     pub(crate) show_unsupported: State<bool>,
+    pub(crate) collapsed: State<Vec<String>>,
     pub(crate) folder_error: State<Option<String>>,
     pub(crate) scroll: ScrollController,
     pub(crate) anchors: State<(f32, Option<f32>)>,
@@ -335,6 +339,7 @@ pub(crate) fn use_import_ui() -> ImportUi {
         toast: use_state(|| None),
         search: use_state(String::new),
         show_unsupported: use_state(|| false),
+        collapsed: use_state(Vec::new),
         folder_error: use_state(|| None),
         scroll: freya::prelude::use_scroll_controller(Default::default),
         anchors: use_state(|| (0., None)),

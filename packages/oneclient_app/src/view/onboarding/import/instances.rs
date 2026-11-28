@@ -8,7 +8,7 @@ use freya::prelude::*;
 use oneclient_core::{ExternalDetection, ExternalInstance, ExternalLauncher, SourceKind};
 
 use super::ImportCtx;
-use super::card::{InstanceCard, POSTER_H, row_height, status_text};
+use super::card::{CardLook, InstanceCard, status_text};
 use super::frame::{JumpScroll, SCROLL_GUTTER, keyboard_ring};
 use super::plan::{ImportKey, SourcePlan, importable, main_target};
 use super::poster::is_lunar_version;
@@ -26,16 +26,41 @@ const SEARCH_FROM: usize = 12;
 
 /// Three across in the step's column, two on narrow windows, so a card's
 /// footer keeps room for both its controls
-fn per_row(poster: bool) -> usize {
-    let width = Platform::get().current_window().root_size.read().width;
-    // A poster card needs room beside its poster for where it goes
-    let three_from = if poster { 1400. } else { 1000. };
-    if width >= three_from { 3 } else { 2 }
+fn per_row(look: CardLook) -> usize {
+    if onboarding_dense() {
+        let width = Platform::get().current_window().root_size.read().width;
+        return if width >= 1000. { 3 } else { 2 };
+    }
+    look.per_row()
 }
 
-/// A grid of Lunar's own versions: Lunar's poster cards, as in Lunar
-fn poster_grid(members: &[&ExternalInstance]) -> bool {
-    !onboarding_dense() && !members.is_empty() && members.iter().all(|i| is_lunar_version(i))
+/// Launchers that draw their instances as Prism does
+fn prism_like(launcher: ExternalLauncher) -> bool {
+    matches!(
+        launcher,
+        ExternalLauncher::Prism | ExternalLauncher::MultiMc | ExternalLauncher::PolyMc
+    )
+}
+
+/// How a grid's cards look: the way the launcher they come from draws them
+fn look_for(launcher: ExternalLauncher, members: &[&ExternalInstance]) -> CardLook {
+    if onboarding_dense() {
+        return CardLook::Banner;
+    }
+    match launcher {
+        ExternalLauncher::Lunar
+            if !members.is_empty() && members.iter().all(|i| is_lunar_version(i)) =>
+        {
+            CardLook::Poster
+        }
+        // Lunar's modpacks come with their own art
+        ExternalLauncher::Lunar => CardLook::Banner,
+        // Feather's players are on Dawn now, which draws them both
+        ExternalLauncher::Dawn | ExternalLauncher::Feather => CardLook::Dawn,
+        launcher if prism_like(launcher) => CardLook::Cell,
+        // Everyone else: the instance's own icon, never a stand-in banner
+        _ => CardLook::Tile,
+    }
 }
 
 /// A launcher's own groups only help once there are enough instances to
@@ -82,7 +107,10 @@ fn groups<'a>(
             names.push(group.clone());
         }
     }
-    if names.len() < 2 || shown.len() < GROUP_FROM {
+    // Prism always shows its groups, "Ungrouped" too; elsewhere they only
+    // help once there are enough instances to sort
+    let as_prism = prism_like(launcher) && !names.is_empty();
+    if !as_prism && (names.len() < 2 || shown.len() < GROUP_FROM) {
         return vec![(None, shown.to_vec())];
     }
     let mut out: Vec<(Option<String>, Vec<&ExternalInstance>)> = names
@@ -141,6 +169,7 @@ pub(crate) fn instances_body(
     // A client's modpacks are their own group, below its own versions
     let packs_group = client && grouped.len() == 2;
     let mut index = 0usize;
+    let collapsible = prism_like(detection.launcher);
     for (i, (name, members)) in grouped.iter().enumerate() {
         if let Some(name) = name {
             // The client's own versions carry its logo, as in the client
@@ -153,9 +182,15 @@ pub(crate) fn instances_body(
                 members,
                 packs_group && i == 1,
                 logo,
+                collapsible,
             ));
+            // A folded group, as in Prism, keeps its cards out of sight
+            if collapsible && ctx.collapsed.read().contains(name) {
+                index += members.len();
+                continue;
+            }
         }
-        body.push(grid(ctx, source, members, &mut index));
+        body.push(grid(ctx, source, detection.launcher, members, &mut index));
     }
     if shown.is_empty() && searching {
         let mut search = ctx.search;
@@ -537,8 +572,10 @@ fn group_header(
     members: &[&ExternalInstance],
     packs: bool,
     logo: Option<ExternalLauncher>,
+    collapsible: bool,
 ) -> Element {
     let keys: Vec<ImportKey> = members.iter().map(|i| import_key(i)).collect();
+    let folded = collapsible && ctx.collapsed.read().iter().any(|n| n == name);
     let chosen = keys
         .iter()
         .filter(|k| source.picks.get(*k).is_some_and(|p| p.selected))
@@ -558,14 +595,22 @@ fn group_header(
         .spacing(12.)
         .padding(Gaps::new(6., 0., 0., 0.))
         .maybe_child(logo.map(|launcher| launcher_logo(launcher, 20.)))
-        .child(
+        .child(if collapsible {
+            GroupToggle {
+                name: name.to_string(),
+                folded,
+                collapsed: ctx.collapsed,
+            }
+            .into_element()
+        } else {
             label()
                 .text(name.to_string())
                 .font_size(text_size(14.))
                 .font_weight(FontWeight::SEMI_BOLD)
                 .max_lines(1)
-                .color(colors::fg_primary()),
-        )
+                .color(colors::fg_primary())
+                .into_element()
+        })
         .child(
             label()
                 .text(tf(
@@ -587,14 +632,81 @@ fn group_header(
         .into_element()
 }
 
+/// "▾ SMP": a Prism group's name, which folds the group away as in Prism
+#[derive(PartialEq)]
+struct GroupToggle {
+    name: String,
+    folded: bool,
+    collapsed: State<Vec<String>>,
+}
+
+impl Component for GroupToggle {
+    fn render(&self) -> impl IntoElement {
+        let a11y_id = use_a11y();
+        let focus = use_focus(a11y_id);
+        let mut hovering = use_state(|| false);
+        let mut collapsed = self.collapsed;
+        let name = self.name.clone();
+        rect()
+            .horizontal()
+            .cross_align(Alignment::Center)
+            .spacing(6.)
+            .padding(Gaps::new_symmetric(3., 6.))
+            .corner_radius(rounded(7.))
+            .background(if *hovering.read() {
+                colors::component_bg_hover()
+            } else {
+                Color::TRANSPARENT
+            })
+            .border(keyboard_ring(focus()))
+            .a11y_id(a11y_id)
+            .a11y_focusable(true)
+            .a11y_role(AccessibilityRole::Button)
+            .a11y_builder({
+                let folded = self.folded;
+                move |node| node.set_expanded(!folded)
+            })
+            .cursor(CursorIcon::Pointer)
+            .on_pointer_enter(move |_| hovering.set(true))
+            .on_pointer_leave(move |_| hovering.set(false))
+            .on_press(move |_| {
+                let mut list = collapsed.write();
+                match list.iter().position(|n| *n == name) {
+                    Some(at) => {
+                        list.remove(at);
+                    }
+                    None => list.push(name.clone()),
+                }
+            })
+            .child(
+                Icon::new(if self.folded {
+                    IconType::ChevronRight
+                } else {
+                    IconType::ChevronDown
+                })
+                .size(16.)
+                .color(colors::fg_secondary_readable()),
+            )
+            .child(
+                label()
+                    .text(self.name.clone())
+                    .font_size(text_size(14.))
+                    .font_weight(FontWeight::SEMI_BOLD)
+                    .max_lines(1)
+                    .color(colors::fg_primary()),
+            )
+    }
+}
+
 fn grid(
     ctx: &ImportCtx,
     source: &SourcePlan,
+    launcher: ExternalLauncher,
     members: &[&ExternalInstance],
     index: &mut usize,
 ) -> Element {
-    let poster = poster_grid(members);
-    let per_row = per_row(poster);
+    let look = look_for(launcher, members);
+    let per_row = per_row(look);
     let plan = ctx.plan.read();
     let rows: Vec<Element> = members
         .chunks(per_row)
@@ -635,7 +747,7 @@ fn grid(
                         toast: ctx.toast,
                         names: ctx.names.clone(),
                         index: *index,
-                        poster,
+                        look,
                     }
                     .into_element(),
                 );
@@ -645,7 +757,7 @@ fn grid(
                 cards,
                 per_row,
                 open: any_selected,
-                poster,
+                look,
             }
             .into_element()
         })
@@ -665,8 +777,7 @@ struct CardRow {
     cards: Vec<Element>,
     per_row: usize,
     open: bool,
-    /// Poster cards keep one height, picked or not
-    poster: bool,
+    look: CardLook,
 }
 
 impl Component for CardRow {
@@ -687,15 +798,22 @@ impl Component for CardRow {
         } else {
             anim.get().value()
         };
-        let height = if self.poster {
-            POSTER_H
-        } else {
-            row_height(false) + (row_height(true) - row_height(false)) * p
+        // A tile's icon is as tall as the card is wide: the row's height
+        // follows its width
+        let mut width = use_state(|| 0f32);
+        let gaps = GRID_GAP * (self.per_row.saturating_sub(1)) as f32;
+        let card_w = match *width.read() {
+            w if w > 0. => (w - gaps) / self.per_row as f32,
+            _ => 200.,
         };
+        let height = self.look.row_height(card_w, p);
         let mut line = rect()
             .horizontal()
             .width(Size::fill())
             .height(Size::px(height))
+            .on_sized(move |e: Event<SizedEventData>| {
+                width.set_if_modified(e.area.width());
+            })
             .content(Content::Flex)
             .spacing(GRID_GAP);
         for card in &self.cards {
@@ -842,7 +960,11 @@ pub(crate) fn tally_text(source: &SourcePlan, bytes: Option<u64>, client: bool) 
             "oneclient.onboarding.import.tally.other",
             &[&n, &size_text(bytes)],
         ),
-        None => tf("oneclient.onboarding.import.tally.measuring", &[&n]),
+        None => format!(
+            "{} · {}",
+            super::sources::instances_text(n),
+            t("oneclient.onboarding.import.tally.measuring_short")
+        ),
     }
 }
 

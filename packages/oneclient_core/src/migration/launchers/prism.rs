@@ -400,10 +400,10 @@ async fn read_instance(
         .find(|path| path.is_dir())
         .unwrap_or_else(|| dir.join("minecraft"));
 
-    let icon = match cfg.get("iconKey") {
-        Some(key) => find_icon(source.icons_dir, key),
-        None => None,
-    };
+    let icon_key = cfg.get("iconKey").unwrap_or("default");
+    let icon = find_icon(source.icons_dir, icon_key);
+    // No file: one of Prism's own icons, which the import screens draw
+    let builtin_icon = icon.is_none().then(|| icon_key.to_string());
 
     let mut settings = read_settings(&cfg);
     settings.java_major = java_major(&cfg, source.root).await;
@@ -430,6 +430,7 @@ async fn read_instance(
                 .number::<i64>("lastLaunchTime")
                 .filter(|ms| *ms > 0)
                 .map(|ms| ms / 1000),
+            builtin_icon,
             ..ImportHints::default()
         },
     }))
@@ -656,6 +657,7 @@ mod tests {
         assert_eq!(instance.loader_version.as_deref(), Some("0.16.5"));
         assert_eq!(instance.game_dir, root.join("instances/fabric/.minecraft"));
         assert_eq!(instance.icon, Some(root.join("icons/custom.png")));
+        assert_eq!(instance.hints.builtin_icon, None);
         assert_eq!(instance.groups, vec!["Modded".to_string()]);
         assert_eq!(instance.played_secs, 3600);
         assert_eq!(instance.settings.mem_max, Some(6144));

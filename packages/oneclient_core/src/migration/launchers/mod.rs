@@ -372,6 +372,9 @@ pub struct ImportHints {
     /// The client whose logo marks the profile, when it is not the
     /// launcher's own (Lunar runs Badlion and plain vanilla profiles too)
     pub badge: Option<ExternalLauncher>,
+    /// One of the launcher's own icons, which it keeps inside the app rather
+    /// than as a file: Prism's `grass`, `flame`, `enderman_legacy` and so on
+    pub builtin_icon: Option<String>,
 }
 
 impl ExternalInstance {

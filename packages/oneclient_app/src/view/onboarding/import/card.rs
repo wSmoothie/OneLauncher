@@ -14,7 +14,10 @@ use super::Toast;
 use super::frame::keyboard_ring;
 use super::plan::{ImportKey, ImportPlan, InstancePick, SourceId, features_possible};
 use super::poster::{poster_asset, poster_image};
-use super::sources::{count_text, details_line, launcher_logo, loader_pill, played_ago};
+use super::sources::{
+    count_text, details_line, is_client_build, launcher_logo, loader_asset, loader_pill, loader_text,
+    played_ago,
+};
 use crate::components::{
     ART_PREVIEW_EDGE, DynamicArt, Icon, IconType, Spinner, TooltipPlacement, switch_a11y,
     toggle_controlled, use_tooltip_anchor,
@@ -37,6 +40,55 @@ pub(crate) const DENSE_FOOTER_H: f32 = 36.;
 pub(crate) const POSTER_H: f32 = 204.;
 const POSTER_W: f32 = 153.;
 const AVATAR: f32 = 44.;
+/// Modrinth's library tile: the icon square across the card, text under it.
+/// The row is `card width + TILE_EXTRA` tall, which keeps the icon square
+pub(crate) const TILE_EXTRA: f32 = 72.;
+const TILE_PAD: f32 = 12.;
+/// Prism's icon view: the icon, the name under it
+pub(crate) const CELL_H: f32 = 156.;
+const CELL_ICON: f32 = 64.;
+/// Where it goes and the features switch, one above the other, under a
+/// tile or a cell
+pub(crate) const STACK_FOOTER_H: f32 = 68.;
+
+/// How a source's instances are drawn: the way their own launcher draws
+/// them, so they are recognised at a glance
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CardLook {
+    /// A wide picture over the name: Lunar's modpacks, with their art
+    Banner,
+    /// Lunar's version poster beside the name
+    Poster,
+    /// Modrinth App's library tile: a big icon, the name under it
+    Tile,
+    /// Prism's icon view: a small icon, the name centred under it
+    Cell,
+    /// Dawn's (and Feather's) profile card: a banner with the profile's
+    /// icon in its corner, the name, and the loader under it
+    Dawn,
+}
+
+impl CardLook {
+    pub(crate) fn per_row(self) -> usize {
+        match self {
+            Self::Banner | Self::Poster | Self::Dawn => 3,
+            Self::Tile | Self::Cell => 5,
+        }
+    }
+
+    /// How tall a row of these cards is, for cards `card_w` wide, with its
+    /// footers `open` (0 to 1) as cards in it are picked
+    pub(crate) fn row_height(self, card_w: f32, open: f32) -> f32 {
+        match self {
+            Self::Banner | Self::Dawn => {
+                row_height(false) + (row_height(true) - row_height(false)) * open
+            }
+            Self::Poster => POSTER_H,
+            Self::Tile => card_w + TILE_EXTRA + STACK_FOOTER_H * open,
+            Self::Cell => CELL_H + STACK_FOOTER_H * open,
+        }
+    }
+}
 /// Cards after this many arrive with the grid instead of one by one
 const STAGGERED: usize = 12;
 
@@ -68,8 +120,8 @@ pub(crate) struct InstanceCard {
     /// Names by import key, for saying who lost a version
     pub(crate) names: Vec<(ImportKey, String)>,
     pub(crate) index: usize,
-    /// One of Lunar's own versions, in a grid of them: Lunar's poster card
-    pub(crate) poster: bool,
+    /// How the source's own launcher draws it
+    pub(crate) look: CardLook,
 }
 
 impl Component for InstanceCard {
@@ -94,6 +146,8 @@ impl Component for InstanceCard {
                 colors::component_bg_hover(),
                 colors::component_border_hover(),
             )
+        } else if self.look == CardLook::Cell && !dense {
+            (Color::TRANSPARENT, Color::TRANSPARENT)
         } else {
             (colors::component_bg(), colors::component_border())
         };
@@ -181,10 +235,19 @@ impl Component for InstanceCard {
             card.child(self.dense_row(selected))
                 .maybe_child(footer)
                 .into_element()
-        } else if self.poster {
+        } else if self.look == CardLook::Poster {
             card.horizontal()
                 .child(self.poster_art())
                 .child(self.poster_side(selected, footer_p))
+                .into_element()
+        } else if self.look == CardLook::Tile {
+            card.child(self.tile(selected))
+                .maybe_child(self.stacked_footer(selected, footer_p, true))
+                .into_element()
+        } else if self.look == CardLook::Cell {
+            card.child(self.cell(selected))
+                .child(rect().height(Size::flex(1.)))
+                .maybe_child(self.stacked_footer(selected, footer_p, true))
                 .into_element()
         } else {
             card.child(self.banner(selected))
@@ -211,14 +274,33 @@ impl InstanceCard {
             None => version_art(&instance.mc_version).into_element(),
         };
         let unsupported = instance.unsupported_loader.is_some();
+        // Dawn puts the profile's icon in the banner's corner, so the tick
+        // goes to the other one
+        let dawn = self.look == CardLook::Dawn;
+        let icon = Avatar {
+            instance: instance.clone(),
+            size: Some(40.),
+            round: true,
+            backdrop: false,
+        };
+        let icon = (dawn && icon.has_picture()).then(|| {
+            rect()
+                .position(Position::new_absolute().left(12.).top(12.))
+                .layer(Layer::Relative(2))
+                .child(icon)
+                .into_element()
+        });
+        let tick = Position::new_absolute().top(10.);
+        let tick = if dawn { tick.right(10.) } else { tick.left(10.) };
 
         rect()
             .width(Size::fill())
             .height(Size::px(BANNER_H))
             .child(art)
+            .maybe_child(icon)
             .maybe_child((!unsupported).then(|| {
                 rect()
-                    .position(Position::new_absolute().left(10.).top(10.))
+                    .position(tick)
                     .layer(Layer::Relative(2))
                     .padding(Gaps::new_all(4.))
                     .corner_radius(rounded(8.))
@@ -226,7 +308,7 @@ impl InstanceCard {
                     .child(check_box(selected))
                     .into_element()
             }))
-            .maybe_child(loader_pill(instance).map(|pill| {
+            .maybe_child(loader_pill(instance).filter(|_| !dawn).map(|pill| {
                 rect()
                     .position(Position::new_absolute().right(10.).top(10.))
                     .layer(Layer::Relative(2))
@@ -263,32 +345,7 @@ impl InstanceCard {
     fn poster_side(&self, selected: bool, footer_p: f32) -> Element {
         let instance = &self.instance;
         let client = instance.hints.badge.unwrap_or(instance.launcher);
-        let footer = (selected || footer_p > 0.01).then(|| {
-            rect()
-                .vertical()
-                .width(Size::fill())
-                .opacity(footer_p)
-                .interactive(selected)
-                .child(
-                    rect()
-                        .width(Size::fill())
-                        .height(Size::px(1.))
-                        .background(colors::brand().with_a(60)),
-                )
-                .child(
-                    rect()
-                        .width(Size::fill())
-                        .padding(Gaps::new(5., 8., 0., 6.))
-                        .child(self.destination()),
-                )
-                .child(
-                    rect()
-                        .width(Size::fill())
-                        .padding(Gaps::new(0., 8., 6., 14.))
-                        .child(self.features()),
-                )
-                .into_element()
-        });
+        let footer = self.stacked_footer(selected, footer_p, false);
         rect()
             .vertical()
             .width(Size::flex(1.))
@@ -340,6 +397,156 @@ impl InstanceCard {
             .into_element()
     }
 
+    /// Where it goes over the features switch, for cards too narrow to have
+    /// them side by side. `grows`: it opens with its row, clipped, rather
+    /// than into room the card keeps for it
+    fn stacked_footer(&self, selected: bool, footer_p: f32, grows: bool) -> Option<Element> {
+        (selected || footer_p > 0.01).then(|| {
+            let mut footer = rect()
+                .vertical()
+                .width(Size::fill())
+                .opacity(footer_p)
+                .interactive(selected);
+            if grows {
+                footer = footer
+                    .height(Size::px(STACK_FOOTER_H * footer_p))
+                    .overflow(Overflow::Clip);
+            }
+            footer
+                .child(
+                    rect()
+                        .width(Size::fill())
+                        .height(Size::px(1.))
+                        .background(colors::brand().with_a(60)),
+                )
+                .child(
+                    rect()
+                        .width(Size::fill())
+                        .padding(Gaps::new(5., 8., 0., 6.))
+                        .child(self.destination()),
+                )
+                .child(
+                    rect()
+                        .width(Size::fill())
+                        .padding(Gaps::new(0., 8., 6., 14.))
+                        .child(self.features()),
+                )
+                .into_element()
+        })
+    }
+
+    /// Modrinth App's library tile: the icon square across the top, the
+    /// name, "Fabric 1.21.11", and what it has and when it was played
+    fn tile(&self, selected: bool) -> Element {
+        let instance = &self.instance;
+        let unsupported = instance.unsupported_loader.is_some();
+        rect()
+            .vertical()
+            .width(Size::fill())
+            .height(Size::flex(1.))
+            .content(Content::Flex)
+            .child(
+                rect()
+                    .width(Size::fill())
+                    .height(Size::flex(1.))
+                    .padding(Gaps::new(TILE_PAD, TILE_PAD, 0., TILE_PAD))
+                    .child(
+                        rect()
+                            .width(Size::fill())
+                            .height(Size::fill())
+                            .corner_radius(rounded(12.))
+                            .overflow(Overflow::Clip)
+                            .border(
+                                border_all_color(1., colors::component_border())
+                                    .alignment(BorderAlignment::Inner),
+                            )
+                            .child(Avatar {
+                                instance: instance.clone(),
+                                size: None,
+                                round: false,
+                                backdrop: true,
+                            })
+                            .maybe_child((!unsupported).then(|| {
+                                rect()
+                                    .position(Position::new_absolute().left(8.).top(8.))
+                                    .layer(Layer::Relative(2))
+                                    .padding(Gaps::new_all(4.))
+                                    .corner_radius(rounded(8.))
+                                    .background(colors::page().with_a(170))
+                                    .child(check_box(selected))
+                                    .into_element()
+                            })),
+                    ),
+            )
+            .child(
+                rect()
+                    .vertical()
+                    .width(Size::fill())
+                    .padding(Gaps::new(10., 14., 12., 14.))
+                    .spacing(4.)
+                    .child(
+                        label()
+                            .text(instance.name.clone())
+                            .font_size(text_size(14.5))
+                            .font_weight(FontWeight::BOLD)
+                            .max_lines(1)
+                            .text_overflow(TextOverflow::Ellipsis)
+                            .width(Size::fill())
+                            .color(colors::fg_primary()),
+                    )
+                    .child(loader_line(instance, false))
+                    .child(detail_label(tile_status(instance))),
+            )
+            .into_element()
+    }
+
+    /// Prism's icon view: the instance's icon, its name under it, centred,
+    /// and "Fabric 1.21.4" under that
+    fn cell(&self, selected: bool) -> Element {
+        let instance = &self.instance;
+        let unsupported = instance.unsupported_loader.is_some();
+        rect()
+            .vertical()
+            .width(Size::fill())
+            .height(Size::px(CELL_H))
+            .cross_align(Alignment::Center)
+            .padding(Gaps::new(14., 10., 0., 10.))
+            .child(Avatar {
+                instance: instance.clone(),
+                size: Some(CELL_ICON),
+                round: false,
+                backdrop: false,
+            })
+            .child(
+                label()
+                    .text(instance.name.clone())
+                    .font_size(text_size(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .max_lines(2)
+                    .text_overflow(TextOverflow::Ellipsis)
+                    .text_align(TextAlign::Center)
+                    .width(Size::fill())
+                    .margin(Gaps::new(8., 0., 0., 0.))
+                    .color(colors::fg_primary()),
+            )
+            .child(
+                rect()
+                    .width(Size::fill())
+                    .margin(Gaps::new(3., 0., 0., 0.))
+                    .main_align(Alignment::Center)
+                    .horizontal()
+                    .child(loader_line(instance, true)),
+            )
+            .maybe_child((!unsupported).then(|| {
+                rect()
+                    .position(Position::new_absolute().left(8.).top(8.))
+                    .layer(Layer::Relative(2))
+                    .child(check_box(selected))
+                    .into_element()
+            }))
+            .into_element()
+    }
+
     fn destination(&self) -> Destination {
         Destination {
             instance: self.instance.clone(),
@@ -371,9 +578,12 @@ impl InstanceCard {
         let instance = &self.instance;
         let avatar = Avatar {
             instance: instance.clone(),
-            size: AVATAR,
+            size: Some(AVATAR),
+            round: true,
+            backdrop: true,
         };
-        let has_avatar = avatar.has_picture();
+        let dawn = self.look == CardLook::Dawn;
+        let has_avatar = avatar.has_picture() && !dawn;
 
         rect()
             .vertical()
@@ -415,8 +625,12 @@ impl InstanceCard {
                     .child(
                         label()
                             .text(instance.name.clone())
-                            .font_size(text_size(14.5))
-                            .font_weight(FontWeight::SEMI_BOLD)
+                            .font_size(text_size(if dawn { 15.5 } else { 14.5 }))
+                            .font_weight(if dawn {
+                                FontWeight::BOLD
+                            } else {
+                                FontWeight::SEMI_BOLD
+                            })
                             .max_lines(1)
                             .text_overflow(TextOverflow::Ellipsis)
                             .width(Size::flex(1.))
@@ -429,8 +643,16 @@ impl InstanceCard {
                     .width(Size::fill())
                     .spacing(3.)
                     .padding(Gaps::new(8., 0., 0., 0.))
-                    .child(meta_line(instance))
-                    .child(detail_label(status_text(instance))),
+                    .child(if dawn {
+                        loader_line(instance, false)
+                    } else {
+                        meta_line(instance)
+                    })
+                    .child(detail_label(if dawn {
+                        tile_status(instance)
+                    } else {
+                        status_text(instance)
+                    })),
             )
             .into_element()
     }
@@ -440,7 +662,9 @@ impl InstanceCard {
         let unsupported = instance.unsupported_loader.is_some();
         let avatar = Avatar {
             instance: instance.clone(),
-            size: 36.,
+            size: Some(36.),
+            round: true,
+            backdrop: true,
         };
         // Lunar's own versions show a small copy of their poster
         let poster = poster_asset(instance).and_then(|asset| poster_image(&asset));
@@ -527,6 +751,53 @@ fn version_art(version: &str) -> DynamicArt {
         None => DynamicArt::fallback(),
     }
     .max_edge(ART_PREVIEW_EDGE)
+}
+
+/// "Fabric 1.21.11" with the loader's mark, as Modrinth and Prism say it
+fn loader_line(instance: &ExternalInstance, small: bool) -> Element {
+    // A modpack's chip says "Modpack"; here it is named by its loader
+    let mark = (!is_client_build(instance))
+        .then(|| loader_asset(instance.loader))
+        .flatten()
+        .and_then(|asset| {
+        crate::AppAssets::get_bytes(asset).map(|bytes| {
+            ImageViewer::new((asset, bytes))
+                .width(Size::px(13.))
+                .height(Size::px(13.))
+                .aspect_ratio(AspectRatio::Min)
+                .into_element()
+        })
+    });
+    let text = format!("{} {}", loader_text(instance), instance.mc_version);
+    rect()
+        .horizontal()
+        .cross_align(Alignment::Center)
+        .spacing(5.)
+        .maybe_child(mark)
+        .child(
+            label()
+                .text(text)
+                .font_size(text_size(if small { 11.5 } else { 12.5 }))
+                .font_weight(FontWeight::MEDIUM)
+                .max_lines(1)
+                .text_overflow(TextOverflow::Ellipsis)
+                .color(colors::fg_secondary_readable()),
+        )
+        .into_element()
+}
+
+/// `32 mods · played 70d ago`
+fn tile_status(instance: &ExternalInstance) -> String {
+    let status = status_text(instance);
+    if instance.unsupported_loader.is_some() || instance.hints.mods == 0 {
+        return status;
+    }
+    let mods = count_text(
+        instance.hints.mods,
+        "oneclient.onboarding.import.mods.one",
+        "oneclient.onboarding.import.mods.other",
+    );
+    format!("{mods} · {status}")
 }
 
 /// `26.2 · 14 mods · 32 worlds`: the client is in the logo and name beside
@@ -636,12 +907,18 @@ pub(crate) fn tri_check(all: bool, some: bool) -> Element {
         .into_element()
 }
 
-/// The instance's own picture: its icon from the other launcher or its
-/// modpack's icon online. Nothing else stands in for it
+/// The instance's own picture: its icon from the other launcher, one of the
+/// launcher's built-in icons, or its modpack's icon online
 #[derive(PartialEq)]
 struct Avatar {
     instance: ExternalInstance,
-    size: f32,
+    /// `None` fills its box
+    size: Option<f32>,
+    /// Rounded and on a backing, as an avatar; else drawn as it is
+    round: bool,
+    /// Without a picture, a cube on a dark tile as Modrinth shows it, rather
+    /// than nothing
+    backdrop: bool,
 }
 
 impl Avatar {
@@ -657,8 +934,24 @@ impl Avatar {
     }
 
     fn has_picture(&self) -> bool {
-        self.instance.icon.is_some() || self.remote_project().is_some()
+        self.instance.icon.is_some()
+            || self.remote_project().is_some()
+            || builtin_icon(&self.instance).is_some()
     }
+}
+
+/// One of Prism's own icons (`grass`, `enderman_legacy`), as bundled from
+/// Prism; a key it doesn't know is Prism's default, the grass block
+fn builtin_icon(instance: &ExternalInstance) -> Option<(String, bytes::Bytes)> {
+    let key = instance.hints.builtin_icon.as_deref()?;
+    let key = if key == "default" { "grass" } else { key };
+    [
+        format!("launchers/prism-icons/{key}.svg"),
+        format!("launchers/prism-icons/{key}.png"),
+        "launchers/prism-icons/grass.svg".to_string(),
+    ]
+    .into_iter()
+    .find_map(|asset| crate::AppAssets::get_bytes(&asset).map(|bytes| (asset, bytes)))
 }
 
 impl Component for Avatar {
@@ -683,6 +976,10 @@ impl Component for Avatar {
             }
         });
 
+        let builtin = use_hook({
+            let instance = self.instance.clone();
+            move || builtin_icon(&instance)
+        });
         let picture: Element = match (&local, loaded_image(url.as_deref(), &icon_query)) {
             (Some((key, bytes, small)), _) => ImageViewer::new((key.clone(), bytes.clone()))
                 .width(Size::fill())
@@ -702,19 +999,50 @@ impl Component for Avatar {
                 .aspect_ratio(AspectRatio::Max)
                 .image_cover(ImageCover::Center)
                 .into_element(),
-            (None, None) => rect()
-                .width(Size::fill())
-                .height(Size::fill())
-                .background(colors::page_elevated())
-                .into_element(),
+            (None, None) => match &builtin {
+                Some((key, bytes)) if key.ends_with(".svg") => {
+                    SvgViewer::new((key.clone(), bytes.clone()))
+                        .width(Size::fill())
+                        .height(Size::fill())
+                        .into_element()
+                }
+                Some((key, bytes)) => ImageViewer::new((key.clone(), bytes.clone()))
+                    .width(Size::fill())
+                    .height(Size::fill())
+                    .aspect_ratio(AspectRatio::Max)
+                    .image_cover(ImageCover::Center)
+                    .sampling_mode(SamplingMode::Nearest)
+                    .into_element(),
+                None if self.backdrop => rect()
+                    .center()
+                    .width(Size::fill())
+                    .height(Size::fill())
+                    .background(Color::from_rgb(0x26, 0x33, 0x38))
+                    .child(
+                        Icon::new(IconType::Cube01)
+                            .size(self.size.map_or(56., |s| s * 0.5))
+                            .color(Color::from_rgb(0x8d, 0x9a, 0x9f)),
+                    )
+                    .into_element(),
+                None => rect()
+                    .width(Size::fill())
+                    .height(Size::fill())
+                    .background(colors::page_elevated())
+                    .into_element(),
+            },
         };
-        rect()
-            .width(Size::px(self.size))
-            .height(Size::px(self.size))
-            .corner_radius(rounded(self.size * 0.27))
-            .overflow(Overflow::Clip)
-            .background(colors::page_elevated())
-            .child(picture)
+        let mut frame = match self.size {
+            Some(size) => rect().width(Size::px(size)).height(Size::px(size)),
+            None => rect().width(Size::fill()).height(Size::fill()),
+        };
+        if self.round {
+            let size = self.size.unwrap_or(44.);
+            frame = frame
+                .corner_radius(rounded(size * 0.27))
+                .overflow(Overflow::Clip)
+                .background(colors::page_elevated());
+        }
+        frame.child(picture)
     }
 }
 

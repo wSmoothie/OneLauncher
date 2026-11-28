@@ -301,7 +301,12 @@ pub(crate) fn loader_mark(instance: &ExternalInstance) -> Option<&'static str> {
     {
         return None;
     }
-    match instance.loader {
+    loader_asset(instance.loader)
+}
+
+/// A loader's mark, when OneClient ships one
+pub(crate) fn loader_asset(loader: GameLoader) -> Option<&'static str> {
+    match loader {
         GameLoader::Vanilla => Some("icons/vanilla.png"),
         GameLoader::Fabric => Some("icons/fabric.png"),
         GameLoader::Forge => Some("icons/forge.png"),
