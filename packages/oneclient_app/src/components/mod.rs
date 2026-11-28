@@ -159,7 +159,7 @@ pub use status_bar::StatusBar;
 pub use tab_bar::{TabBar, TabItem};
 pub use text_input::{TextInput, validate_memory, validate_number};
 pub use toasts::Toasts;
-pub use toggle::{toggle, toggle_controlled};
+pub use toggle::{switch_a11y, toggle, toggle_controlled};
 pub use tooltip::{TooltipHost, TooltipPlacement, use_provide_tooltips, use_tooltip_anchor};
 pub use unpublished_import_popup::UnpublishedImportPopup;
 pub use update_prompt::UpdatePromptOverlay;

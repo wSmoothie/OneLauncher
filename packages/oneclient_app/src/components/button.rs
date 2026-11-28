@@ -307,8 +307,14 @@ impl Component for Button {
             palette.background
         };
 
+        // Filled buttons pick their text against the fill they show right
+        // now: a pressed or hovered accent is a different colour than the
+        // resting one, and the label must read on each
         let foreground = if enabled() {
-            self.foreground.unwrap_or(palette.foreground)
+            self.foreground.unwrap_or(match self.variant {
+                ButtonVariant::Primary | ButtonVariant::Danger => colors::on_color(background),
+                _ => palette.foreground,
+            })
         } else {
             palette.disabled_foreground
         };

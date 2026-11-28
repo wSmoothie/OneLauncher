@@ -1,3 +1,4 @@
+use accesskit::Toggled;
 use freya::{
     animation::{AnimColor, AnimNum, Ease, Function, use_animation_transition},
     prelude::*,
@@ -21,6 +22,8 @@ pub fn toggle(value: State<bool>) -> impl IntoElement {
         disabled: false,
         focus_id: None,
         roomy: false,
+        name: None,
+        description: None,
     }
 }
 
@@ -32,6 +35,8 @@ pub fn toggle_disabled(value: State<bool>) -> impl IntoElement {
         disabled: true,
         focus_id: None,
         roomy: false,
+        name: None,
+        description: None,
     }
 }
 
@@ -42,6 +47,8 @@ pub fn toggle_controlled(on: bool, on_toggle: EventHandler<()>) -> ToggleControl
         disabled: false,
         focus_id: None,
         roomy: false,
+        name: None,
+        description: None,
     }
 }
 
@@ -52,6 +59,8 @@ pub struct ToggleControlled {
     disabled: bool,
     focus_id: Option<AccessibilityId>,
     roomy: bool,
+    name: Option<String>,
+    description: Option<String>,
 }
 
 impl ToggleControlled {
@@ -71,6 +80,19 @@ impl ToggleControlled {
         self.roomy = true;
         self
     }
+
+    /// What the switch turns on and off, for assistive technology: the
+    /// words beside it on screen
+    pub fn name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// What turning it on does, read after the name
+    pub fn description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
 }
 
 impl Component for ToggleControlled {
@@ -83,6 +105,8 @@ impl Component for ToggleControlled {
             disabled: self.disabled,
             focus_id: self.focus_id,
             roomy: self.roomy,
+            name: self.name.clone(),
+            description: self.description.clone(),
         }
     }
 }
@@ -94,6 +118,18 @@ struct Switch {
     disabled: bool,
     focus_id: Option<AccessibilityId>,
     roomy: bool,
+    name: Option<String>,
+    description: Option<String>,
+}
+
+/// A switch's state for assistive technology: its role, whether it is on,
+/// whether it can be used, and what it is called. Shared with switches drawn
+/// in a state they can't leave (locked on, or busy)
+pub fn switch_a11y(el: Rect, on: bool, enabled: bool, name: Option<String>) -> Rect {
+    el.a11y_role(AccessibilityRole::Switch)
+        .a11y_enabled(enabled)
+        .a11y_builder(move |node| node.set_toggled(Toggled::from(on)))
+        .map(name, |el, name| el.a11y_alt(name))
 }
 
 impl Component for Switch {
@@ -143,15 +179,18 @@ impl Component for Switch {
             t("oneclient.common.off")
         };
 
-        rect()
+        let switch = rect()
             .horizontal()
             .cross_align(Alignment::Center)
             // A target big enough to hit, around the drawn track
             .maybe(self.roomy, |el| el.padding(Gaps::new_symmetric(5., 0.)))
             .spacing(8.)
             .a11y_id(a11y_id)
-            .a11y_focusable(!disabled)
-            .a11y_role(AccessibilityRole::Switch)
+            .a11y_focusable(!disabled);
+        switch_a11y(switch, on, !disabled, self.name.clone())
+            .map(self.description.clone(), |el, description| {
+                el.a11y_builder(move |node| node.set_description(description))
+            })
             .maybe(!disabled, |el| {
                 el.cursor(CursorIcon::Pointer).on_press(move |_| {
                     on_press.call(());

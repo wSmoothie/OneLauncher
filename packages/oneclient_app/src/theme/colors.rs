@@ -282,6 +282,8 @@ const ON_LIGHT_BG: Rgb = (22, 30, 54);
 const ON_DARK_BG: Rgb = (213, 219, 255);
 
 const MIN_LIGHT_TEXT_CONTRAST: f32 = 3.;
+/// What labels on a filled control must reach against its fill
+const MIN_TEXT_CONTRAST: f32 = 4.5;
 
 fn luminance((r, g, b): Rgb) -> f32 {
     let linear = |channel: u8| {
@@ -305,19 +307,33 @@ fn needs_dark_text(background: Rgb) -> bool {
 }
 
 fn text_on(background: Rgb) -> Rgb {
-    if needs_dark_text(background) {
-        return dark_text_rgb();
-    }
-    // A tinted light text can fall just short on a mid-tone accent: lift it
-    // toward white until labels read at 4.5:1
-    let light = light_text_rgb();
+    pick_text(light_text_rgb(), dark_text_rgb(), background)
+}
+
+/// Light or dark text for `background`, whichever reaches 4.5:1 against it.
+/// A tinted light text that falls just short on a mid-tone fill is lifted
+/// toward white first; dark text is kept where light text never read well.
+/// When neither reaches it, the one that reads better
+fn pick_text(light: Rgb, dark: Rgb, background: Rgb) -> Rgb {
     let mut step = 0.;
-    loop {
+    let lifted = loop {
         let candidate = mix(light, (255, 255, 255), step);
-        if step >= 1. || contrast(candidate, background) >= 4.5 {
-            return candidate;
+        if step >= 1. || contrast(candidate, background) >= MIN_TEXT_CONTRAST {
+            break candidate;
         }
         step += 0.1;
+    };
+    let (on_light, on_dark) = (contrast(lifted, background), contrast(dark, background));
+    let light_too_dim = contrast(light, background) < MIN_LIGHT_TEXT_CONTRAST;
+    if light_too_dim && on_dark >= MIN_TEXT_CONTRAST {
+        return dark;
+    }
+    if on_light >= MIN_TEXT_CONTRAST {
+        lifted
+    } else if on_dark >= MIN_TEXT_CONTRAST || on_dark > on_light {
+        dark
+    } else {
+        lifted
     }
 }
 
@@ -516,4 +532,59 @@ pub fn selection_bg() -> Color {
 
 pub fn toast_action() -> Color {
     Color::from_rgb(155, 161, 166)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIGHT: Rgb = ON_DARK_BG;
+    const DARK: Rgb = ON_LIGHT_BG;
+
+    #[test]
+    fn text_on_a_fill_reads_at_4_5_in_every_state() {
+        // The default accent, hovered (darker) and pressed (lighter), and
+        // the danger fills
+        let brand = (0x2B, 0x4B, 0xFF);
+        let fills = [
+            brand,
+            mix(brand, (0, 0, 0), 0.13),
+            mix(brand, (255, 255, 255), 0.06),
+            (255, 68, 68),
+            (214, 52, 52),
+            (255, 86, 86),
+            // Mid-tone accents where white falls short and dark text wins
+            (0x3E, 0x8E, 0xF5),
+            (0x9A, 0x6B, 0xFF),
+            (0xE0, 0x8A, 0x1E),
+        ];
+        for fill in fills {
+            let text = pick_text(LIGHT, DARK, fill);
+            assert!(
+                contrast(text, fill) >= MIN_TEXT_CONTRAST,
+                "{fill:?}: {:.2}",
+                contrast(text, fill)
+            );
+        }
+    }
+
+    #[test]
+    fn the_pressed_accent_gets_its_own_text() {
+        // The light label tuned for the accent falls short on the lighter
+        // pressed fill; picked for that fill, it reads
+        let brand = (0x2B, 0x4B, 0xFF);
+        let pressed = mix(brand, (255, 255, 255), 0.06);
+        let tuned = pick_text(LIGHT, DARK, brand);
+        let own = pick_text(LIGHT, DARK, pressed);
+        assert!(contrast(own, pressed) >= MIN_TEXT_CONTRAST);
+        assert!(contrast(own, pressed) >= contrast(tuned, pressed));
+    }
+
+    #[test]
+    fn light_fills_keep_dark_text_and_dark_fills_light_text() {
+        assert_eq!(pick_text(LIGHT, DARK, (250, 250, 250)), DARK);
+        let on_navy = pick_text(LIGHT, DARK, (20, 24, 60));
+        assert!(contrast(on_navy, (20, 24, 60)) >= MIN_TEXT_CONTRAST);
+        assert_ne!(on_navy, DARK);
+    }
 }
