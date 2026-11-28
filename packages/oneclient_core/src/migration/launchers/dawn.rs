@@ -231,6 +231,7 @@ async fn read_profile(
         hints: ImportHints {
             client_profile: true,
             last_played: played.get(&profile.id).copied(),
+            shown_loader: Some(declared),
             ..ImportHints::default()
         },
     }
@@ -270,9 +271,8 @@ pub(super) async fn profile_banner() -> Option<PathBuf> {
 /// `<local data>/dawn/<install>/app/.../shell-desktop-*-assets.jar`, looked
 /// for a few folders deep
 fn art_jar() -> Option<PathBuf> {
-    let base = super::env_dir("DAWN_APP_DIR").or_else(|| {
-        directories::BaseDirs::new().map(|dirs| dirs.data_local_dir().join("dawn"))
-    })?;
+    let base = super::env_dir("DAWN_APP_DIR")
+        .or_else(|| directories::BaseDirs::new().map(|dirs| dirs.data_local_dir().join("dawn")))?;
     find_art_jar(&base, 5)
 }
 

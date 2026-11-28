@@ -1256,7 +1256,11 @@ mod tests {
         assert_eq!(plan.first.as_deref(), Some(prism.id.as_str()));
         assert!(plan.source(&lunar.id).is_none());
         assert_eq!(plan.screen().stage, Stage::Another);
-        assert!(plan.history.iter().all(|s| s.source.as_deref() != Some(lunar.id.as_str())));
+        assert!(
+            plan.history
+                .iter()
+                .all(|s| s.source.as_deref() != Some(lunar.id.as_str()))
+        );
 
         // The last one out: the step starts over
         plan.remove_source(&prism.id);

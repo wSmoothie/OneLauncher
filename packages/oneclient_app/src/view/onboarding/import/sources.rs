@@ -297,8 +297,7 @@ pub(crate) fn loader_chip(instance: &ExternalInstance) -> Option<String> {
 /// The loader's own mark for the chip beside its name; a modpack's chip
 /// and Quilt (no mark shipped) have words only
 pub(crate) fn loader_mark(instance: &ExternalInstance) -> Option<&'static str> {
-    if is_client_build(instance) || instance.linked_pack.is_some() || instance.hints.not_installed
-    {
+    if is_client_build(instance) || instance.linked_pack.is_some() || instance.hints.not_installed {
         return None;
     }
     loader_asset(instance.loader)

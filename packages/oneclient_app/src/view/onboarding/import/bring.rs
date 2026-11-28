@@ -1,6 +1,7 @@
 //! "What should come along?": what the picked instances hold, part by
 //! part, with one switch for all of it
 
+use freya::animation::{AnimNum, Function, OnCreation, use_animation};
 use freya::prelude::*;
 use oneclient_core::{ExternalLauncher, ImportSurvey, Part, PartFinding};
 
@@ -12,6 +13,7 @@ use super::plan::{ImportPlan, LARGE_TERRAIN_BYTES, SourcePlan};
 use super::source::GRID_GAP;
 use super::sources::{count_text, size_text};
 use crate::components::{Icon, IconType, TooltipPlacement, use_tooltip_anchor};
+use crate::hooks::use_onboarding_selection;
 use crate::i18n::{t, tf};
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
@@ -307,7 +309,12 @@ pub(crate) fn bring_body(
             None => t("oneclient.onboarding.import.bring.measuring").to_string(),
         },
         sized: total.is_some() && !on.is_empty(),
-        pills,
+        // Opened, the parts below say it all: the card keeps to its answer
+        pills: if *ctx.bring_open.read() {
+            Vec::new()
+        } else {
+            pills
+        },
         dense,
         on_press: EventHandler::new(move |()| {
             let mut plan = plan.write();
@@ -331,12 +338,6 @@ pub(crate) fn bring_body(
 
     let disk = total.map(|bytes| DiskWarning { bytes }.into_element());
 
-    let layouts_chosen = source
-        .settings_profiles
-        .as_ref()
-        .map_or(settings_layouts.len(), |c| {
-            c.len().min(settings_layouts.len())
-        });
     let layouts = (shown.contains(&Part::ClientSettings)
         && source.parts.contains(Part::ClientSettings)
         && settings_layouts.len() > 1)
@@ -350,81 +351,97 @@ pub(crate) fn bring_body(
             }
             .into_element()
         });
-    let mut layouts = layouts;
-
     let open = *ctx.bring_open.read();
-    let per_row = if onboarding_compact() { 2 } else { 3 };
-    let mut rows: Vec<Element> = Vec::new();
     let mut bring_open = ctx.bring_open;
     let off = shown.len() - on.len();
-    rows.push(
+    let mut rows: Vec<Element> = vec![
         Disclosure {
             open,
             text: if off == 0 {
                 t("oneclient.onboarding.import.bring.choose").to_string()
             } else {
-                tf(
-                    "oneclient.onboarding.import.bring.choose_off",
-                    &[&off],
-                )
+                tf("oneclient.onboarding.import.bring.choose_off", &[&off])
             },
             on_press: EventHandler::new(move |()| bring_open.toggle()),
         }
         .into_element(),
-    );
-    for chunk in shown.chunks(per_row).filter(|_| open) {
-        let row = {
-            let mut line = rect()
-                .horizontal()
-                .width(Size::fill())
-                .height(Size::px(if dense { 58. } else { 64. }))
-                .content(Content::Flex)
-                .spacing(GRID_GAP);
-            for part in chunk {
-                let finding = survey.get(*part).cloned();
-                // The HUD handoff is a few small files; its size says
-                // nothing, and nor does anything under a megabyte
-                let bytes = sizes
-                    .and_then(|s| s.get(*part))
-                    .and_then(|f| f.bytes)
-                    .filter(|_| *part != Part::ClientSettings);
-                let large =
-                    *part == Part::FarTerrain && bytes.is_some_and(|b| b > LARGE_TERRAIN_BYTES);
-                let meta = finding
-                    .as_ref()
-                    .map(|f| count_line(f, source, (layouts_chosen, settings_layouts.len())))
-                    .unwrap_or_default();
-                let names = finding.map(|f| f.names).unwrap_or_default();
-                line = line.child(rect().width(Size::flex(1.)).height(Size::fill()).child(
-                    PartTile {
+    ];
+    if open {
+        let mut layouts = layouts;
+        // Each panel goes under the shorter column, so the two stay level
+        let columns = if onboarding_compact() { 1 } else { 2 };
+        let mut stacks: Vec<(usize, Vec<Element>)> = vec![(0, Vec::new()); columns];
+        for (i, (title, parts)) in part_sections(&shown).into_iter().enumerate() {
+            let mut lines: Vec<Element> = parts
+                .iter()
+                .map(|part| {
+                    let finding = survey.get(*part).cloned();
+                    // The HUD handoff is a few small files; its size says
+                    // nothing, and nor does anything under a megabyte
+                    let bytes = sizes
+                        .and_then(|s| s.get(*part))
+                        .and_then(|f| f.bytes)
+                        .filter(|_| *part != Part::ClientSettings);
+                    let large =
+                        *part == Part::FarTerrain && bytes.is_some_and(|b| b > LARGE_TERRAIN_BYTES);
+                    let meta = match &finding {
+                        _ if large => t("oneclient.onboarding.import.bring.large").to_string(),
+                        _ if *part == Part::ClientSettings => count_text(
+                            layouts_on.max(1),
+                            "oneclient.onboarding.import.bring.layouts_short.one",
+                            "oneclient.onboarding.import.bring.layouts_short.other",
+                        ),
+                        Some(f) => count_line(f, source, (layouts_on, layouts_all)),
+                        None => String::new(),
+                    };
+                    PartRow {
                         part: *part,
                         title: part_label(*part, source.launcher),
-                        meta: if large {
-                            t("oneclient.onboarding.import.bring.large").to_string()
-                        } else {
-                            meta
-                        },
+                        meta,
                         size: bytes.filter(|b| *b >= MEGABYTE).map(size_text),
                         measuring: sizes.is_none() && *part != Part::ClientSettings,
                         on: source.parts.contains(*part),
-                        names,
+                        names: finding.map(|f| f.names).unwrap_or_default(),
                         source: source.id.clone(),
                         plan: ctx.plan,
-                    },
-                ));
+                    }
+                    .into_element()
+                })
+                .collect();
+            let mut weight = parts.len() + 1;
+            // The layouts are picked in their own panel, under its rows
+            if parts.contains(&Part::ClientSettings)
+                && let Some(picker) = layouts.take()
+            {
+                lines.push(picker);
+                weight += 2;
             }
-            for _ in chunk.len()..per_row {
-                line = line.child(rect().width(Size::flex(1.)));
-            }
-            line.into_element()
-        };
-        rows.push(row);
-        // The layouts are picked right under their tile
-        if chunk.contains(&Part::ClientSettings)
-            && let Some(picker) = layouts.take()
-        {
-            rows.push(picker);
+            let shortest = (0..columns).min_by_key(|c| stacks[*c].0).unwrap_or(0);
+            stacks[shortest].0 += weight;
+            stacks[shortest].1.push(
+                PartPanel {
+                    index: i,
+                    title,
+                    lines,
+                }
+                .into_element(),
+            );
         }
+        let mut line = rect()
+            .horizontal()
+            .width(Size::fill())
+            .content(Content::Flex)
+            .spacing(GRID_GAP);
+        for (_, panels) in stacks {
+            line = line.child(
+                rect()
+                    .vertical()
+                    .width(Size::flex(1.))
+                    .spacing(GRID_GAP)
+                    .children(panels),
+            );
+        }
+        rows.push(line.into_element());
     }
 
     // The master row stays put while the parts scroll under it
@@ -464,14 +481,122 @@ pub(crate) fn bring_body(
 
 const MEGABYTE: u64 = 1024 * 1024;
 
+/// The parts found, sorted the way a player thinks of them: their worlds,
+/// how the game looks and plays, what they captured, and their mods
+fn part_sections(shown: &[Part]) -> Vec<(String, Vec<Part>)> {
+    let sections: [(&str, &[Part]); 4] = [
+        (
+            "oneclient.onboarding.import.bring.section.worlds",
+            &[
+                Part::Worlds,
+                Part::MapData,
+                Part::FarTerrain,
+                Part::Servers,
+                Part::Schematics,
+            ],
+        ),
+        (
+            "oneclient.onboarding.import.bring.section.look",
+            &[
+                Part::Settings,
+                Part::ClientSettings,
+                Part::ResourcePacks,
+                Part::Shaders,
+            ],
+        ),
+        (
+            "oneclient.onboarding.import.bring.section.captures",
+            &[Part::Screenshots, Part::Replays],
+        ),
+        (
+            "oneclient.onboarding.import.bring.section.mods",
+            &[Part::Mods, Part::ModSettings, Part::Other],
+        ),
+    ];
+    let mut out: Vec<(String, Vec<Part>)> = sections
+        .iter()
+        .map(|(key, parts)| {
+            (
+                t(key).to_string(),
+                parts
+                    .iter()
+                    .copied()
+                    .filter(|p| shown.contains(p))
+                    .collect(),
+            )
+        })
+        .filter(|(_, parts): &(String, Vec<Part>)| !parts.is_empty())
+        .collect();
+    // Anything not sorted above still shows, last
+    let sorted: Vec<Part> = out.iter().flat_map(|(_, p)| p.clone()).collect();
+    let rest: Vec<Part> = shown
+        .iter()
+        .copied()
+        .filter(|p| !sorted.contains(p))
+        .collect();
+    if let Some(last) = out.last_mut() {
+        last.1.extend(rest);
+    } else if !rest.is_empty() {
+        out.push((String::new(), rest));
+    }
+    out
+}
+
+/// One kind of thing found, its parts as rows: arrives as the list opens,
+/// one after another
+#[derive(PartialEq)]
+struct PartPanel {
+    index: usize,
+    title: String,
+    lines: Vec<Element>,
+}
+
+impl Component for PartPanel {
+    fn render(&self) -> impl IntoElement {
+        let reduce_motion = *use_onboarding_selection().reduce_motion.read();
+        let delay = self.index as f32 * 40.;
+        let total = 180. + delay;
+        let entrance = use_animation(move |conf| {
+            conf.on_creation(OnCreation::Run);
+            AnimNum::new(0., 1.)
+                .time(total as u64)
+                .function(Function::Linear)
+        });
+        let p = if reduce_motion {
+            1.
+        } else {
+            let p = ((entrance.get().value() * total - delay) / 180.).clamp(0., 1.);
+            1. - (1. - p).powi(3)
+        };
+        rect()
+            .vertical()
+            .width(Size::fill())
+            .offset_y((1. - p) * 8.)
+            .opacity(p)
+            .padding(Gaps::new(10., 6., 6., 6.))
+            .corner_radius(rounded(14.))
+            .background(colors::component_bg())
+            .border(
+                border_all_color(1., colors::component_border()).alignment(BorderAlignment::Inner),
+            )
+            .child(
+                label()
+                    .text(self.title.clone())
+                    .font_size(text_size(12.))
+                    .font_weight(FontWeight::SEMI_BOLD)
+                    .margin(Gaps::new(0., 0., 4., 10.))
+                    .color(colors::fg_secondary_readable()),
+            )
+            .children(self.lines.clone())
+    }
+}
+
 /// A part in a sentence-sized pill: "32 worlds", "Settings & controls"
 fn pill_text(finding: &PartFinding, source: &SourcePlan, layouts: (usize, usize)) -> String {
     match finding.part {
-        Part::Worlds
-        | Part::ResourcePacks
-        | Part::Shaders
-        | Part::Screenshots
-        | Part::Replays => count_line(finding, source, layouts),
+        Part::Worlds | Part::ResourcePacks | Part::Shaders | Part::Screenshots | Part::Replays => {
+            count_line(finding, source, layouts)
+        }
         Part::Servers if finding.counted => count_line(finding, source, layouts),
         Part::Mods => count_text(
             finding.count,
@@ -533,15 +658,11 @@ impl Component for Everything {
                         .alignment(BorderAlignment::Inner),
                     )
                     .opacity(if *on { 1. } else { 0.55 })
-                    .child(
-                        Icon::new(part_icon(*part))
-                            .size(13.)
-                            .color(if *on {
-                                colors::brand_text()
-                            } else {
-                                colors::fg_secondary()
-                            }),
-                    )
+                    .child(Icon::new(part_icon(*part)).size(13.).color(if *on {
+                        colors::brand_text()
+                    } else {
+                        colors::fg_secondary()
+                    }))
                     .child(
                         label()
                             .text(text.clone())
@@ -614,7 +735,13 @@ impl Component for Everything {
                             )
                             .maybe_child((!self.dense).then(|| {
                                 label()
-                                    .text(t("oneclient.onboarding.import.bring.everything_hint"))
+                                    .text(if self.all {
+                                        t("oneclient.onboarding.import.bring.everything_hint")
+                                    } else if self.some {
+                                        t("oneclient.onboarding.import.bring.everything_some")
+                                    } else {
+                                        t("oneclient.onboarding.import.bring.everything_none")
+                                    })
                                     .font_size(text_size(12.5))
                                     .max_lines(1)
                                     .text_overflow(TextOverflow::Ellipsis)
@@ -658,15 +785,16 @@ impl Component for Everything {
                             })),
                     ),
             )
-            .child(
+            .maybe_child((!pills.is_empty()).then(|| {
                 rect()
                     .horizontal()
                     .width(Size::fill())
                     .content(Content::wrap_spacing(8.))
                     .spacing(8.)
                     .padding(Gaps::new(0., 0., 0., 32.))
-                    .children(pills),
-            )
+                    .children(pills)
+                    .into_element()
+            }))
     }
 }
 
@@ -775,20 +903,16 @@ impl Component for LayoutPicker {
             .vertical()
             .width(Size::fill())
             .spacing(10.)
-            .padding(Gaps::new_symmetric(12., 14.))
-            .corner_radius(rounded(12.))
-            .border(
-                border_all_color(1., colors::component_border()).alignment(BorderAlignment::Inner),
-            )
+            .padding(Gaps::new(6., 10., 8., 40.))
             .child(
                 label()
                     .text(tf(
                         "oneclient.onboarding.import.bring.layouts_title",
                         &[&self.launcher.display_name()],
                     ))
-                    .font_size(text_size(13.))
-                    .font_weight(FontWeight::SEMI_BOLD)
-                    .color(colors::fg_primary()),
+                    .font_size(text_size(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .color(colors::fg_secondary_readable()),
             )
             .child(
                 rect()
@@ -904,8 +1028,9 @@ fn placeholder(text: String) -> Element {
         .into_element()
 }
 
+/// One part in its panel: ticked or not, what it is, how much there is
 #[derive(PartialEq)]
-struct PartTile {
+struct PartRow {
     part: Part,
     title: String,
     meta: String,
@@ -918,55 +1043,34 @@ struct PartTile {
     plan: State<ImportPlan>,
 }
 
-impl Component for PartTile {
+impl Component for PartRow {
     fn render(&self) -> impl IntoElement {
         let mut hovering = use_state(|| false);
         let a11y_id = use_a11y();
         let focus = use_focus(a11y_id);
         let tip = (!self.names.is_empty()).then(|| self.names.join(", ").into_boxed_str());
         let tooltip = use_tooltip_anchor(tip, TooltipPlacement::Top);
-        let hovered = *hovering.read();
-        // The parts are the fine print under "Everything we found": a quiet
-        // edge whether on or off, the tick says which
-        let (bg, border) = if self.on {
-            (
-                if hovered {
-                    colors::component_bg_hover()
-                } else {
-                    colors::component_bg()
-                },
-                if hovered {
-                    colors::component_border_hover()
-                } else {
-                    colors::component_border()
-                },
-            )
-        } else if hovered {
-            (
-                colors::component_bg_hover(),
-                colors::component_border_hover(),
-            )
-        } else {
-            (colors::component_bg(), colors::component_border())
-        };
         let mut plan = self.plan;
         let source = self.source.clone();
         let part = self.part;
         let on = self.on;
-        let dense = onboarding_dense();
+        let quiet = colors::fg_secondary_readable();
 
         tooltip
             .attach(rect())
             .horizontal()
             .width(Size::fill())
-            .height(Size::fill())
+            .height(Size::px(40.))
             .content(Content::Flex)
             .cross_align(Alignment::Center)
             .spacing(12.)
-            .padding(Gaps::new_symmetric(0., 14.))
-            .corner_radius(rounded(12.))
-            .background(bg)
-            .border(border_all_color(1., border).alignment(BorderAlignment::Inner))
+            .padding(Gaps::new_symmetric(0., 10.))
+            .corner_radius(rounded(9.))
+            .background(if *hovering.read() {
+                colors::component_bg_hover()
+            } else {
+                Color::TRANSPARENT
+            })
             .border(keyboard_ring(focus()))
             .a11y_id(a11y_id)
             .a11y_focusable(true)
@@ -978,72 +1082,51 @@ impl Component for PartTile {
                 let mut plan = plan.write();
                 if let Some(source) = plan.source_mut(&source) {
                     source.parts.set(part, !on);
-                    // Only its own tile decides about distant terrain
+                    // Only its own row decides about distant terrain
                     if part == Part::FarTerrain {
                         source.terrain_touched = true;
                     }
                 }
             })
-            .child(check_box(self.on))
-            .maybe_child((!dense).then(|| {
-                rect()
-                    .center()
-                    .width(Size::px(34.))
-                    .height(Size::px(34.))
-                    .corner_radius(rounded(9.))
-                    .background(colors::page_elevated())
-                    .child(
-                        Icon::new(part_icon(self.part))
-                            .size(17.)
-                            .color(colors::fg_primary()),
-                    )
-                    .into_element()
+            .child(check_box(on))
+            .child(Icon::new(part_icon(part)).size(16.).color(if on {
+                colors::fg_primary()
+            } else {
+                quiet
             }))
             .child(
-                rect()
-                    .vertical()
+                label()
+                    .text(self.title.clone())
+                    .font_size(text_size(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .max_lines(1)
+                    .color(if on { colors::fg_primary() } else { quiet }),
+            )
+            .child(
+                label()
+                    .text(self.meta.clone())
+                    .font_size(text_size(12.))
+                    .max_lines(1)
+                    .text_overflow(TextOverflow::Ellipsis)
                     .width(Size::flex(1.))
-                    .spacing(2.)
-                    .child(
-                        label()
-                            .text(self.title.clone())
-                            .font_size(text_size(if dense { 13. } else { 14. }))
-                            .font_weight(FontWeight::SEMI_BOLD)
-                            .max_lines(1)
-                            .text_overflow(TextOverflow::Ellipsis)
-                            .width(Size::fill())
-                            .color(colors::fg_primary()),
-                    )
-                    .child(
-                        rect()
-                            .horizontal()
-                            .width(Size::fill())
-                            .content(Content::Flex)
-                            .spacing(6.)
-                            .child(
-                                label()
-                                    .text(self.meta.clone())
-                                    .font_size(text_size(12.))
-                                    .max_lines(1)
-                                    .text_overflow(TextOverflow::Ellipsis)
-                                    .width(Size::flex(1.))
-                                    .color(colors::fg_secondary_readable()),
-                            )
-                            .child(
-                                label()
-                                    .text(match (&self.size, self.measuring) {
-                                        (Some(size), _) => size.clone(),
-                                        (None, true) => {
-                                            t("oneclient.onboarding.import.bring.measuring_short")
-                                                .to_string()
-                                        }
-                                        (None, false) => String::new(),
-                                    })
-                                    .font_size(text_size(12.))
-                                    .max_lines(1)
-                                    .color(colors::fg_secondary_readable()),
-                            ),
-                    ),
+                    .text_align(TextAlign::End)
+                    .color(quiet),
+            )
+            // One column of sizes down the panel
+            .child(
+                label()
+                    .text(match (&self.size, self.measuring) {
+                        (Some(size), _) => size.clone(),
+                        (None, true) => {
+                            t("oneclient.onboarding.import.bring.measuring_short").to_string()
+                        }
+                        (None, false) => String::new(),
+                    })
+                    .font_size(text_size(12.))
+                    .max_lines(1)
+                    .width(Size::px(62.))
+                    .text_align(TextAlign::End)
+                    .color(if on { colors::fg_primary() } else { quiet }),
             )
     }
 }

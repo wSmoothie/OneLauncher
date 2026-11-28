@@ -375,6 +375,9 @@ pub struct ImportHints {
     /// One of the launcher's own icons, which it keeps inside the app rather
     /// than as a file: Prism's `grass`, `flame`, `enderman_legacy` and so on
     pub builtin_icon: Option<String>,
+    /// The loader the launcher says the profile runs, when the import takes
+    /// it as plain (Dawn's own features ride on Fabric)
+    pub shown_loader: Option<GameLoader>,
 }
 
 impl ExternalInstance {

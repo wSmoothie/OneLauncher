@@ -166,7 +166,13 @@ pub(crate) fn another_body(ctx: &ImportCtx) -> Element {
         let extra = ctx.extra;
         let starter = ctx.starter();
         (move |wanted: Option<ExternalLauncher>| {
-            pick_launcher_folder(extra, listed.clone(), starter.clone(), Stage::Another, wanted);
+            pick_launcher_folder(
+                extra,
+                listed.clone(),
+                starter.clone(),
+                Stage::Another,
+                wanted,
+            );
         })
         .into()
     };
@@ -401,9 +407,7 @@ impl Component for DoneRow {
                             }),
                     ),
             )
-            .maybe_child(
-                (*confirming.read()).then(|| self.confirm(confirming, x_id, cancel_id)),
-            )
+            .maybe_child((*confirming.read()).then(|| self.confirm(confirming, x_id, cancel_id)))
     }
 }
 
@@ -439,15 +443,24 @@ impl DoneRow {
                             .background(colors::page_elevated())
                             .border(border_all_color(1., colors::component_border()))
                             .child(
-                                label()
-                                    .text(tf(
-                                        "oneclient.onboarding.import.another.remove.title",
-                                        &[&name],
-                                    ))
-                                    .font_size(text_size(18.))
-                                    .font_weight(FontWeight::SEMI_BOLD)
+                                rect()
+                                    .horizontal()
                                     .width(Size::fill())
-                                    .color(colors::fg_primary()),
+                                    .content(Content::Flex)
+                                    .cross_align(Alignment::Center)
+                                    .spacing(12.)
+                                    .child(logo_tile(launcher_logo(self.launcher, 22.), 36.))
+                                    .child(
+                                        label()
+                                            .text(tf(
+                                                "oneclient.onboarding.import.another.remove.title",
+                                                &[&name],
+                                            ))
+                                            .font_size(text_size(18.))
+                                            .font_weight(FontWeight::SEMI_BOLD)
+                                            .width(Size::flex(1.))
+                                            .color(colors::fg_primary()),
+                                    ),
                             )
                             .child(
                                 label()

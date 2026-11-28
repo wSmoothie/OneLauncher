@@ -1,10 +1,15 @@
-These are Prism Launcher's built-in instance icons, from
+These are the instance icons built into Prism Launcher, copied from
 https://github.com/PrismLauncher/PrismLauncher/tree/develop/launcher/resources/multimc
-(`scalable/instances/*.svg`, and the `*_legacy.png` icons from the `128x128`, `50x50` and `32x32` folders).
 
-Prism Launcher is licensed under the GNU General Public License v3.0; parts derived from MultiMC
-are Copyright 2013-2021 MultiMC Contributors under the Apache License 2.0. See Prism Launcher's
-COPYING.md for details.
+What Prism's own `multimc.qrc` says about them:
 
-They are used so instances imported from Prism Launcher, MultiMC and PolyMC that use one of these
-built-in icons show the same icon in OneClient's import screens.
+- The flat icons (`bee`, `brick`, `chicken`, `creeper`, `diamond`, `dirt`, `enderman`, `enderpearl`,
+  `flame`, `fox`, `ftb_logo`, `gear`, `gold`, `grass`, `herobrine`, `iron`, `magitech`, `meat`,
+  `netherstar`, `planks`, `skeleton`, `squarecreeper`, `steve`, `stone`, `tnt`, all `.svg`) are
+  by Santiago Cezar, licensed CC BY-SA 4.0 (https://creativecommons.org/licenses/by-sa/4.0/).
+  They are unmodified.
+- `modrinth.svg`, `fabricmc.svg`, `quiltmc.svg`, `neoforged.svg` and `prismlauncher.svg` are the logos
+  of those projects and belong to them.
+- The `*_legacy.png` icons carry no licence of their own there.
+
+They are shown on instances imported from Prism Launcher, MultiMC and PolyMC that use them.

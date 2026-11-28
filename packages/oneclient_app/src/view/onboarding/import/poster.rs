@@ -34,7 +34,7 @@ pub(crate) fn poster_asset(instance: &ExternalInstance) -> Option<String> {
 }
 
 /// Lunar's poster for the series a version belongs to, for any profile
-/// Lunar runs: its custom profiles and modpacks show it too
+/// Lunar runs: what a modpack or custom profile without art of its own gets
 pub(crate) fn series_poster(instance: &ExternalInstance) -> Option<String> {
     (instance.launcher == ExternalLauncher::Lunar)
         .then(|| poster_for(&instance.mc_version))

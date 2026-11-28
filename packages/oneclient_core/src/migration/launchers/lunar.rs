@@ -285,7 +285,11 @@ fn profile_name(kind: &str, name: &str, game_version: &str) -> String {
     };
     if built_in {
         let series = name[9..].trim();
-        let series = if series.is_empty() { game_version } else { series };
+        let series = if series.is_empty() {
+            game_version
+        } else {
+            series
+        };
         format!("{client} {series}")
     } else {
         format!("{name} ({client})")

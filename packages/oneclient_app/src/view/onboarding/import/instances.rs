@@ -42,14 +42,19 @@ fn prism_like(launcher: ExternalLauncher) -> bool {
 }
 
 /// How a grid's cards look: the way the launcher they come from draws them
-fn look_for(launcher: ExternalLauncher) -> CardLook {
+fn look_for(launcher: ExternalLauncher, members: &[&ExternalInstance]) -> CardLook {
     if onboarding_dense() {
         return CardLook::Banner;
     }
     match launcher {
         // Lunar's versions on their posters; its modpacks and custom
-        // profiles beside them, on their own art or their version's poster
-        ExternalLauncher::Lunar => CardLook::Poster,
+        // profiles on their own art, logo, icon or version's poster
+        ExternalLauncher::Lunar
+            if !members.is_empty() && members.iter().all(|i| i.hints.client_profile) =>
+        {
+            CardLook::Poster
+        }
+        ExternalLauncher::Lunar => CardLook::Showcase,
         // Feather's players are on Dawn now, which draws them both
         ExternalLauncher::Dawn | ExternalLauncher::Feather => CardLook::Dawn,
         launcher if prism_like(launcher) => CardLook::Cell,
@@ -700,7 +705,7 @@ fn grid(
     members: &[&ExternalInstance],
     index: &mut usize,
 ) -> Element {
-    let look = look_for(launcher);
+    let look = look_for(launcher, members);
     let per_row = per_row(look);
     let plan = ctx.plan.read();
     let rows: Vec<Element> = members

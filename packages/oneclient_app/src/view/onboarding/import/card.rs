@@ -15,8 +15,8 @@ use super::frame::keyboard_ring;
 use super::plan::{ImportKey, ImportPlan, InstancePick, SourceId, features_possible};
 use super::poster::{poster_asset, poster_image, series_poster};
 use super::sources::{
-    count_text, details_line, is_client_build, launcher_logo, loader_asset, loader_pill, loader_text,
-    played_ago,
+    count_text, details_line, is_client_build, launcher_logo, loader_asset, loader_pill,
+    loader_text, played_ago,
 };
 use crate::components::{
     ART_PREVIEW_EDGE, DynamicArt, Icon, IconType, Spinner, TooltipPlacement, switch_a11y,
@@ -40,6 +40,8 @@ pub(crate) const DENSE_FOOTER_H: f32 = 36.;
 pub(crate) const POSTER_H: f32 = 204.;
 const POSTER_W: f32 = 153.;
 const AVATAR: f32 = 44.;
+/// A modpack's card: its icon and words on its own art, blurred
+pub(crate) const SHOWCASE_H: f32 = 100.;
 /// Modrinth's library tile: the icon square across the card, text under it.
 /// The row is `card width + TILE_EXTRA` tall, which keeps the icon square
 pub(crate) const TILE_EXTRA: f32 = 72.;
@@ -66,12 +68,15 @@ pub(crate) enum CardLook {
     /// Dawn's (and Feather's) profile card: a banner with the profile's
     /// icon in its corner, the name, and the loader under it
     Dawn,
+    /// A modpack or custom profile beside a client's versions: its icon on
+    /// its own art, blurred, as Home draws modpacks
+    Showcase,
 }
 
 impl CardLook {
     pub(crate) fn per_row(self) -> usize {
         match self {
-            Self::Banner | Self::Poster | Self::Dawn => 3,
+            Self::Banner | Self::Poster | Self::Dawn | Self::Showcase => 3,
             Self::Tile | Self::Cell => 5,
         }
     }
@@ -84,6 +89,7 @@ impl CardLook {
                 row_height(false) + (row_height(true) - row_height(false)) * open
             }
             Self::Poster => POSTER_H,
+            Self::Showcase => SHOWCASE_H + FOOTER_H * open,
             Self::Tile => card_w + TILE_EXTRA + STACK_FOOTER_H * open,
             Self::Cell => CELL_H + STACK_FOOTER_H * open,
         }
@@ -197,7 +203,6 @@ impl Component for InstanceCard {
             .corner_radius(rounded(14.))
             .overflow(Overflow::Clip)
             .background(bg)
-            .border(border_all_color(1.5, border).alignment(BorderAlignment::Inner))
             .border(keyboard_ring(focus()))
             .a11y_id(a11y_id)
             .a11y_focusable(!unsupported)
@@ -231,6 +236,17 @@ impl Component for InstanceCard {
                 .into_element()
         });
 
+        // Over the art, which would hide a border of the card's own
+        let outline = rect()
+            .width(Size::fill())
+            .height(Size::fill())
+            .position(Position::new_absolute())
+            .layer(Layer::Relative(18))
+            .interactive(false)
+            .corner_radius(rounded(14.))
+            .border(border_all_color(1.5, border).alignment(BorderAlignment::Inner));
+        let card = card.child(outline);
+
         let content = if dense {
             card.child(self.dense_row(selected))
                 .maybe_child(footer)
@@ -239,6 +255,12 @@ impl Component for InstanceCard {
             card.horizontal()
                 .child(self.poster_art())
                 .child(self.poster_side(selected, footer_p))
+                .into_element()
+        } else if self.look == CardLook::Showcase {
+            // Its own height, so one beside a picked card has no empty strip
+            card.height(Size::px(SHOWCASE_H + FOOTER_H * footer_p))
+                .child(self.showcase(selected))
+                .maybe_child(footer)
                 .into_element()
         } else if self.look == CardLook::Tile {
             card.child(self.tile(selected))
@@ -288,7 +310,7 @@ impl InstanceCard {
             let picture = if icon.has_picture() {
                 icon.into_element()
             } else {
-                launcher_logo(ExternalLauncher::Dawn, 40.)
+                launcher_logo(instance.launcher, 40.)
             };
             rect()
                 .position(Position::new_absolute().left(12.).top(10.))
@@ -297,7 +319,11 @@ impl InstanceCard {
                 .into_element()
         });
         let tick = Position::new_absolute().top(10.);
-        let tick = if dawn { tick.right(10.) } else { tick.left(10.) };
+        let tick = if dawn {
+            tick.right(10.)
+        } else {
+            tick.left(10.)
+        };
 
         rect()
             .width(Size::fill())
@@ -324,38 +350,18 @@ impl InstanceCard {
             .into_element()
     }
 
-    /// Lunar's poster for the version, as Lunar shows it, left whole (the
-    /// tick sits beside the name). A modpack shows its own art when it has
-    /// some, else Lunar's poster for its version, never a stand-in. A Lunar
-    /// vanilla or modded version has its loader at the poster's foot
+    /// Lunar's poster for the version, as Lunar shows it, left whole: the
+    /// tick sits beside the name, the loader of a vanilla one at its foot
     fn poster_art(&self) -> Element {
         let instance = &self.instance;
-        let own = instance.hints.client_profile;
-        let art = if own {
-            poster_asset(instance).and_then(|asset| poster_image(&asset))
-        } else if let Some(banner) = &instance.hints.banner {
-            Some(
-                version_art(&instance.mc_version)
-                    .picked_cover(Some(banner.clone()))
-                    .into_element(),
-            )
-        } else {
-            series_poster(instance).and_then(|asset| poster_image(&asset))
-        };
-        let art = art.unwrap_or_else(|| {
-            Avatar {
-                instance: instance.clone(),
-                size: None,
-                round: false,
-                backdrop: true,
-            }
-            .into_element()
-        });
+        let art = poster_asset(instance)
+            .and_then(|asset| poster_image(&asset))
+            .unwrap_or_else(|| version_art(&instance.mc_version).into_element());
         rect()
             .width(Size::px(POSTER_W))
             .height(Size::fill())
             .child(art)
-            .maybe_child(loader_pill(instance).filter(|_| own).map(|pill| {
+            .maybe_child(loader_pill(instance).map(|pill| {
                 rect()
                     .position(Position::new_absolute().left(8.).bottom(8.))
                     .layer(Layer::Relative(2))
@@ -370,21 +376,7 @@ impl InstanceCard {
     fn poster_side(&self, selected: bool, footer_p: f32) -> Element {
         let instance = &self.instance;
         let client = instance.hints.badge.unwrap_or(instance.launcher);
-        let own = instance.hints.client_profile;
         let footer = self.stacked_footer(selected, footer_p, false);
-        // A modpack leads with its own icon; one without, and Lunar's own
-        // versions, with the client's logo
-        let icon = Avatar {
-            instance: instance.clone(),
-            size: Some(22.),
-            round: true,
-            backdrop: false,
-        };
-        let mark = if !own && icon.has_picture() {
-            icon.into_element()
-        } else {
-            launcher_logo(client, 20.)
-        };
         rect()
             .vertical()
             .width(Size::flex(1.))
@@ -401,16 +393,15 @@ impl InstanceCard {
                             .horizontal()
                             .width(Size::fill())
                             .content(Content::Flex)
-                            .cross_align(Alignment::Start)
+                            .cross_align(Alignment::Center)
                             .spacing(8.)
-                            .child(rect().margin(Gaps::new(1., 0., 0., 0.)).child(mark))
+                            .child(launcher_logo(client, 20.))
                             .child(
                                 label()
                                     .text(instance.name.clone())
-                                    .font_size(text_size(if own { 16. } else { 15. }))
-                                    .line_height(1.25)
+                                    .font_size(text_size(16.))
                                     .font_weight(FontWeight::BOLD)
-                                    .max_lines(2)
+                                    .max_lines(1)
                                     .text_overflow(TextOverflow::Ellipsis)
                                     .width(Size::flex(1.))
                                     .color(colors::fg_primary()),
@@ -428,16 +419,8 @@ impl InstanceCard {
                             .width(Size::fill())
                             .spacing(3.)
                             .padding(Gaps::new(3., 0., 0., 0.))
-                            .child(if own {
-                                detail_label(poster_details(instance))
-                            } else {
-                                loader_line(instance, false)
-                            })
-                            .child(detail_label(if own {
-                                status_text(instance)
-                            } else {
-                                tile_status(instance)
-                            })),
+                            .child(detail_label(poster_details(instance)))
+                            .child(detail_label(status_text(instance))),
                     ),
             )
             .child(rect().height(Size::flex(1.)))
@@ -542,7 +525,11 @@ impl InstanceCard {
                             .width(Size::fill())
                             .color(colors::fg_primary()),
                     )
-                    .child(loader_line(instance, false))
+                    .child(loader_line(
+                        instance,
+                        false,
+                        colors::fg_secondary_readable(),
+                    ))
                     .child(detail_label(tile_status(instance))),
             )
             .into_element()
@@ -583,7 +570,7 @@ impl InstanceCard {
                     .margin(Gaps::new(3., 0., 0., 0.))
                     .main_align(Alignment::Center)
                     .horizontal()
-                    .child(loader_line(instance, true)),
+                    .child(loader_line(instance, true, colors::fg_secondary_readable())),
             )
             .maybe_child((!unsupported).then(|| {
                 rect()
@@ -592,6 +579,68 @@ impl InstanceCard {
                     .child(check_box(selected))
                     .into_element()
             }))
+            .into_element()
+    }
+
+    /// The icon, name, loader and when it was played, on the pack's own art
+    fn showcase(&self, selected: bool) -> Element {
+        let instance = &self.instance;
+        let words = colors::on_media();
+        rect()
+            .width(Size::fill())
+            .height(Size::px(SHOWCASE_H))
+            .child(PackArt {
+                instance: instance.clone(),
+                place: PackPlace::Behind,
+            })
+            .child(
+                rect()
+                    .horizontal()
+                    .width(Size::fill())
+                    .height(Size::fill())
+                    .position(Position::new_absolute())
+                    .layer(Layer::Relative(16))
+                    .content(Content::Flex)
+                    .cross_align(Alignment::Center)
+                    .spacing(14.)
+                    .padding(Gaps::new_symmetric(0., 14.))
+                    .child(PackArt {
+                        instance: instance.clone(),
+                        place: PackPlace::Icon,
+                    })
+                    .child(
+                        rect()
+                            .vertical()
+                            .width(Size::flex(1.))
+                            .spacing(3.)
+                            .child(
+                                label()
+                                    .text(instance.name.clone())
+                                    .font_size(text_size(15.))
+                                    .font_weight(FontWeight::SEMI_BOLD)
+                                    .max_lines(1)
+                                    .text_overflow(TextOverflow::Ellipsis)
+                                    .width(Size::fill())
+                                    .color(words),
+                            )
+                            .child(loader_line(instance, false, words.with_a(215)))
+                            .child(
+                                label()
+                                    .text(pack_status(instance))
+                                    .font_size(text_size(12.))
+                                    .max_lines(1)
+                                    .text_overflow(TextOverflow::Ellipsis)
+                                    .width(Size::fill())
+                                    .color(words.with_a(190)),
+                            ),
+                    )
+                    .maybe_child(
+                        instance
+                            .unsupported_loader
+                            .is_none()
+                            .then(|| check_box(selected)),
+                    ),
+            )
             .into_element()
     }
 
@@ -649,7 +698,7 @@ impl InstanceCard {
                     .maybe_child(dawn.then(|| {
                         rect()
                             .margin(Gaps::new(0., 0., 4., 0.))
-                            .child(launcher_logo(ExternalLauncher::Dawn, 18.))
+                            .child(launcher_logo(instance.launcher, 18.))
                             .into_element()
                     }))
                     .maybe_child(has_avatar.then(|| {
@@ -698,7 +747,7 @@ impl InstanceCard {
                     .spacing(3.)
                     .padding(Gaps::new(8., 0., 0., 0.))
                     .child(if dawn {
-                        loader_line(instance, false)
+                        loader_line(instance, false, colors::fg_secondary_readable())
                     } else {
                         meta_line(instance)
                     })
@@ -721,12 +770,23 @@ impl InstanceCard {
             backdrop: true,
         };
         // Lunar's own versions show a small copy of their poster
-        let poster = poster_asset(instance).and_then(|asset| poster_image(&asset));
-        let (thumb_h, thumb_round) = if poster.is_some() { (48., 6.) } else { (36., 9.) };
+        let poster = poster_asset(instance)
+            .or_else(|| series_poster(instance).filter(|_| !avatar.has_picture()))
+            .and_then(|asset| poster_image(&asset));
+        let (thumb_h, thumb_round) = if poster.is_some() {
+            (48., 6.)
+        } else {
+            (36., 9.)
+        };
         let thumb: Element = if let Some(poster) = poster {
             poster
         } else if avatar.has_picture() {
             avatar.into_element()
+        } else if matches!(
+            instance.launcher,
+            ExternalLauncher::Dawn | ExternalLauncher::Feather
+        ) {
+            launcher_logo(instance.launcher, 36.)
         } else {
             version_art(&instance.mc_version).into_element()
         };
@@ -807,13 +867,117 @@ fn version_art(version: &str) -> DynamicArt {
     .max_edge(ART_PREVIEW_EDGE)
 }
 
+/// The last line of a modpack's card, short enough to never be cut off
+fn pack_status(instance: &ExternalInstance) -> String {
+    if instance.hints.not_installed && instance.unsupported_loader.is_none() {
+        return t("oneclient.onboarding.import.card.not_downloaded").to_string();
+    }
+    tile_status(instance)
+}
+
+/// Where a modpack's picture is drawn on its card
+#[derive(Clone, Copy, PartialEq)]
+enum PackPlace {
+    /// Across the card, blurred and dimmed
+    Behind,
+    /// Beside the name
+    Icon,
+}
+
+/// A modpack's own picture. Beside the name: its icon, else its art, else
+/// the version's poster. Behind it: the same, its art first
+#[derive(PartialEq)]
+struct PackArt {
+    instance: ExternalInstance,
+    place: PackPlace,
+}
+
+impl Component for PackArt {
+    fn render(&self) -> impl IntoElement {
+        let instance = &self.instance;
+        let art = use_hook({
+            let path = instance.hints.banner.clone();
+            move || {
+                let path = path?;
+                let bytes = std::fs::read(&path).ok()?;
+                Some((path.display().to_string(), bytes::Bytes::from(bytes)))
+            }
+        });
+        let art = art.map(|(key, bytes)| {
+            ImageViewer::new((key, bytes))
+                .width(Size::fill())
+                .height(Size::fill())
+                .aspect_ratio(AspectRatio::Max)
+                .image_cover(ImageCover::Center)
+                .into_element()
+        });
+        let avatar = Avatar {
+            instance: instance.clone(),
+            size: None,
+            round: false,
+            backdrop: true,
+        };
+        let icon = avatar.has_picture().then(|| avatar.into_element());
+        let poster = || {
+            series_poster(instance)
+                .and_then(|asset| poster_image(&asset))
+                .unwrap_or_else(|| version_art(&instance.mc_version).into_element())
+        };
+        match self.place {
+            PackPlace::Icon => rect()
+                .width(Size::px(64.))
+                .height(Size::px(64.))
+                .corner_radius(rounded(14.))
+                .overflow(Overflow::Clip)
+                .child(icon.or(art).unwrap_or_else(poster)),
+            PackPlace::Behind => rect()
+                .width(Size::fill())
+                .height(Size::fill())
+                .position(Position::new_absolute())
+                .overflow(Overflow::Clip)
+                .background(colors::page_elevated())
+                .child(
+                    rect()
+                        .width(Size::fill())
+                        .height(Size::fill())
+                        .position(Position::new_absolute())
+                        .overflow(Overflow::Clip)
+                        .layer(Layer::Relative(1))
+                        // An icon still to be fetched is no backdrop
+                        .child(
+                            art.or(icon.filter(|_| instance.icon.is_some()))
+                                .unwrap_or_else(poster),
+                        ),
+                )
+                .child(
+                    rect()
+                        .width(Size::fill())
+                        .height(Size::fill())
+                        .position(Position::new_absolute())
+                        .overflow(Overflow::Clip)
+                        // Above the picture however deep it is nested
+                        .layer(Layer::Relative(12))
+                        .backdrop_blur(26.)
+                        .background(Color::from_af32rgb(0.62, 11, 16, 19)),
+                ),
+        }
+    }
+}
+
 /// "Fabric 1.21.11" with the loader's mark, as Modrinth and Prism say it
-fn loader_line(instance: &ExternalInstance, small: bool) -> Element {
-    // A modpack's chip says "Modpack"; here it is named by its loader
-    let mark = (!is_client_build(instance))
-        .then(|| loader_asset(instance.loader))
-        .flatten()
-        .and_then(|asset| {
+fn loader_line(instance: &ExternalInstance, small: bool, color: Color) -> Element {
+    // Dawn names the loader its profiles run; elsewhere a client's own
+    // build is named after the client and has no loader mark
+    let (text, asset) = match instance.hints.shown_loader {
+        Some(GameLoader::Vanilla) => (
+            t("oneclient.onboarding.import.vanilla").to_string(),
+            loader_asset(GameLoader::Vanilla),
+        ),
+        Some(loader) => (loader.to_string(), loader_asset(loader)),
+        None if is_client_build(instance) => (loader_text(instance), None),
+        None => (loader_text(instance), loader_asset(instance.loader)),
+    };
+    let mark = asset.and_then(|asset| {
         crate::AppAssets::get_bytes(asset).map(|bytes| {
             ImageViewer::new((asset, bytes))
                 .width(Size::px(13.))
@@ -822,7 +986,7 @@ fn loader_line(instance: &ExternalInstance, small: bool) -> Element {
                 .into_element()
         })
     });
-    let text = format!("{} {}", loader_text(instance), instance.mc_version);
+    let text = format!("{text} {}", instance.mc_version);
     rect()
         .horizontal()
         .cross_align(Alignment::Center)
@@ -835,7 +999,7 @@ fn loader_line(instance: &ExternalInstance, small: bool) -> Element {
                 .font_weight(FontWeight::MEDIUM)
                 .max_lines(1)
                 .text_overflow(TextOverflow::Ellipsis)
-                .color(colors::fg_secondary_readable()),
+                .color(color),
         )
         .into_element()
 }
