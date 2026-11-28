@@ -295,7 +295,7 @@ pub(crate) fn loader_chip(instance: &ExternalInstance) -> Option<String> {
 }
 
 /// The loader's own mark for the chip beside its name; a modpack's chip
-/// and Quilt (no mark shipped) have words only
+/// has words only
 pub(crate) fn loader_mark(instance: &ExternalInstance) -> Option<&'static str> {
     if is_client_build(instance) || instance.linked_pack.is_some() || instance.hints.not_installed {
         return None;
@@ -310,8 +310,26 @@ pub(crate) fn loader_asset(loader: GameLoader) -> Option<&'static str> {
         GameLoader::Fabric => Some("icons/fabric.png"),
         GameLoader::Forge => Some("icons/forge.png"),
         GameLoader::NeoForge => Some("icons/neo-forge.png"),
+        GameLoader::Quilt => Some("launchers/prism-icons/quiltmc.svg"),
         _ => None,
     }
+}
+
+/// A loader's mark at the size it has beside its name
+pub(crate) fn loader_image(asset: &'static str) -> Option<Element> {
+    let bytes = AppAssets::get_bytes(asset)?;
+    Some(if asset.ends_with(".svg") {
+        SvgViewer::new((asset, bytes))
+            .width(Size::px(13.))
+            .height(Size::px(13.))
+            .into_element()
+    } else {
+        ImageViewer::new((asset, bytes))
+            .width(Size::px(13.))
+            .height(Size::px(13.))
+            .aspect_ratio(AspectRatio::Min)
+            .into_element()
+    })
 }
 
 /// The chip itself: the loader's mark and its name, on a dark pill so it
@@ -319,15 +337,7 @@ pub(crate) fn loader_asset(loader: GameLoader) -> Option<&'static str> {
 pub(crate) fn loader_pill(instance: &ExternalInstance) -> Option<Element> {
     use crate::theme::{colors, rounded, text_size};
     let text = loader_chip(instance)?;
-    let mark = loader_mark(instance).and_then(|asset| {
-        AppAssets::get_bytes(asset).map(|bytes| {
-            ImageViewer::new((asset, bytes))
-                .width(Size::px(13.))
-                .height(Size::px(13.))
-                .aspect_ratio(AspectRatio::Min)
-                .into_element()
-        })
-    });
+    let mark = loader_mark(instance).and_then(loader_image);
     let padding = if mark.is_some() {
         Gaps::new(3., 9., 3., 6.)
     } else {

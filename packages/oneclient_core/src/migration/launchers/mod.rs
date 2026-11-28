@@ -11,6 +11,7 @@
 mod archive;
 pub mod atlauncher;
 pub mod badlion;
+mod block_icon;
 pub mod client_settings;
 pub mod crystal;
 pub mod curseforge;
@@ -378,6 +379,9 @@ pub struct ImportHints {
     /// The loader the launcher says the profile runs, when the import takes
     /// it as plain (Dawn's own features ride on Fabric)
     pub shown_loader: Option<GameLoader>,
+    /// The picture the launcher shows for it, drawn for the import screens
+    /// alone: unlike `icon`, the imported instance doesn't get it
+    pub drawn_icon: Option<PathBuf>,
 }
 
 impl ExternalInstance {
@@ -426,7 +430,13 @@ impl ExternalInstance {
 
         // Lunar copies options into every profile whenever one starts, so
         // the file says nothing about the profile it sits in
-        if self.hints.last_played.is_none() && self.launcher != ExternalLauncher::Lunar {
+        // Lunar's and the Minecraft Launcher's share one folder, whose
+        // options say nothing about which of them was played
+        let shared = matches!(
+            self.launcher,
+            ExternalLauncher::Lunar | ExternalLauncher::MinecraftLauncher
+        );
+        if self.hints.last_played.is_none() && !shared {
             let options = self.game_dir.join("options.txt");
             self.hints.last_played = modified_secs(&options).await;
         }

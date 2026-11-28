@@ -15,8 +15,8 @@ use super::frame::keyboard_ring;
 use super::plan::{ImportKey, ImportPlan, InstancePick, SourceId, features_possible};
 use super::poster::{poster_asset, poster_image, series_poster};
 use super::sources::{
-    count_text, details_line, is_client_build, launcher_logo, loader_asset, loader_pill,
-    loader_text, played_ago,
+    count_text, details_line, is_client_build, launcher_logo, loader_asset, loader_image,
+    loader_pill, loader_text, played_ago,
 };
 use crate::components::{
     ART_PREVIEW_EDGE, DynamicArt, Icon, IconType, Spinner, TooltipPlacement, switch_a11y,
@@ -53,6 +53,9 @@ const CELL_ICON: f32 = 64.;
 /// tile or a cell
 pub(crate) const STACK_FOOTER_H: f32 = 68.;
 
+/// The Minecraft Launcher's installations: a row each
+pub(crate) const ROW_H: f32 = 84.;
+
 /// How a source's instances are drawn: the way their own launcher draws
 /// them, so they are recognised at a glance
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +74,9 @@ pub(crate) enum CardLook {
     /// A modpack or custom profile beside a client's versions: its icon on
     /// its own art, blurred, as Home draws modpacks
     Showcase,
+    /// The Minecraft Launcher's list: the block, the name and version, and
+    /// at the right what is done with it
+    Row,
 }
 
 impl CardLook {
@@ -78,6 +84,7 @@ impl CardLook {
         match self {
             Self::Banner | Self::Poster | Self::Dawn | Self::Showcase => 3,
             Self::Tile | Self::Cell => 5,
+            Self::Row => 1,
         }
     }
 
@@ -89,6 +96,7 @@ impl CardLook {
                 row_height(false) + (row_height(true) - row_height(false)) * open
             }
             Self::Poster => POSTER_H,
+            Self::Row => ROW_H,
             Self::Showcase => SHOWCASE_H + FOOTER_H * open,
             Self::Tile => card_w + TILE_EXTRA + STACK_FOOTER_H * open,
             Self::Cell => CELL_H + STACK_FOOTER_H * open,
@@ -247,19 +255,40 @@ impl Component for InstanceCard {
             .border(border_all_color(1.5, border).alignment(BorderAlignment::Inner));
         let card = card.child(outline);
 
+        // Its own height: a card not picked, beside one that is, has neither
+        // an empty strip nor a stretched picture
+        let mut width = use_state(|| 0f32);
+        let own_height = if dense {
+            Some(DENSE_H + DENSE_FOOTER_H * footer_p)
+        } else {
+            match self.look {
+                CardLook::Tile if *width.read() > 0. => {
+                    Some(*width.read() + TILE_EXTRA + STACK_FOOTER_H * footer_p)
+                }
+                CardLook::Banner | CardLook::Dawn => Some(BANNER_H + BODY_H + FOOTER_H * footer_p),
+                CardLook::Showcase => Some(SHOWCASE_H + FOOTER_H * footer_p),
+                _ => None,
+            }
+        };
+        let card = card
+            .map(own_height, |card, height| card.height(Size::px(height)))
+            .on_sized(move |e: Event<SizedEventData>| {
+                width.set_if_modified(e.area.width());
+            });
+
         let content = if dense {
             card.child(self.dense_row(selected))
                 .maybe_child(footer)
                 .into_element()
+        } else if self.look == CardLook::Row {
+            card.child(self.row(selected, footer_p)).into_element()
         } else if self.look == CardLook::Poster {
             card.horizontal()
                 .child(self.poster_art())
                 .child(self.poster_side(selected, footer_p))
                 .into_element()
         } else if self.look == CardLook::Showcase {
-            // Its own height, so one beside a picked card has no empty strip
-            card.height(Size::px(SHOWCASE_H + FOOTER_H * footer_p))
-                .child(self.showcase(selected))
+            card.child(self.showcase(selected))
                 .maybe_child(footer)
                 .into_element()
         } else if self.look == CardLook::Tile {
@@ -582,6 +611,100 @@ impl InstanceCard {
             .into_element()
     }
 
+    /// The Minecraft Launcher's installation row. Where it goes and the
+    /// features switch stand where the launcher has its buttons
+    fn row(&self, selected: bool, controls_p: f32) -> Element {
+        let instance = &self.instance;
+        let quiet = colors::fg_secondary_readable();
+        // The launcher says the version under the name, not in it
+        let suffix = format!(" ({})", instance.mc_version);
+        let name = instance
+            .name
+            .strip_suffix(&suffix)
+            .unwrap_or(&instance.name);
+        let avatar = Avatar {
+            instance: instance.clone(),
+            size: Some(54.),
+            round: false,
+            backdrop: false,
+        };
+        let icon = if avatar.has_picture() {
+            avatar.into_element()
+        } else {
+            launcher_logo(instance.launcher, 54.)
+        };
+        let version: Element = if instance.loader == GameLoader::Vanilla {
+            label()
+                .text(instance.mc_version.clone())
+                .font_size(text_size(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .max_lines(1)
+                .color(quiet)
+                .into_element()
+        } else {
+            loader_line(instance, false, quiet)
+        };
+        let controls = (selected || controls_p > 0.01).then(|| {
+            rect()
+                .horizontal()
+                .cross_align(Alignment::Center)
+                .spacing(20.)
+                .opacity(controls_p)
+                .interactive(selected)
+                .child(rect().width(Size::px(196.)).child(self.destination()))
+                .child(
+                    rect()
+                        .width(Size::px(196.))
+                        .cross_align(Alignment::End)
+                        .child(self.features()),
+                )
+                .into_element()
+        });
+        rect()
+            .horizontal()
+            .width(Size::fill())
+            .height(Size::fill())
+            .content(Content::Flex)
+            .cross_align(Alignment::Center)
+            .spacing(18.)
+            .padding(Gaps::new_symmetric(0., 18.))
+            .maybe_child(
+                instance
+                    .unsupported_loader
+                    .is_none()
+                    .then(|| check_box(selected)),
+            )
+            .child(icon)
+            .child(
+                rect()
+                    .vertical()
+                    .width(Size::flex(1.))
+                    .spacing(3.)
+                    .child(
+                        label()
+                            .text(name.to_string())
+                            .font_size(text_size(15.5))
+                            .font_weight(FontWeight::SEMI_BOLD)
+                            .max_lines(1)
+                            .text_overflow(TextOverflow::Ellipsis)
+                            .width(Size::fill())
+                            .color(colors::fg_primary()),
+                    )
+                    .child(
+                        rect()
+                            .horizontal()
+                            .width(Size::fill())
+                            .content(Content::Flex)
+                            .cross_align(Alignment::Center)
+                            .spacing(6.)
+                            .child(version)
+                            .child(detail_label(format!("· {}", tile_status(instance)))),
+                    ),
+            )
+            .maybe_child(controls)
+            .into_element()
+    }
+
     /// The icon, name, loader and when it was played, on the pack's own art
     fn showcase(&self, selected: bool) -> Element {
         let instance = &self.instance;
@@ -782,13 +905,9 @@ impl InstanceCard {
             poster
         } else if avatar.has_picture() {
             avatar.into_element()
-        } else if matches!(
-            instance.launcher,
-            ExternalLauncher::Dawn | ExternalLauncher::Feather
-        ) {
-            launcher_logo(instance.launcher, 36.)
         } else {
-            version_art(&instance.mc_version).into_element()
+            // Without one, as its launcher stands in for it elsewhere
+            avatar.into_element()
         };
         rect()
             .horizontal()
@@ -977,15 +1096,7 @@ fn loader_line(instance: &ExternalInstance, small: bool, color: Color) -> Elemen
         None if is_client_build(instance) => (loader_text(instance), None),
         None => (loader_text(instance), loader_asset(instance.loader)),
     };
-    let mark = asset.and_then(|asset| {
-        crate::AppAssets::get_bytes(asset).map(|bytes| {
-            ImageViewer::new((asset, bytes))
-                .width(Size::px(13.))
-                .height(Size::px(13.))
-                .aspect_ratio(AspectRatio::Min)
-                .into_element()
-        })
-    });
+    let mark = asset.and_then(loader_image);
     let text = format!("{text} {}", instance.mc_version);
     rect()
         .horizontal()
@@ -1153,6 +1264,7 @@ impl Avatar {
 
     fn has_picture(&self) -> bool {
         self.instance.icon.is_some()
+            || self.instance.hints.drawn_icon.is_some()
             || self.remote_project().is_some()
             || builtin_icon(&self.instance).is_some()
     }
@@ -1185,6 +1297,7 @@ impl Component for Avatar {
         let icon_query = use_cached_image(url.clone(), 256);
         let local = use_hook({
             let icon = self.instance.icon.clone();
+            let icon = icon.or_else(|| self.instance.hints.drawn_icon.clone());
             move || {
                 icon.and_then(|path| {
                     let bytes = std::fs::read(&path).ok()?;
@@ -1237,9 +1350,20 @@ impl Component for Avatar {
                     .height(Size::fill())
                     .background(Color::from_rgb(0x26, 0x33, 0x38))
                     .child(
-                        Icon::new(IconType::Cube01)
-                            .size(self.size.map_or(56., |s| s * 0.5))
-                            .color(Color::from_rgb(0x8d, 0x9a, 0x9f)),
+                        if self.instance.launcher == ExternalLauncher::ModrinthApp
+                            || self.remote_project().is_some()
+                        {
+                            Icon::new(IconType::Cube01)
+                                .size(self.size.map_or(56., |s| s * 0.5))
+                                .color(Color::from_rgb(0x8d, 0x9a, 0x9f))
+                                .into_element()
+                        } else {
+                            let logo = self.instance.hints.badge;
+                            launcher_logo(
+                                logo.unwrap_or(self.instance.launcher),
+                                self.size.map_or(84., |s| s * 0.7),
+                            )
+                        },
                     )
                     .into_element(),
                 None => rect()

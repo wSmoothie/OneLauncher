@@ -58,6 +58,7 @@ fn look_for(launcher: ExternalLauncher, members: &[&ExternalInstance]) -> CardLo
         // Feather's players are on Dawn now, which draws them both
         ExternalLauncher::Dawn | ExternalLauncher::Feather => CardLook::Dawn,
         launcher if prism_like(launcher) => CardLook::Cell,
+        ExternalLauncher::MinecraftLauncher => CardLook::Row,
         // Everyone else: the instance's own icon, never a stand-in banner
         _ => CardLook::Tile,
     }

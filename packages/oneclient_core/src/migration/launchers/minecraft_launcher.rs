@@ -135,10 +135,14 @@ async fn read_profile(
     let played = last_used(profile);
     let version_id = match kind {
         "latest-release" => latest.release.clone()?,
-        // Everyone has this entry; only worth listing when it was played
+        // Everyone has this entry; only worth listing when it was played,
+        // or the launcher keeps that snapshot here
         "latest-snapshot" => {
-            played?;
-            latest.snapshot.clone()?
+            let snapshot = latest.snapshot.clone()?;
+            if played.is_none() && !root.join("versions").join(&snapshot).is_dir() {
+                return None;
+            }
+            snapshot
         }
         _ => profile["lastVersionId"].as_str()?.to_string(),
     };
@@ -164,6 +168,10 @@ async fn read_profile(
         .map(PathBuf::from)
         .filter(|dir| dir.is_dir())
         .unwrap_or_else(|| root.to_path_buf());
+
+    // The launcher draws an installation without one as a grass block
+    let key = profile["icon"].as_str().filter(|key| !key.is_empty());
+    let drawn_icon = super::block_icon::icon(root, key.unwrap_or("Grass")).await;
 
     let mut settings = ExternalSettings {
         mem_max: profile["javaArgs"].as_str().and_then(max_memory_mb),
@@ -199,6 +207,7 @@ async fn read_profile(
         hints: ImportHints {
             client_profile: parsed.loader == GameLoader::Vanilla,
             last_played: played,
+            drawn_icon,
             ..ImportHints::default()
         },
     })
@@ -400,5 +409,14 @@ mod tests {
         assert!(latest.hints.client_profile);
         assert_eq!(latest.settings.mem_max, Some(6144));
         assert!(!detection.instances[1].hints.client_profile);
+
+        // Never played, but the launcher keeps the snapshot here: listed
+        polyio::create_dir_all(root.join("versions/26.1-snapshot-1"))
+            .await
+            .unwrap();
+        let detection = detect_at(root).await.unwrap().unwrap();
+        let snapshot = detection.instances.iter().find(|i| i.id == "b").unwrap();
+        assert_eq!(snapshot.name, "Latest snapshot (26.1-snapshot-1)");
+        assert_eq!(snapshot.hints.last_played, None);
     }
 }

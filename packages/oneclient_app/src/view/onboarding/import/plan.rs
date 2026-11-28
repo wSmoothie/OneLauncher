@@ -507,11 +507,19 @@ pub(crate) fn default_source_plan(
                 selected.insert(import_key(latest));
             }
         } else {
+            // One never played that runs from the same folder as a played
+            // one would bring that folder's files a second time
+            let repeats = |i: &ExternalInstance| {
+                i.hints.last_played.is_none()
+                    && detection.instances.iter().any(|other| {
+                        other.game_dir == i.game_dir && other.hints.last_played.is_some()
+                    })
+            };
             selected.extend(
                 detection
                     .instances
                     .iter()
-                    .filter(|i| usable(i))
+                    .filter(|i| usable(i) && !repeats(i))
                     .map(import_key),
             );
         }

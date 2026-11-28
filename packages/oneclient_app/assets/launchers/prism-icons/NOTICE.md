@@ -9,7 +9,8 @@ What Prism's own `multimc.qrc` says about them:
   by Santiago Cezar, licensed CC BY-SA 4.0 (https://creativecommons.org/licenses/by-sa/4.0/).
   They are unmodified.
 - `modrinth.svg`, `fabricmc.svg`, `quiltmc.svg`, `neoforged.svg` and `prismlauncher.svg` are the logos
-  of those projects and belong to them.
+  of those projects and belong to them. In `quiltmc.svg` the colours of its style sheet are
+  written on its shapes instead.
 - The `*_legacy.png` icons carry no licence of their own there.
 
 They are shown on instances imported from Prism Launcher, MultiMC and PolyMC that use them.
