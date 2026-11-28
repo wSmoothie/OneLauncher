@@ -5,14 +5,15 @@ use freya::animation::{
     AnimNum, Ease, Function, OnChange, OnCreation, use_animation_with_dependencies,
 };
 use freya::prelude::*;
-use oneclient_core::{ExternalDetection, ExternalInstance, SourceKind};
+use oneclient_core::{ExternalDetection, ExternalInstance, ExternalLauncher, SourceKind};
 
 use super::ImportCtx;
-use super::card::{InstanceCard, row_height, status_text};
+use super::card::{InstanceCard, POSTER_H, row_height, status_text};
 use super::frame::{JumpScroll, SCROLL_GUTTER, keyboard_ring};
 use super::plan::{ImportKey, SourcePlan, importable, main_target};
+use super::poster::is_lunar_version;
 use super::source::GRID_GAP;
-use super::sources::{count_text, import_key, size_text};
+use super::sources::{count_text, import_key, launcher_logo, size_text};
 use crate::components::{Icon, IconType, TextInput};
 use crate::hooks::use_onboarding_selection;
 use crate::i18n::{t, tf};
@@ -25,9 +26,16 @@ const SEARCH_FROM: usize = 12;
 
 /// Three across in the step's column, two on narrow windows, so a card's
 /// footer keeps room for both its controls
-fn per_row() -> usize {
+fn per_row(poster: bool) -> usize {
     let width = Platform::get().current_window().root_size.read().width;
-    if width >= 1000. { 3 } else { 2 }
+    // A poster card needs room beside its poster for where it goes
+    let three_from = if poster { 1400. } else { 1000. };
+    if width >= three_from { 3 } else { 2 }
+}
+
+/// A grid of Lunar's own versions: Lunar's poster cards, as in Lunar
+fn poster_grid(members: &[&ExternalInstance]) -> bool {
+    !onboarding_dense() && !members.is_empty() && members.iter().all(|i| is_lunar_version(i))
 }
 
 /// A launcher's own groups only help once there are enough instances to
@@ -135,12 +143,16 @@ pub(crate) fn instances_body(
     let mut index = 0usize;
     for (i, (name, members)) in grouped.iter().enumerate() {
         if let Some(name) = name {
+            // The client's own versions carry its logo, as in the client
+            let logo = (client && members.iter().all(|m| m.hints.client_profile))
+                .then_some(detection.launcher);
             body.push(group_header(
                 ctx,
                 source,
                 name,
                 members,
                 packs_group && i == 1,
+                logo,
             ));
         }
         body.push(grid(ctx, source, members, &mut index));
@@ -524,6 +536,7 @@ fn group_header(
     name: &str,
     members: &[&ExternalInstance],
     packs: bool,
+    logo: Option<ExternalLauncher>,
 ) -> Element {
     let keys: Vec<ImportKey> = members.iter().map(|i| import_key(i)).collect();
     let chosen = keys
@@ -544,6 +557,7 @@ fn group_header(
         .cross_align(Alignment::Center)
         .spacing(12.)
         .padding(Gaps::new(6., 0., 0., 0.))
+        .maybe_child(logo.map(|launcher| launcher_logo(launcher, 20.)))
         .child(
             label()
                 .text(name.to_string())
@@ -579,7 +593,8 @@ fn grid(
     members: &[&ExternalInstance],
     index: &mut usize,
 ) -> Element {
-    let per_row = per_row();
+    let poster = poster_grid(members);
+    let per_row = per_row(poster);
     let plan = ctx.plan.read();
     let rows: Vec<Element> = members
         .chunks(per_row)
@@ -620,6 +635,7 @@ fn grid(
                         toast: ctx.toast,
                         names: ctx.names.clone(),
                         index: *index,
+                        poster,
                     }
                     .into_element(),
                 );
@@ -629,6 +645,7 @@ fn grid(
                 cards,
                 per_row,
                 open: any_selected,
+                poster,
             }
             .into_element()
         })
@@ -648,6 +665,8 @@ struct CardRow {
     cards: Vec<Element>,
     per_row: usize,
     open: bool,
+    /// Poster cards keep one height, picked or not
+    poster: bool,
 }
 
 impl Component for CardRow {
@@ -668,7 +687,11 @@ impl Component for CardRow {
         } else {
             anim.get().value()
         };
-        let height = row_height(false) + (row_height(true) - row_height(false)) * p;
+        let height = if self.poster {
+            POSTER_H
+        } else {
+            row_height(false) + (row_height(true) - row_height(false)) * p
+        };
         let mut line = rect()
             .horizontal()
             .width(Size::fill())

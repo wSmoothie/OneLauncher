@@ -18,6 +18,7 @@ mod card;
 mod frame;
 mod instances;
 pub(crate) mod plan;
+mod poster;
 mod source;
 pub(crate) mod sources;
 

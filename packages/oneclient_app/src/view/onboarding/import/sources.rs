@@ -294,6 +294,62 @@ pub(crate) fn loader_chip(instance: &ExternalInstance) -> Option<String> {
     })
 }
 
+/// The loader's own mark for the chip beside its name; a modpack's chip
+/// and Quilt (no mark shipped) have words only
+pub(crate) fn loader_mark(instance: &ExternalInstance) -> Option<&'static str> {
+    if is_client_build(instance) || instance.linked_pack.is_some() || instance.hints.not_installed
+    {
+        return None;
+    }
+    match instance.loader {
+        GameLoader::Vanilla => Some("icons/vanilla.png"),
+        GameLoader::Fabric => Some("icons/fabric.png"),
+        GameLoader::Forge => Some("icons/forge.png"),
+        GameLoader::NeoForge => Some("icons/neo-forge.png"),
+        _ => None,
+    }
+}
+
+/// The chip itself: the loader's mark and its name, on a dark pill so it
+/// reads over any picture
+pub(crate) fn loader_pill(instance: &ExternalInstance) -> Option<Element> {
+    use crate::theme::{colors, rounded, text_size};
+    let text = loader_chip(instance)?;
+    let mark = loader_mark(instance).and_then(|asset| {
+        AppAssets::get_bytes(asset).map(|bytes| {
+            ImageViewer::new((asset, bytes))
+                .width(Size::px(13.))
+                .height(Size::px(13.))
+                .aspect_ratio(AspectRatio::Min)
+                .into_element()
+        })
+    });
+    let padding = if mark.is_some() {
+        Gaps::new(3., 9., 3., 6.)
+    } else {
+        Gaps::new_symmetric(3., 9.)
+    };
+    Some(
+        rect()
+            .horizontal()
+            .cross_align(Alignment::Center)
+            .spacing(5.)
+            .padding(padding)
+            .corner_radius(rounded(999.))
+            .background(colors::page().with_a(190))
+            .maybe_child(mark)
+            .child(
+                label()
+                    .text(text)
+                    .font_size(text_size(11.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .max_lines(1)
+                    .color(colors::fg_primary()),
+            )
+            .into_element(),
+    )
+}
+
 /// `1.21.4 · 84 mods · 2 worlds`
 pub(crate) fn details_line(instance: &ExternalInstance) -> String {
     let hints = &instance.hints;

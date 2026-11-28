@@ -270,9 +270,9 @@ async fn read_profile(
     })
 }
 
-/// What players call Lunar's own profiles. Lunar names them after the
-/// major version ("Minecraft 1.8", "Minecraft 26"), which says nothing about
-/// which client or which exact version they run
+/// What players call Lunar's own profiles: what Lunar's version cards say,
+/// "Lunar 26", "Lunar 1.21". Lunar names them "Minecraft 26", which says
+/// nothing about which client runs them; the exact version is shown beside
 fn profile_name(kind: &str, name: &str, game_version: &str) -> String {
     let built_in = name
         .get(..9)
@@ -284,7 +284,9 @@ fn profile_name(kind: &str, name: &str, game_version: &str) -> String {
         _ => return name.to_string(),
     };
     if built_in {
-        format!("{client} {game_version}")
+        let series = name[9..].trim();
+        let series = if series.is_empty() { game_version } else { series };
+        format!("{client} {series}")
     } else {
         format!("{name} ({client})")
     }
@@ -537,11 +539,10 @@ mod tests {
             Some(root.join("profiles/hoplite/featured_image.png"))
         );
 
-        // Lunar's own profiles are named after the client and the exact
-        // version they run
-        assert_eq!(legacy.name, "Lunar 1.8.9");
-        assert_eq!(modern.name, "Lunar 1.21.11");
-        assert_eq!(by_id("f").name, "Badlion 1.8.9");
+        // Lunar's own profiles are named as Lunar's version cards name them
+        assert_eq!(legacy.name, "Lunar 1.8");
+        assert_eq!(modern.name, "Lunar 1.21");
+        assert_eq!(by_id("f").name, "Badlion 1.8");
         assert_eq!(pack.name, "Hoplite");
 
         // Added to Lunar but never downloaded: still offered, from Modrinth
@@ -554,16 +555,17 @@ mod tests {
     }
 
     #[test]
-    fn built_in_profiles_are_named_after_client_and_version() {
-        assert_eq!(profile_name("lunar", "Minecraft 26", "26.2"), "Lunar 26.2");
+    fn built_in_profiles_are_named_as_lunar_names_them() {
+        assert_eq!(profile_name("lunar", "Minecraft 26", "26.2"), "Lunar 26");
         assert_eq!(
             profile_name("vanilla", "Minecraft 1.21", "1.21.11"),
-            "Vanilla 1.21.11"
+            "Vanilla 1.21"
         );
         assert_eq!(
             profile_name("badlion", "minecraft 1.8", "1.8.9"),
-            "Badlion 1.8.9"
+            "Badlion 1.8"
         );
+        assert_eq!(profile_name("lunar", "Minecraft", "1.8.9"), "Lunar 1.8.9");
         assert_eq!(profile_name("badlion", "PvP", "1.8.9"), "PvP (Badlion)");
         assert_eq!(
             profile_name("user-modpack", "Slots SMP", "1.21.11"),

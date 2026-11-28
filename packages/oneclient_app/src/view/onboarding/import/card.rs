@@ -13,7 +13,8 @@ use oneclient_core::{ExternalInstance, ExternalLauncher};
 use super::Toast;
 use super::frame::keyboard_ring;
 use super::plan::{ImportKey, ImportPlan, InstancePick, SourceId, features_possible};
-use super::sources::{details_line, launcher_logo, loader_chip, played_ago};
+use super::poster::{poster_asset, poster_image};
+use super::sources::{count_text, details_line, launcher_logo, loader_pill, played_ago};
 use crate::components::{
     ART_PREVIEW_EDGE, DynamicArt, Icon, IconType, Spinner, TooltipPlacement, switch_a11y,
     toggle_controlled, use_tooltip_anchor,
@@ -32,6 +33,9 @@ pub(crate) const BODY_H: f32 = 86.;
 pub(crate) const FOOTER_H: f32 = 44.;
 pub(crate) const DENSE_H: f32 = 62.;
 pub(crate) const DENSE_FOOTER_H: f32 = 36.;
+/// Lunar's version cards: its poster down the side, 3:4 as in Lunar
+pub(crate) const POSTER_H: f32 = 204.;
+const POSTER_W: f32 = 153.;
 const AVATAR: f32 = 44.;
 /// Cards after this many arrive with the grid instead of one by one
 const STAGGERED: usize = 12;
@@ -64,6 +68,8 @@ pub(crate) struct InstanceCard {
     /// Names by import key, for saying who lost a version
     pub(crate) names: Vec<(ImportKey, String)>,
     pub(crate) index: usize,
+    /// One of Lunar's own versions, in a grid of them: Lunar's poster card
+    pub(crate) poster: bool,
 }
 
 impl Component for InstanceCard {
@@ -175,6 +181,11 @@ impl Component for InstanceCard {
             card.child(self.dense_row(selected))
                 .maybe_child(footer)
                 .into_element()
+        } else if self.poster {
+            card.horizontal()
+                .child(self.poster_art())
+                .child(self.poster_side(selected, footer_p))
+                .into_element()
         } else {
             card.child(self.banner(selected))
                 .child(self.body())
@@ -215,23 +226,145 @@ impl InstanceCard {
                     .child(check_box(selected))
                     .into_element()
             }))
-            .maybe_child(loader_chip(instance).map(|chip| {
+            .maybe_child(loader_pill(instance).map(|pill| {
                 rect()
                     .position(Position::new_absolute().right(10.).top(10.))
                     .layer(Layer::Relative(2))
-                    .padding(Gaps::new_symmetric(3., 9.))
-                    .corner_radius(rounded(999.))
-                    .background(colors::page().with_a(180))
-                    .child(
-                        label()
-                            .text(chip)
-                            .font_size(text_size(11.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .color(colors::fg_primary()),
-                    )
+                    .child(pill)
                     .into_element()
             }))
             .into_element()
+    }
+
+    /// Lunar's poster for the version, as Lunar shows it, left whole (the
+    /// tick sits beside the name), with the loader at its foot for a vanilla
+    /// or modded one
+    fn poster_art(&self) -> Element {
+        let instance = &self.instance;
+        let art = poster_asset(instance)
+            .and_then(|asset| poster_image(&asset))
+            .unwrap_or_else(|| version_art(&instance.mc_version).into_element());
+        rect()
+            .width(Size::px(POSTER_W))
+            .height(Size::fill())
+            .child(art)
+            .maybe_child(loader_pill(instance).map(|pill| {
+                rect()
+                    .position(Position::new_absolute().left(8.).bottom(8.))
+                    .layer(Layer::Relative(2))
+                    .child(pill)
+                    .into_element()
+            }))
+            .into_element()
+    }
+
+    /// Beside the poster: the client's logo and the version's name, what it
+    /// has, when it was played, and once picked where it goes
+    fn poster_side(&self, selected: bool, footer_p: f32) -> Element {
+        let instance = &self.instance;
+        let client = instance.hints.badge.unwrap_or(instance.launcher);
+        let footer = (selected || footer_p > 0.01).then(|| {
+            rect()
+                .vertical()
+                .width(Size::fill())
+                .opacity(footer_p)
+                .interactive(selected)
+                .child(
+                    rect()
+                        .width(Size::fill())
+                        .height(Size::px(1.))
+                        .background(colors::brand().with_a(60)),
+                )
+                .child(
+                    rect()
+                        .width(Size::fill())
+                        .padding(Gaps::new(5., 8., 0., 6.))
+                        .child(self.destination()),
+                )
+                .child(
+                    rect()
+                        .width(Size::fill())
+                        .padding(Gaps::new(0., 8., 6., 14.))
+                        .child(self.features()),
+                )
+                .into_element()
+        });
+        rect()
+            .vertical()
+            .width(Size::flex(1.))
+            .height(Size::fill())
+            .content(Content::Flex)
+            .child(
+                rect()
+                    .vertical()
+                    .width(Size::fill())
+                    .padding(Gaps::new(14., 14., 0., 14.))
+                    .spacing(5.)
+                    .child(
+                        rect()
+                            .horizontal()
+                            .width(Size::fill())
+                            .content(Content::Flex)
+                            .cross_align(Alignment::Center)
+                            .spacing(8.)
+                            .child(launcher_logo(client, 20.))
+                            .child(
+                                label()
+                                    .text(instance.name.clone())
+                                    .font_size(text_size(16.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .max_lines(1)
+                                    .text_overflow(TextOverflow::Ellipsis)
+                                    .width(Size::flex(1.))
+                                    .color(colors::fg_primary()),
+                            )
+                            .maybe_child(
+                                instance
+                                    .unsupported_loader
+                                    .is_none()
+                                    .then(|| check_box(selected)),
+                            ),
+                    )
+                    .child(
+                        rect()
+                            .vertical()
+                            .width(Size::fill())
+                            .spacing(3.)
+                            .padding(Gaps::new(3., 0., 0., 0.))
+                            .child(detail_label(poster_details(instance)))
+                            .child(detail_label(status_text(instance))),
+                    ),
+            )
+            .child(rect().height(Size::flex(1.)))
+            .maybe_child(footer)
+            .into_element()
+    }
+
+    fn destination(&self) -> Destination {
+        Destination {
+            instance: self.instance.clone(),
+            source: self.source.clone(),
+            key: self.key.clone(),
+            main: self.pick.main,
+            target: self.target.clone(),
+            claimed_by: self.claimed_by.clone(),
+            plan: self.plan,
+            menu: self.menu,
+            toast: self.toast,
+            names: self.names.clone(),
+        }
+    }
+
+    fn features(&self) -> FeaturesControl {
+        FeaturesControl {
+            instance: self.instance.clone(),
+            source: self.source.clone(),
+            key: self.key.clone(),
+            main: self.pick.main.is_some(),
+            on: self.pick.features,
+            support: self.support.clone(),
+            plan: self.plan,
+        }
     }
 
     fn body(&self) -> Element {
@@ -309,7 +442,12 @@ impl InstanceCard {
             instance: instance.clone(),
             size: 36.,
         };
-        let thumb: Element = if avatar.has_picture() {
+        // Lunar's own versions show a small copy of their poster
+        let poster = poster_asset(instance).and_then(|asset| poster_image(&asset));
+        let (thumb_h, thumb_round) = if poster.is_some() { (48., 6.) } else { (36., 9.) };
+        let thumb: Element = if let Some(poster) = poster {
+            poster
+        } else if avatar.has_picture() {
             avatar.into_element()
         } else {
             version_art(&instance.mc_version).into_element()
@@ -326,8 +464,8 @@ impl InstanceCard {
             .child(
                 rect()
                     .width(Size::px(36.))
-                    .height(Size::px(36.))
-                    .corner_radius(rounded(9.))
+                    .height(Size::px(thumb_h))
+                    .corner_radius(rounded(thumb_round))
                     .overflow(Overflow::Clip)
                     .child(thumb),
             )
@@ -376,27 +514,8 @@ impl InstanceCard {
                     .cross_align(Alignment::Center)
                     .spacing(8.)
                     .padding(Gaps::new(0., 10., 0., 6.))
-                    .child(rect().width(Size::flex(1.)).child(Destination {
-                        instance: self.instance.clone(),
-                        source: self.source.clone(),
-                        key: self.key.clone(),
-                        main: self.pick.main,
-                        target: self.target.clone(),
-                        claimed_by: self.claimed_by.clone(),
-                        plan: self.plan,
-                        menu: self.menu,
-                        toast: self.toast,
-                        names: self.names.clone(),
-                    }))
-                    .child(FeaturesControl {
-                        instance: self.instance.clone(),
-                        source: self.source.clone(),
-                        key: self.key.clone(),
-                        main: self.pick.main.is_some(),
-                        on: self.pick.features,
-                        support: self.support.clone(),
-                        plan: self.plan,
-                    }),
+                    .child(rect().width(Size::flex(1.)).child(self.destination()))
+                    .child(self.features()),
             )
             .into_element()
     }
@@ -408,6 +527,27 @@ fn version_art(version: &str) -> DynamicArt {
         None => DynamicArt::fallback(),
     }
     .max_edge(ART_PREVIEW_EDGE)
+}
+
+/// `26.2 · 14 mods · 32 worlds`: the client is in the logo and name beside
+fn poster_details(instance: &ExternalInstance) -> String {
+    let hints = &instance.hints;
+    let mut parts = vec![instance.mc_version.clone()];
+    if hints.mods > 0 {
+        parts.push(count_text(
+            hints.mods,
+            "oneclient.onboarding.import.mods.one",
+            "oneclient.onboarding.import.mods.other",
+        ));
+    }
+    if hints.worlds > 0 {
+        parts.push(count_text(
+            hints.worlds,
+            "oneclient.onboarding.import.worlds.one",
+            "oneclient.onboarding.import.worlds.other",
+        ));
+    }
+    parts.join(" · ")
 }
 
 /// What it is: version, loader or client, mods and worlds; a Lunar-run
