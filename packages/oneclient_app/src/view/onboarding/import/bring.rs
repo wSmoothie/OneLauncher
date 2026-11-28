@@ -108,11 +108,11 @@ pub(crate) fn settled(ctx: &ImportCtx, source: &SourcePlan) -> bool {
     let Some(counts) = ctx.counts.as_ref() else {
         return false;
     };
-    let terrain_pending = counts.get(Part::FarTerrain).is_some()
-        && applicable(Part::FarTerrain, source)
-        && !source.parts_touched
-        && ctx.sizes.is_none();
-    !terrain_pending
+    !source.terrain_pending(
+        counts.get(Part::FarTerrain).is_some(),
+        applicable(Part::FarTerrain, source),
+        ctx.sizes.is_some(),
+    )
 }
 
 /// The parts found that apply, in screen order
@@ -331,7 +331,10 @@ pub(crate) fn bring_body(
                 for part in &everything_parts {
                     source.parts.set(*part, !all);
                 }
-                source.parts_touched = true;
+                // The master switch decides terrain too, when it is shown
+                if everything_parts.contains(&Part::FarTerrain) {
+                    source.terrain_touched = true;
+                }
             }
         }),
     };
@@ -833,7 +836,10 @@ impl Component for PartTile {
                 let mut plan = plan.write();
                 if let Some(source) = plan.source_mut(&source) {
                     source.parts.set(part, !on);
-                    source.parts_touched = true;
+                    // Only its own tile decides about distant terrain
+                    if part == Part::FarTerrain {
+                        source.terrain_touched = true;
+                    }
                 }
             })
             .child(check_box(self.on))
@@ -920,7 +926,7 @@ mod tests {
     use oneclient_core::PartSet;
 
     use super::*;
-    use crate::view::onboarding::import::plan::{InstancePick, Screen, Stage};
+    use crate::view::onboarding::import::plan::{InstancePick, Stage};
 
     const MB: u64 = 1024 * 1024;
 
@@ -961,11 +967,10 @@ mod tests {
             launcher: ExternalLauncher::Prism,
             picks,
             parts: PartSet::all(),
-            parts_touched: false,
+            terrain_touched: false,
             settings_profiles: None,
             done: false,
             picked_on: Stage::Source,
-            opened_from: Screen::new(Stage::Source, None),
             found: None,
         }
     }

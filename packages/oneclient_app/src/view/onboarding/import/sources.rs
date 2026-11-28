@@ -23,6 +23,55 @@ pub(crate) fn source_id(detection: &ExternalDetection) -> String {
     format!("{}|{}", detection.launcher.id(), detection.root.display())
 }
 
+/// The folder an install is in ("PrismLauncher-2"), from its source id
+pub(crate) fn install_folder_of(id: &str) -> Option<String> {
+    id.split_once('|')
+        .and_then(|(_, root)| std::path::Path::new(root).file_name())
+        .map(|folder| folder.to_string_lossy().to_string())
+}
+
+/// "Prism Launcher"; "Prism Launcher (PrismLauncher-2)" when `twins`, another
+/// install of the same launcher being in the same list, by its folder
+pub(crate) fn install_label(launcher: ExternalLauncher, id: &str, twins: bool) -> String {
+    let name = launcher.display_name().to_string();
+    match install_folder_of(id).filter(|_| twins) {
+        Some(folder) => format!("{name} ({folder})"),
+        None => name,
+    }
+}
+
+/// The install's folder, only when another install of its launcher is in
+/// `all` and the folder is what tells them apart
+pub(crate) fn install_folder(
+    detection: &ExternalDetection,
+    all: &[ExternalDetection],
+) -> Option<String> {
+    let twins = all
+        .iter()
+        .filter(|d| d.launcher == detection.launcher)
+        .count()
+        > 1;
+    install_folder_of(&source_id(detection)).filter(|_| twins)
+}
+
+/// The install's name among `all`, with its folder when it has a twin there
+pub(crate) fn install_name(detection: &ExternalDetection, all: &[ExternalDetection]) -> String {
+    let name = detection.launcher.display_name().to_string();
+    match install_folder(detection, all) {
+        Some(folder) => format!("{name} ({folder})"),
+        None => name,
+    }
+}
+
+/// A card's second line: the folder first when it tells two installs
+/// apart (so it is never the part cut off), then `rest`
+pub(crate) fn with_folder(folder: Option<String>, rest: String) -> String {
+    match folder {
+        Some(folder) => format!("{folder}  ·  {rest}"),
+        None => rest,
+    }
+}
+
 /// The order players are offered launchers in: the featured ones, then
 /// the rest by how many players use them
 pub(crate) fn launcher_rank(launcher: ExternalLauncher) -> u8 {
@@ -405,6 +454,29 @@ mod tests {
                 ExternalLauncher::Prism,
                 ExternalLauncher::MinecraftLauncher
             ]
+        );
+    }
+
+    #[test]
+    fn two_installs_of_one_launcher_are_named_by_folder() {
+        let one = detection(
+            ExternalLauncher::Prism,
+            vec![instance(ExternalLauncher::Prism, "a", "1.21.4")],
+        );
+        let mut two = one.clone();
+        two.root = PathBuf::from("D:/Games/PrismLauncher-2");
+        let lunar = detection(ExternalLauncher::Lunar, Vec::new());
+        assert_eq!(
+            install_name(&one, &[one.clone(), lunar.clone()]),
+            "Prism Launcher"
+        );
+        assert_eq!(
+            install_name(&two, &[one.clone(), two.clone()]),
+            "Prism Launcher (PrismLauncher-2)"
+        );
+        assert_eq!(
+            install_name(&lunar, &[one, two, lunar.clone()]),
+            "Lunar Client"
         );
     }
 

@@ -296,6 +296,43 @@ pub async fn loader_after_disable(
     }))
 }
 
+/// What turning the features off would leave, worked out fresh each time
+/// it is asked: the loader, and whether the features are available for
+/// what the instance would then be
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisablePreview {
+    pub loader: Option<LoaderAfterDisable>,
+    /// For the instance's version on the loader it would be left with;
+    /// [`FeatureSupport::Unknown`] when that could not be checked
+    pub support_after: FeatureSupport,
+}
+
+/// [`loader_after_disable`], and whether OneClient's features could be
+/// turned back on afterwards
+pub async fn disable_preview(
+    state: &LauncherState,
+    cluster_id: ClusterId,
+) -> LauncherResult<DisablePreview> {
+    let loader = loader_after_disable(state, cluster_id).await?;
+    let cluster = state.clusters.get(cluster_id).await?;
+    let left_on = match loader {
+        Some(LoaderAfterDisable::Back(loader) | LoaderAfterDisable::Stays(loader)) => loader,
+        None => cluster.mc_loader,
+    };
+    let mods_after = if left_on == GameLoader::Vanilla {
+        let ctx = state.services.content();
+        let ours = feature_owned_hashes(&ctx, cluster_id).await?;
+        has_mods(&ctx, &cluster, &ours).await?
+    } else {
+        false
+    };
+    let support_after = support_for(state, &cluster.mc_version, left_on, mods_after).await;
+    Ok(DisablePreview {
+        loader,
+        support_after,
+    })
+}
+
 /// The artifacts OneClient's features brought into the instance, which
 /// turning them off unlinks: not ones the player had before
 async fn feature_owned_hashes(ctx: &ContentCtx, id: ClusterId) -> LauncherResult<HashSet<String>> {

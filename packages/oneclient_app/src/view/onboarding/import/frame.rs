@@ -104,18 +104,45 @@ pub(crate) struct FadedScroll {
 
 impl Component for FadedScroll {
     fn render(&self) -> impl IntoElement {
-        let mut more = use_state(|| false);
-        let page = colors::page();
+        faded_scroll(self.content.clone(), None)
+    }
+}
+
+/// A [`FadedScroll`] the screen can move itself, to show a group further
+/// down. It starts at the top whenever it appears
+#[derive(PartialEq)]
+pub(crate) struct JumpScroll {
+    pub(crate) content: Element,
+    pub(crate) controller: ScrollController,
+}
+
+impl Component for JumpScroll {
+    fn render(&self) -> impl IntoElement {
+        let mut controller = self.controller;
+        use_hook(move || {
+            controller.scroll_to_y(0);
+        });
+        faded_scroll(self.content.clone(), Some(controller))
+    }
+}
+
+fn faded_scroll(content: Element, controller: Option<ScrollController>) -> Rect {
+    let mut more = use_state(|| false);
+    let page = colors::page();
+    let scroll = ScrollArea::new()
+        .width(Size::fill())
+        .height(Size::fill())
+        .on_ctx(move |ctx| more.set_if_modified(!ctx.at_bottom))
+        .child(content);
+    let scroll = match controller {
+        Some(controller) => scroll.scroll_controller(controller),
+        None => scroll,
+    };
+    {
         rect()
             .width(Size::fill())
             .height(Size::fill())
-            .child(
-                ScrollArea::new()
-                    .width(Size::fill())
-                    .height(Size::fill())
-                    .on_ctx(move |ctx| more.set_if_modified(!ctx.at_bottom))
-                    .child(self.content.clone()),
-            )
+            .child(scroll)
             .maybe_child(more().then(|| {
                 rect()
                     .position(Position::new_absolute().left(0.).bottom(0.))
@@ -221,6 +248,7 @@ pub(crate) fn note_line(icon: IconType, text: String, accent: Option<Color>) -> 
 /// sits under the column, its right edge on the cards' right edge. A screen
 /// whose choices are the way onward has no Next
 pub(crate) fn import_nav(
+    leading: Option<Element>,
     next: Option<(bool, String)>,
     on_back: impl FnMut() + 'static,
     on_next: impl FnMut() + 'static,
@@ -243,10 +271,12 @@ pub(crate) fn import_nav(
                 .horizontal()
                 .width(Size::fill())
                 .max_width(Size::px(STAGE_MAX_WIDTH))
-                .main_align(Alignment::End)
+                .content(Content::Flex)
                 .cross_align(Alignment::Center)
                 .spacing(12.)
                 .padding(Gaps::new(0., SCROLL_GUTTER, 0., 0.))
+                // The compact breadcrumb of small windows, at the row's start
+                .child(rect().width(Size::flex(1.)).maybe_child(leading))
                 .child(
                     Button::new()
                         .secondary()
@@ -269,36 +299,35 @@ pub(crate) fn import_nav(
 }
 
 /// Where the player is with the source being brought over: the source,
-/// then its three screens. Screens already seen can be gone back to
+/// then its three screens. Screens already seen can be gone back to: each
+/// one exactly as this visit left it, the source's own crumb to the screen
+/// this visit was opened from. `compact` keeps only the current step's
+/// words, for the Back/Next row of small windows
 pub(crate) fn crumbs(
     launcher: ExternalLauncher,
-    source: &str,
-    current: Stage,
-    opened_from: &Screen,
+    name: String,
+    here: &Screen,
+    opener: Option<Screen>,
     plan: State<ImportPlan>,
     direction: State<Option<f32>>,
-) -> Option<Element> {
-    // Small windows keep their height for the page itself; titles name the
-    // source where it matters
-    if onboarding_dense() {
-        return None;
-    }
-    let steps: [(Stage, String); 4] = [
-        (opened_from.stage, launcher.display_name().to_string()),
+    compact: bool,
+) -> Element {
+    let steps: [(Option<Screen>, String); 4] = [
+        (opener, name),
         (
-            Stage::Instances,
+            Some(here.then(Stage::Instances)),
             t("oneclient.onboarding.import.steps.instances").to_string(),
         ),
         (
-            Stage::Bring,
+            Some(here.then(Stage::Bring)),
             t("oneclient.onboarding.import.steps.bring").to_string(),
         ),
         (
-            Stage::Another,
+            Some(here.then(Stage::Another)),
             t("oneclient.onboarding.import.steps.more").to_string(),
         ),
     ];
-    let at = match current {
+    let at = match here.stage {
         Stage::Instances => 1,
         Stage::Bring => 2,
         Stage::Another => 3,
@@ -309,45 +338,46 @@ pub(crate) fn crumbs(
         .horizontal()
         .cross_align(Alignment::Center)
         .content(Content::wrap_spacing(6.))
-        .spacing(4.);
+        .spacing(if compact { 2. } else { 4. });
     for (i, (target, text)) in steps.into_iter().enumerate() {
         if i > 0 {
             row = row.child(
                 rect().center().height(Size::px(26.)).child(
                     Icon::new(IconType::ChevronRight)
-                        .size(14.)
+                        .size(if compact { 12. } else { 14. })
                         .color(colors::fg_secondary()),
                 ),
             );
         }
+        let here = i == at;
         row = row.child(Crumb {
             index: i,
+            // Small windows name only the step the player is on; the rest
+            // keep their names for assistive technology
+            show_text: !compact || here,
             text,
             logo: (i == 0).then_some(launcher),
             done: i < at,
-            here: i == at,
+            here,
             target,
-            exact: (i == 0).then(|| opened_from.clone()),
-            source: source.to_string(),
             plan,
             direction,
         });
     }
-    Some(row.into_element())
+    row.into_element()
 }
 
 #[derive(PartialEq)]
 struct Crumb {
     index: usize,
+    show_text: bool,
     text: String,
     /// The source's own crumb shows its logo instead of a number
     logo: Option<ExternalLauncher>,
     done: bool,
     here: bool,
-    target: Stage,
-    /// The source's own crumb goes back to exactly where it was opened
-    exact: Option<Screen>,
-    source: String,
+    /// The exact screen it goes back to
+    target: Option<Screen>,
     plan: State<ImportPlan>,
     direction: State<Option<f32>>,
 }
@@ -430,7 +460,11 @@ impl Component for Crumb {
             .horizontal()
             .cross_align(Alignment::Center)
             .spacing(7.)
-            .padding(Gaps::new_symmetric(4., 8.))
+            .padding(if self.show_text {
+                Gaps::new_symmetric(4., 8.)
+            } else {
+                Gaps::new_symmetric(4., 5.)
+            })
             .corner_radius(rounded(999.))
             .background(if done && *hovering.read() {
                 colors::component_bg_hover()
@@ -438,7 +472,7 @@ impl Component for Crumb {
                 Color::TRANSPARENT
             })
             .child(mark)
-            .child(
+            .maybe_child(self.show_text.then(|| {
                 label()
                     .text(self.text.clone())
                     .font_size(text_size(12.5))
@@ -452,12 +486,11 @@ impl Component for Crumb {
                         colors::fg_primary()
                     } else {
                         colors::fg_secondary_readable()
-                    }),
-            );
-        if done {
-            let source = self.source.clone();
-            let target = self.target;
-            let exact = self.exact.clone();
+                    })
+                    .into_element()
+            }))
+            .a11y_alt(self.text.clone());
+        if let Some(target) = self.target.clone().filter(|_| done) {
             let mut plan = self.plan;
             let mut direction = self.direction;
             crumb = crumb
@@ -468,11 +501,9 @@ impl Component for Crumb {
                 .on_pointer_enter(move |_| hovering.set(true))
                 .on_pointer_leave(move |_| hovering.set(false))
                 .on_press(move |_| {
-                    direction.set(Some(-1.));
                     let mut plan = plan.write();
-                    match &exact {
-                        Some(screen) => plan.back_to_screen(screen),
-                        None => plan.back_to(target, Some(&source)),
+                    if plan.back_to_screen(&target) {
+                        direction.set(Some(-1.));
                     }
                 })
                 .maybe(focus() == Focus::Keyboard, |el| el.border(focus_ring()));

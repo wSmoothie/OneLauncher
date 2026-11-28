@@ -65,8 +65,10 @@ pub fn import_survey(query: &UseQuery<ImportSurveyQuery>) -> Option<ImportSurvey
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FeatureSupportQuery;
 
+/// The versions asked about, and the bundle catalog revision they were
+/// asked against: a catalog sync asks again
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct FeatureSupportKeys(pub Vec<(String, GameLoader, bool)>);
+pub struct FeatureSupportKeys(pub Vec<(String, GameLoader, bool)>, pub u64);
 
 impl QueryCapability for FeatureSupportQuery {
     type Ok = HashMap<(String, GameLoader, bool), FeatureSupport>;
@@ -88,14 +90,22 @@ impl QueryCapability for FeatureSupportQuery {
     }
 }
 
-pub fn use_import_feature_support(instances: &[ExternalInstance]) -> UseQuery<FeatureSupportQuery> {
+/// Keyed on `revision`, the catalog revision the screen observed, the same
+/// one an instance's Settings key their check on, so both refresh together
+pub fn use_import_feature_support(
+    instances: &[ExternalInstance],
+    revision: u64,
+) -> UseQuery<FeatureSupportQuery> {
     let mut wanted: Vec<(String, GameLoader, bool)> = instances
         .iter()
         .map(|i| (i.mc_version.clone(), i.loader, i.hints.mods > 0))
         .collect();
     wanted.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)));
     wanted.dedup();
-    use_query(Query::new(FeatureSupportKeys(wanted), FeatureSupportQuery))
+    use_query(Query::new(
+        FeatureSupportKeys(wanted, revision),
+        FeatureSupportQuery,
+    ))
 }
 
 /// Each instance's support, once known

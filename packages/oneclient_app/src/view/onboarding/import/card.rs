@@ -15,8 +15,8 @@ use super::frame::keyboard_ring;
 use super::plan::{ImportKey, ImportPlan, InstancePick, SourceId, features_possible};
 use super::sources::{details_line, launcher_logo, loader_chip, played_ago};
 use crate::components::{
-    ART_PREVIEW_EDGE, DynamicArt, Icon, IconType, TooltipPlacement, toggle_controlled,
-    use_tooltip_anchor,
+    ART_PREVIEW_EDGE, DynamicArt, Icon, IconType, Spinner, TooltipPlacement, switch_a11y,
+    toggle_controlled, use_tooltip_anchor,
 };
 use crate::hooks::{
     loaded_image, package_meta_batch, use_cached_image, use_onboarding_selection,
@@ -993,9 +993,79 @@ impl Component for MenuOption {
     }
 }
 
+/// What the card's features control is showing
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum FeaturesState {
+    /// Into one of OneClient's own versions: always on
+    Included,
+    /// The check has not answered yet: the switch waits, keeping the
+    /// player's choice as it was
+    Checking,
+    /// Can't have them, with why
+    Unavailable,
+    /// A switch the player can use; `confirmed` when the version is known
+    /// to have them, rather than the check having failed to tell
+    Switch { confirmed: bool },
+}
+
+/// The control's state for a card going to `main` (a OneClient version)
+/// with `support` (`None` until the check answers)
+pub(crate) fn features_state(main: bool, support: Option<&FeatureSupport>) -> FeaturesState {
+    if main {
+        return FeaturesState::Included;
+    }
+    match support {
+        None => FeaturesState::Checking,
+        Some(s) if !features_possible(Some(s)) => FeaturesState::Unavailable,
+        Some(FeatureSupport::Unknown) => FeaturesState::Switch { confirmed: false },
+        Some(_) => FeaturesState::Switch { confirmed: true },
+    }
+}
+
+/// The whole explanation behind the card's info button: what the features
+/// are, and first what turning them on changes, so a cut-off tooltip
+/// never hides that part
+pub(crate) fn features_explanation(
+    instance: &ExternalInstance,
+    state: &FeaturesState,
+    support: Option<&FeatureSupport>,
+) -> String {
+    match state {
+        FeaturesState::Included => {
+            t("oneclient.onboarding.import.card.features.included_tip").to_string()
+        }
+        FeaturesState::Unavailable => unsupported_text(instance, support),
+        FeaturesState::Checking => format!(
+            "{} {}",
+            t("oneclient.onboarding.import.card.features.checking"),
+            t("oneclient.onboarding.import.card.features.tip")
+        ),
+        FeaturesState::Switch { confirmed: false } => format!(
+            "{} {}",
+            t("oneclient.onboarding.import.card.features.unconfirmed"),
+            t("oneclient.onboarding.import.card.features.tip")
+        ),
+        FeaturesState::Switch { confirmed: true } => match support {
+            Some(FeatureSupport::SupportedWithLoaderSwitch(loader)) => format!(
+                "{} {}",
+                tf(
+                    "oneclient.cluster.settings.features.loader_switch",
+                    &[&match loader {
+                        GameLoader::Vanilla => t("oneclient.onboarding.import.vanilla").to_string(),
+                        loader => loader.to_string(),
+                    }],
+                ),
+                t("oneclient.onboarding.import.card.features.tip")
+            ),
+            _ => t("oneclient.onboarding.import.card.features.tip").to_string(),
+        },
+    }
+}
+
 /// OneClient's features for this instance: a switch; for OneClient's own
-/// versions, that they are included; otherwise why it can't have them,
-/// said on the card rather than only on hover
+/// versions, that they are included; otherwise why it can't have them, said
+/// on the card rather than only on hover. The info button beside it opens
+/// the whole explanation from the keyboard too
 #[derive(PartialEq)]
 struct FeaturesControl {
     instance: ExternalInstance,
@@ -1009,107 +1079,246 @@ struct FeaturesControl {
 
 impl Component for FeaturesControl {
     fn render(&self) -> impl IntoElement {
-        let possible = features_possible(self.support.as_ref());
-        let tip: String = if self.main {
-            t("oneclient.onboarding.import.card.features.included_tip").to_string()
-        } else if !possible {
-            unsupported_text(&self.instance, self.support.as_ref())
-        } else {
-            match &self.support {
-                None | Some(FeatureSupport::Unknown) => {
-                    t("oneclient.cluster.settings.features.checking").to_string()
-                }
-                // Said before it happens, not after
-                Some(FeatureSupport::SupportedWithLoaderSwitch(loader)) => format!(
-                    "{} {}",
-                    t("oneclient.onboarding.import.card.features.tip"),
-                    tf(
-                        "oneclient.cluster.settings.features.loader_switch",
-                        &[&match loader {
-                            GameLoader::Vanilla => {
-                                t("oneclient.onboarding.import.vanilla").to_string()
-                            }
-                            loader => loader.to_string(),
-                        }],
-                    )
-                ),
-                _ => t("oneclient.onboarding.import.card.features.tip").to_string(),
-            }
-        };
+        let state = features_state(self.main, self.support.as_ref());
+        let tip = features_explanation(&self.instance, &state, self.support.as_ref());
         // Right-aligned to the switch at the card's right edge, so it never
         // reaches past the column
-        let tooltip = use_tooltip_anchor(Some(tip.into()), TooltipPlacement::BottomEnd);
+        let tooltip = use_tooltip_anchor(Some(tip.clone().into()), TooltipPlacement::BottomEnd);
+        // The loader change is worth a look: the button says so in the accent
+        let notable = matches!(
+            self.support,
+            Some(FeatureSupport::SupportedWithLoaderSwitch(_))
+        ) && state == (FeaturesState::Switch { confirmed: true });
+        let info = InfoTip {
+            text: tip.clone(),
+            notable,
+        };
 
-        let mut area = tooltip
+        let area = tooltip
             .attach(rect())
             .horizontal()
             .height(Size::px(28.))
             .cross_align(Alignment::Center)
             .spacing(6.)
             .on_press(|e: Event<PressEventData>| e.stop_propagation());
+        let name = t("oneclient.cluster.settings.features.title").to_string();
 
-        if self.main {
-            return area
-                .child(
-                    Icon::new(IconType::IconLogo)
-                        .size(13.)
-                        .color(colors::brand_text()),
-                )
-                .child(
-                    label()
-                        .text(t("oneclient.onboarding.import.card.features.included"))
-                        .font_size(text_size(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .max_lines(1)
-                        .color(colors::fg_primary()),
-                );
+        let mark = || {
+            Icon::new(IconType::IconLogo)
+                .size(13.)
+                .color(colors::brand_text())
+                .into_element()
+        };
+        let words = |text: String, strong: bool| {
+            label()
+                .text(text)
+                .font_size(text_size(12.5))
+                .font_weight(if strong {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .max_lines(1)
+                .color(if strong {
+                    colors::fg_primary()
+                } else {
+                    colors::fg_secondary_readable()
+                })
+                .into_element()
+        };
+
+        match state {
+            FeaturesState::Included => switch_a11y(area, true, false, Some(name))
+                .child(mark())
+                .child(words(
+                    t("oneclient.onboarding.import.card.features.included").to_string(),
+                    true,
+                ))
+                .child(info),
+            FeaturesState::Unavailable => switch_a11y(area, false, false, Some(name))
+                .child(words(
+                    short_unsupported(&self.instance, self.support.as_ref()),
+                    false,
+                ))
+                .child(info),
+            // Waits, and says so, until the check answers; the saved choice
+            // is left as it was
+            FeaturesState::Checking => switch_a11y(area, self.on, false, Some(name))
+                .child(Spinner::new(11.))
+                .child(words(
+                    t("oneclient.onboarding.import.card.features.checking").to_string(),
+                    false,
+                ))
+                .child(info),
+            FeaturesState::Switch { .. } => {
+                let mut plan = self.plan;
+                let source = self.source.clone();
+                let key = self.key.clone();
+                let on = self.on;
+                // The mark and a short word, like "Features included", so the
+                // destination beside it keeps its words
+                area.child(mark())
+                    .child(words(
+                        t("oneclient.onboarding.import.card.features.label").to_string(),
+                        true,
+                    ))
+                    .child(
+                        toggle_controlled(
+                            on,
+                            EventHandler::new(move |()| {
+                                plan.write().set_features(&source, &key, !on);
+                            }),
+                        )
+                        .name(name)
+                        .description(tip)
+                        .roomy(),
+                    )
+                    .child(info)
+            }
         }
+    }
+}
 
-        if !possible {
-            return area
-                .child(
-                    label()
-                        .text(short_unsupported(&self.instance, self.support.as_ref()))
-                        .font_size(text_size(12.5))
-                        .max_lines(1)
-                        .color(colors::fg_secondary_readable()),
-                )
-                .child(
-                    Icon::new(IconType::InfoCircle)
-                        .size(13.)
-                        .color(colors::fg_secondary_readable()),
-                );
+/// An "i" that opens the full explanation beside it, by pointer or by
+/// keyboard, and closes with Escape or a press anywhere else
+#[derive(PartialEq)]
+struct InfoTip {
+    text: String,
+    /// Drawn in the accent: there is something specific to read
+    notable: bool,
+}
+
+impl Component for InfoTip {
+    fn render(&self) -> impl IntoElement {
+        let a11y_id = use_a11y();
+        let focus = use_focus(a11y_id);
+        let mut open = use_state(|| false);
+        let mut hovering = use_state(|| false);
+        let mut trigger = use_state(|| None::<Area>);
+        let mut panel = use_state(|| None::<Area>);
+        let is_open = *open.read();
+        if !is_open && panel.peek().is_some() {
+            panel.set(None);
         }
+        let text = self.text.clone();
 
-        let mut plan = self.plan;
-        let source = self.source.clone();
-        let key = self.key.clone();
-        let on = self.on;
-        // The mark and a short word, like "Features included", so the
-        // destination beside it keeps its words
-        area = area
+        // Below the button, its right edge on the button's, or above it when
+        // the window's bottom (and Back/Next) would cut it off
+        let (offset_x, offset_y) = match (*trigger.read(), *panel.read()) {
+            (Some(trigger), Some(panel)) => {
+                let window = window_logical_size();
+                let below = window.height - bottom_reserve() - trigger.max_y();
+                let up = panel.height() + 6. > below && trigger.min_y() > panel.height() + 6.;
+                let y = if up {
+                    -(trigger.height() + panel.height() + 12.)
+                } else {
+                    0.
+                };
+                let x = -(panel.width() - trigger.width());
+                let x = x.max(12. - trigger.min_x());
+                (x, y)
+            }
+            _ => (0., 0.),
+        };
+
+        let colour = if *hovering.read() || is_open || self.notable {
+            colors::brand_text()
+        } else {
+            colors::fg_secondary_readable()
+        };
+        rect()
+            .on_global_key_down(move |e: Event<KeyboardEventData>| {
+                if *open.peek() && e.key == Key::Named(NamedKey::Escape) {
+                    open.set(false);
+                    a11y_id.request_focus();
+                }
+            })
             .child(
-                Icon::new(IconType::IconLogo)
-                    .size(13.)
-                    .color(colors::brand_text()),
+                rect()
+                    .center()
+                    .width(Size::px(22.))
+                    .height(Size::px(22.))
+                    .corner_radius(rounded(999.))
+                    .background(if *hovering.read() || is_open {
+                        colors::component_bg_hover()
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .border(keyboard_ring(focus()))
+                    .a11y_id(a11y_id)
+                    .a11y_focusable(true)
+                    .a11y_role(AccessibilityRole::Button)
+                    .a11y_alt(t("oneclient.onboarding.import.card.features.about"))
+                    .a11y_builder({
+                        let text = text.clone();
+                        move |node| {
+                            node.set_description(text);
+                            node.set_expanded(is_open);
+                        }
+                    })
+                    .cursor(CursorIcon::Pointer)
+                    .on_sized(move |e: Event<SizedEventData>| {
+                        trigger.set_if_modified(Some(e.area));
+                    })
+                    .on_pointer_enter(move |_| hovering.set(true))
+                    .on_pointer_leave(move |_| hovering.set(false))
+                    .on_press(move |e: Event<PressEventData>| {
+                        e.stop_propagation();
+                        open.toggle();
+                    })
+                    .child(Icon::new(IconType::InfoCircle).size(14.).color(colour)),
             )
-            .child(
-                label()
-                    .text(t("oneclient.onboarding.import.card.features.label"))
-                    .font_size(text_size(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .max_lines(1)
-                    .color(colors::fg_primary()),
-            );
-        area.child(
-            toggle_controlled(
-                on,
-                EventHandler::new(move |()| {
-                    plan.write().set_features(&source, &key, !on);
-                }),
-            )
-            .roomy(),
-        )
+            .maybe_child(is_open.then(|| {
+                rect()
+                    .width(Size::px(0.))
+                    .height(Size::px(0.))
+                    .child(
+                        rect()
+                            .layer(Layer::Overlay)
+                            .position(Position::new_global().top(0.).left(0.))
+                            .width(Size::window_percent(100.))
+                            .height(Size::window_percent(100.))
+                            .on_press(move |e: Event<PressEventData>| {
+                                e.stop_propagation();
+                                open.set(false);
+                            }),
+                    )
+                    .child(
+                        rect()
+                            .layer(Layer::Overlay)
+                            .width(Size::px(280.))
+                            .margin(Gaps::new(6., 0., 0., 0.))
+                            .offset_x(offset_x)
+                            .offset_y(offset_y)
+                            .on_sized(move |e: Event<SizedEventData>| {
+                                panel.set_if_modified(Some(e.area));
+                            })
+                            .child(
+                                rect()
+                                    .width(Size::fill())
+                                    .padding(Gaps::new_symmetric(10., 12.))
+                                    .corner_radius(rounded(10.))
+                                    .border(border_all_color(1., colors::component_border_hover()))
+                                    .background(colors::page_elevated())
+                                    .shadow(Shadow::from((
+                                        0.,
+                                        6.,
+                                        18.,
+                                        0.,
+                                        Color::from_argb(70, 0, 0, 0),
+                                    )))
+                                    .a11y_role(AccessibilityRole::Tooltip)
+                                    .child(
+                                        label()
+                                            .text(text.clone())
+                                            .font_size(text_size(12.5))
+                                            .width(Size::fill())
+                                            .color(colors::fg_primary()),
+                                    ),
+                            ),
+                    )
+                    .into_element()
+            }))
     }
 }
 
@@ -1146,5 +1355,63 @@ pub(crate) fn unsupported_text(
             "oneclient.onboarding.import.card.features.unavailable",
             &[&loader, &instance.mc_version],
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_features_control_waits_for_the_check_and_says_what_it_changes() {
+        // No answer yet: a waiting control, never a usable switch
+        assert_eq!(features_state(false, None), FeaturesState::Checking);
+        assert_eq!(
+            features_state(false, Some(&FeatureSupport::Supported)),
+            FeaturesState::Switch { confirmed: true }
+        );
+        // The check failed to tell: usable, but not promised
+        assert_eq!(
+            features_state(false, Some(&FeatureSupport::Unknown)),
+            FeaturesState::Switch { confirmed: false }
+        );
+        assert_eq!(
+            features_state(
+                false,
+                Some(&FeatureSupport::Unsupported(
+                    UnsupportedReason::NoBundlesForVersion
+                ))
+            ),
+            FeaturesState::Unavailable
+        );
+        assert_eq!(features_state(true, None), FeaturesState::Included);
+
+        // The loader change comes first, so no cut-off can hide it
+        let instance = ExternalInstance {
+            launcher: ExternalLauncher::Prism,
+            id: "s".into(),
+            name: "Survival".into(),
+            game_dir: "s".into(),
+            mc_version: "1.21.11".into(),
+            loader: GameLoader::Vanilla,
+            loader_version: None,
+            icon: None,
+            notes: None,
+            groups: Vec::new(),
+            played_secs: 0,
+            settings: Default::default(),
+            linked_pack: None,
+            unsupported_loader: None,
+            skipped_parts: Vec::new(),
+            layout: Default::default(),
+            hints: Default::default(),
+        };
+        let switch = FeatureSupport::SupportedWithLoaderSwitch(GameLoader::Fabric);
+        let state = features_state(false, Some(&switch));
+        let text = features_explanation(&instance, &state, Some(&switch));
+        assert!(
+            text.starts_with("Turning this on switches it to Fabric."),
+            "{text}"
+        );
     }
 }

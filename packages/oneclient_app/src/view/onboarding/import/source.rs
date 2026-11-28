@@ -7,12 +7,14 @@ use oneclient_core::{
 };
 
 use super::frame::{FadedScroll, SCROLL_GUTTER, keyboard_ring};
+use super::plan::importable;
 use super::plan::{ImportKey, ImportPlan, Screen, SourceId, Stage};
 use super::sources::{
-    instances_text, is_featured, launcher_logo, newest_of, played_ago, source_id,
+    install_folder, instances_text, is_featured, launcher_logo, newest_of, played_ago, source_id,
+    with_folder,
 };
 use crate::components::{Icon, IconType};
-use crate::hooks::{Actions, ClusterBundles};
+use crate::hooks::ClusterBundles;
 use crate::i18n::{t, tf};
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
@@ -59,7 +61,7 @@ impl Starter {
         }
         plan.open_source(detection, &self.items, on, now_secs());
         direction.set(Some(1.));
-        plan.go(Screen::new(Stage::Instances, Some(id)));
+        plan.begin_visit(&id);
     }
 }
 
@@ -94,7 +96,7 @@ pub(crate) fn highlighted(sources: &[ExternalDetection], plan: &ImportPlan) -> O
 }
 
 /// The readable install played most recently, featured or not
-fn played_last(sources: &[ExternalDetection]) -> Option<&ExternalDetection> {
+pub(crate) fn played_last(sources: &[ExternalDetection]) -> Option<&ExternalDetection> {
     sources
         .iter()
         .filter(|d| d.problem.is_none())
@@ -144,9 +146,11 @@ pub(crate) fn card_rows(cards: Vec<Element>) -> Vec<Element> {
     rows
 }
 
-/// A launcher found on this PC, as a card to pick
+/// A launcher found on this PC, as a card to pick; `folder` tells two
+/// installs of one launcher apart
 pub(crate) fn launcher_card(
     detection: &ExternalDetection,
+    folder: Option<String>,
     active: bool,
     latest: bool,
     on_press: impl FnMut(()) + 'static,
@@ -164,7 +168,7 @@ pub(crate) fn launcher_card(
     PickCard {
         logo: PickLogo::Launcher(launcher),
         title: launcher.display_name().to_string(),
-        meta,
+        meta: with_folder(folder, meta),
         active,
         badge: latest.then(|| t("oneclient.onboarding.import.source.recent").to_string()),
         ghost: false,
@@ -196,7 +200,8 @@ pub(crate) fn source_grid(
     forward: EventHandler<bool>,
 ) -> Element {
     let featured = shown_sources(sources, highlighted.as_deref());
-    let latest = played_last(sources).map(|d| d.launcher);
+    // The one install played last, not every install of its launcher
+    let latest = played_last(sources).map(source_id);
     let others = sources.len() - featured.len();
     let nothing_found = scanned && sources.is_empty();
 
@@ -205,10 +210,12 @@ pub(crate) fn source_grid(
         .map(|d| {
             let starter = starter.clone();
             let detection = (*d).clone();
+            let id = source_id(d);
             launcher_card(
                 d,
-                highlighted.as_deref() == Some(source_id(d).as_str()),
-                latest == Some(d.launcher),
+                install_folder(d, sources),
+                highlighted.as_deref() == Some(id.as_str()),
+                latest.as_deref() == Some(id.as_str()),
                 move |()| starter.start(&detection, Stage::Source),
             )
         })
@@ -280,7 +287,6 @@ pub(crate) fn more_page(
     plan: State<ImportPlan>,
     extra: State<Vec<ExternalDetection>>,
     starter: Starter,
-    dispatch: Actions,
 ) -> Element {
     let first = plan.read().first.clone();
     let lit = highlighted(sources, &plan.read());
@@ -296,6 +302,7 @@ pub(crate) fn more_page(
             let detection = d.clone();
             launcher_card(
                 d,
+                install_folder(d, sources),
                 first.as_deref() == Some(source_id(d).as_str()),
                 false,
                 move |()| starter.start(&detection, Stage::More),
@@ -306,19 +313,19 @@ pub(crate) fn more_page(
     let pick_folder: EventHandler<Option<ExternalLauncher>> = {
         let listed = sources.to_vec();
         (move |wanted: Option<ExternalLauncher>| {
-            pick_launcher_folder(
-                dispatch.clone(),
-                extra,
-                listed.clone(),
-                starter.clone(),
-                Stage::More,
-                wanted,
-            );
+            pick_launcher_folder(extra, listed.clone(), starter.clone(), Stage::More, wanted);
         })
         .into()
     };
-    let pinned_cards = cards.len() <= PINNED_CARDS;
+    let found = cards.len();
     let rows = card_rows(cards);
+    // Small windows pin one row of them at most, so the folder button, its
+    // alert and the list below keep their room
+    let pinned_cards = if onboarding_dense() {
+        rows.len() <= 1
+    } else {
+        found <= PINNED_CARDS
+    };
     let (pinned, scrolled) = if pinned_cards {
         (rows, Vec::new())
     } else {
@@ -389,12 +396,52 @@ pub(crate) fn folder_action(on_press: EventHandler<()>, error: Option<String>) -
                     .slim(),
                 ),
         )
-        .maybe_child(error.map(error_notice))
+        .maybe_child(error.map(|text| {
+            FolderAlert {
+                text: text.clone(),
+                key: DiffKey::from(&text),
+            }
+            .into_element()
+        }))
         .into_element()
 }
 
+/// What went wrong with the folder just picked. It takes keyboard focus as
+/// it appears (a new message appears anew), so the player hears it and
+/// can go on from it
+#[derive(PartialEq)]
+struct FolderAlert {
+    text: String,
+    key: DiffKey,
+}
+
+impl KeyExt for FolderAlert {
+    fn key_mut(&mut self) -> &mut DiffKey {
+        &mut self.key
+    }
+}
+
+impl Component for FolderAlert {
+    fn render(&self) -> impl IntoElement {
+        let a11y_id = use_a11y();
+        let focus = use_focus(a11y_id);
+        error_notice(self.text.clone())
+            .a11y_id(a11y_id)
+            .a11y_focusable(true)
+            .a11y_auto_focus(true)
+            .a11y_alt(self.text.clone())
+            .maybe(focus() == Focus::Keyboard, |el| {
+                el.border(super::frame::focus_ring())
+            })
+    }
+
+    fn render_key(&self) -> DiffKey {
+        self.key.clone().or(self.default_key())
+    }
+}
+
 /// What went wrong, in a red-edged box so it is seen where it appears
-pub(crate) fn error_notice(text: String) -> Element {
+pub(crate) fn error_notice(text: String) -> Rect {
     rect()
         .horizontal()
         .width(Size::fill())
@@ -420,7 +467,6 @@ pub(crate) fn error_notice(text: String) -> Element {
                 .width(Size::flex(1.))
                 .color(colors::fg_primary()),
         )
-        .into_element()
 }
 
 /// The launchers OneClient reads that were not found on this PC, by name,
@@ -928,10 +974,90 @@ impl Component for FreshChoice {
     }
 }
 
-/// Reads a launcher install the player picked; a recognised one joins the
-/// list and starts its screens, anything else is said under the button
+/// What a folder the player picked turned out to be
+#[derive(Debug)]
+pub(crate) enum FolderPick {
+    /// A launcher install with something that can come over
+    Usable(ExternalDetection),
+    /// Not a launcher OneClient reads
+    NotLauncher,
+    /// Another launcher's install than the one the player named
+    OtherLauncher(ExternalLauncher),
+    /// It could not be read
+    Unreadable,
+    /// The launcher's, with no instances in it
+    Empty(ExternalLauncher),
+    /// The launcher's, but none of its instances can come over
+    UnsupportedOnly(ExternalLauncher),
+}
+
+/// Sorts out a picked folder before anything changes: it must be the
+/// launcher named (when one was), readable, and hold something that can
+/// come over
+pub(crate) fn check_folder<E>(
+    found: Result<Option<ExternalDetection>, E>,
+    wanted: Option<ExternalLauncher>,
+) -> FolderPick {
+    let detection = match found {
+        Ok(Some(detection)) => detection,
+        Ok(None) => return FolderPick::NotLauncher,
+        Err(_) => return FolderPick::Unreadable,
+    };
+    if wanted.is_some_and(|wanted| wanted != detection.launcher) {
+        return FolderPick::OtherLauncher(detection.launcher);
+    }
+    if detection.problem.is_some() {
+        return FolderPick::Unreadable;
+    }
+    if detection.instances.is_empty() {
+        return FolderPick::Empty(detection.launcher);
+    }
+    if !detection.instances.iter().any(importable) {
+        return FolderPick::UnsupportedOnly(detection.launcher);
+    }
+    FolderPick::Usable(detection)
+}
+
+/// What the alert under the folder button says about `pick`; nothing for a
+/// usable one
+pub(crate) fn folder_message(
+    pick: &FolderPick,
+    wanted: Option<ExternalLauncher>,
+) -> Option<String> {
+    Some(match pick {
+        FolderPick::Usable(_) => return None,
+        FolderPick::NotLauncher => match wanted {
+            Some(launcher) => tf(
+                "oneclient.onboarding.import.more.folder.not_it",
+                &[&launcher.display_name()],
+            ),
+            None => t("oneclient.onboarding.import.more.folder.unknown").to_string(),
+        },
+        FolderPick::OtherLauncher(found) => {
+            let wanted = wanted.map(|l| l.display_name()).unwrap_or_default();
+            tf(
+                "oneclient.onboarding.import.more.folder.other_launcher",
+                &[&found.display_name(), &wanted, &wanted],
+            )
+        }
+        FolderPick::Unreadable => {
+            t("oneclient.onboarding.import.more.folder.unreadable").to_string()
+        }
+        FolderPick::Empty(launcher) => tf(
+            "oneclient.onboarding.import.more.folder.empty",
+            &[&launcher.display_name()],
+        ),
+        FolderPick::UnsupportedOnly(launcher) => tf(
+            "oneclient.onboarding.import.more.folder.unsupported_only",
+            &[&launcher.display_name()],
+        ),
+    })
+}
+
+/// Reads a launcher install the player picked. A usable one joins the list
+/// and starts its screens; anything else is said in the alert under the
+/// button, and nothing about the plan changes
 pub(crate) fn pick_launcher_folder(
-    dispatch: Actions,
     mut extra: State<Vec<ExternalDetection>>,
     listed: Vec<ExternalDetection>,
     starter: Starter,
@@ -939,6 +1065,8 @@ pub(crate) fn pick_launcher_folder(
     wanted: Option<ExternalLauncher>,
 ) {
     let mut error = starter.folder_error;
+    // A new pick starts without the last one's message
+    error.set_if_modified(None);
     let title = match wanted {
         Some(launcher) => tf(
             "oneclient.onboarding.import.more.folder.dialog",
@@ -956,35 +1084,27 @@ pub(crate) fn pick_launcher_folder(
         };
         let root = handle.path().to_path_buf();
         let found = crate::launcher::off_ui(detect_external_folder(root)).await;
-        match found {
-            Ok(Some(detection)) if !detection.instances.is_empty() => {
-                // The same install picked by hand is the one already listed
-                let known = listed
-                    .iter()
-                    .find(|d| same_external_folder(&d.root, &detection.root))
-                    .cloned();
-                let detection = match known {
-                    Some(known) => known,
-                    None => {
-                        extra.write().push(detection.clone());
-                        detection
-                    }
-                };
-                starter.start(&detection, on);
-            }
-            Ok(_) => error.set(Some(match wanted {
-                Some(launcher) => tf(
-                    "oneclient.onboarding.import.more.folder.not_it",
-                    &[&launcher.display_name()],
-                ),
-                None => t("oneclient.onboarding.import.more.folder.unknown").to_string(),
-            })),
-            Err(err) => dispatch
-                .notify(t("oneclient.clusters.instance.import.read_failed"))
-                .body(err.to_string())
-                .error()
-                .send(),
+        let pick = check_folder(found, wanted);
+        if let Some(message) = folder_message(&pick, wanted) {
+            error.set(Some(message));
+            return;
         }
+        let FolderPick::Usable(detection) = pick else {
+            return;
+        };
+        // The same install picked by hand is the one already listed
+        let known = listed
+            .iter()
+            .find(|d| same_external_folder(&d.root, &detection.root))
+            .cloned();
+        let detection = match known {
+            Some(known) => known,
+            None => {
+                extra.write().push(detection.clone());
+                detection
+            }
+        };
+        starter.start(&detection, on);
     });
 }
 
@@ -998,4 +1118,106 @@ pub(crate) fn logo_tile(logo: Element, size: f32) -> Element {
         .border(border_all_color(1., colors::component_border()))
         .child(logo)
         .into_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use oneclient_common::domain::GameLoader;
+    use oneclient_core::ExternalInstance;
+
+    use super::*;
+
+    fn instance(launcher: ExternalLauncher, unsupported: bool) -> ExternalInstance {
+        ExternalInstance {
+            launcher,
+            id: "a".into(),
+            name: "a".into(),
+            game_dir: PathBuf::from("x/a"),
+            mc_version: "1.21.4".into(),
+            loader: GameLoader::Fabric,
+            loader_version: None,
+            icon: None,
+            notes: None,
+            groups: Vec::new(),
+            played_secs: 0,
+            settings: Default::default(),
+            linked_pack: None,
+            unsupported_loader: unsupported.then(|| "LiteLoader".to_string()),
+            skipped_parts: Vec::new(),
+            layout: Default::default(),
+            hints: Default::default(),
+        }
+    }
+
+    fn found(launcher: ExternalLauncher, instances: Vec<ExternalInstance>) -> ExternalDetection {
+        ExternalDetection {
+            launcher,
+            root: PathBuf::from("x"),
+            instances,
+            problem: None,
+            settings: None,
+        }
+    }
+
+    type Found = Result<Option<ExternalDetection>, ()>;
+
+    #[test]
+    fn a_named_folder_pick_only_opens_that_launcher_with_something_to_bring() {
+        use ExternalLauncher::{CurseForge, Prism};
+        let prism = found(Prism, vec![instance(Prism, false)]);
+
+        // Prism's folder from CurseForge's row: said, not opened
+        let pick = check_folder::<()>(Ok(Some(prism.clone())), Some(CurseForge));
+        assert!(matches!(pick, FolderPick::OtherLauncher(Prism)));
+        let said = folder_message(&pick, Some(CurseForge)).unwrap();
+        assert!(said.contains("Prism Launcher") && said.contains("CurseForge"));
+        // The generic picker takes any launcher it reads
+        assert!(matches!(
+            check_folder::<()>(Ok(Some(prism.clone())), None),
+            FolderPick::Usable(_)
+        ));
+        assert!(matches!(
+            check_folder::<()>(Ok(Some(prism)), Some(Prism)),
+            FolderPick::Usable(_)
+        ));
+
+        // Only instances that can't come over: nothing to open
+        let odd = found(CurseForge, vec![instance(CurseForge, true)]);
+        let pick = check_folder::<()>(Ok(Some(odd)), Some(CurseForge));
+        assert!(matches!(pick, FolderPick::UnsupportedOnly(CurseForge)));
+        assert!(folder_message(&pick, Some(CurseForge)).is_some());
+
+        // Empty, unreadable, unknown
+        let pick = check_folder::<()>(Ok(Some(found(CurseForge, Vec::new()))), None);
+        assert!(matches!(pick, FolderPick::Empty(CurseForge)));
+        let mut broken = found(CurseForge, vec![instance(CurseForge, false)]);
+        broken.problem = Some("denied".into());
+        assert!(matches!(
+            check_folder::<()>(Ok(Some(broken)), None),
+            FolderPick::Unreadable
+        ));
+        let failed: Found = Err(());
+        assert!(matches!(check_folder(failed, None), FolderPick::Unreadable));
+        let pick = check_folder::<()>(Ok(None), None);
+        assert!(matches!(pick, FolderPick::NotLauncher));
+        assert!(folder_message(&pick, None).is_some());
+    }
+
+    #[test]
+    fn played_last_is_one_install_not_a_whole_launcher() {
+        use ExternalLauncher::Prism;
+        let mut old = instance(Prism, false);
+        old.hints.last_played = Some(100);
+        let mut new = instance(Prism, false);
+        new.hints.last_played = Some(200);
+        let a = found(Prism, vec![old]);
+        let mut b = found(Prism, vec![new]);
+        b.root = PathBuf::from("y");
+        let sources = vec![a.clone(), b.clone()];
+        let latest = played_last(&sources).map(source_id);
+        assert_eq!(latest, Some(source_id(&b)));
+        assert_ne!(latest, Some(source_id(&a)), "its twin is not badged");
+    }
 }

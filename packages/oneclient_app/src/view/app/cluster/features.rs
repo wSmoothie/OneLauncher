@@ -1,17 +1,18 @@
 use freya::prelude::*;
 use freya::router::RouterContext;
 use oneclient_common::domain::GameLoader;
-use oneclient_core::clusters::features::{FeatureSupport, LoaderAfterDisable, UnsupportedReason};
+use oneclient_core::clusters::features::{
+    DisablePreview, FeatureSupport, LoaderAfterDisable, UnsupportedReason,
+};
 use oneclient_db::models::ClusterKind;
 
 use crate::components::{
-    Button, Icon, IconType, OverlayPopup, Spinner, TooltipPlacement, toggle_controlled,
-    use_tooltip_anchor,
+    Button, Icon, IconType, OverlayPopup, Spinner, TooltipPlacement, switch_a11y,
+    toggle_controlled, use_tooltip_anchor,
 };
 use crate::hooks::{
-    ClusterAction, mutation_error, mutation_is_running, query_is_loading, settled_or_loading,
-    use_cluster_mutation, use_feature_loader_before, use_feature_support, use_game_snapshot,
-    use_installs_snapshot, use_launcher,
+    ClusterAction, mutation_error, mutation_is_running, settled_or_loading, use_cluster_mutation,
+    use_feature_support, use_game_snapshot, use_installs_snapshot, use_launcher,
 };
 use crate::i18n::{t, tf};
 use crate::routes::Route;
@@ -40,14 +41,36 @@ impl Component for FeaturesRow {
         } else {
             settled_or_loading(&query).unwrap_or(FeatureSupport::Unknown)
         };
-        let loader_query = use_feature_loader_before(id, self.on);
-        let loader_after = settled_or_loading(&loader_query)
-            .flatten()
-            .map(|after| match after {
-                LoaderAfterDisable::Back(loader) => LoaderAfter::Back(loader_name(loader)),
-                LoaderAfterDisable::Stays(loader) => LoaderAfter::Stays(loader_name(loader)),
+        // What turning them off would do, read fresh every time the dialog
+        // opens: mods can change in between
+        let mut preview = use_state(|| Preview::Checking);
+        let mut asked = use_state(|| 0u64);
+        let check = move || {
+            let ask = *asked.peek() + 1;
+            asked.set(ask);
+            preview.set(Preview::Checking);
+            spawn(async move {
+                let result = match crate::launcher::state() {
+                    Ok(state) => {
+                        crate::launcher::off_ui(async move {
+                            oneclient_core::clusters::features::disable_preview(&state, id).await
+                        })
+                        .await
+                    }
+                    Err(err) => Err(err),
+                };
+                // Only the latest question's answer counts
+                if *asked.peek() == ask {
+                    preview.set(match result {
+                        Ok(found) => Preview::from(found),
+                        Err(err) => {
+                            tracing::warn!(%err, "could not preview turning features off");
+                            Preview::Failed
+                        }
+                    });
+                }
             });
-        let loader_known = !query_is_loading(&loader_query);
+        };
         let on = self.on;
         let mutation = use_cluster_mutation();
         let pending = mutation_is_running(&mutation);
@@ -72,9 +95,11 @@ impl Component for FeaturesRow {
         };
         let mut confirming = use_state(|| false);
         let enable_mutation = mutation;
+        let mut check_on_open = check;
         let press = move |()| {
             if on {
                 confirming.set(true);
+                check_on_open();
             } else {
                 attempted.set(Some(true));
                 enable_mutation.mutate(ClusterAction::SetFeatures {
@@ -113,10 +138,13 @@ impl Component for FeaturesRow {
             failed,
             offline,
             confirming: *confirming.read(),
-            loader_after,
-            loader_known,
+            preview: preview.read().clone(),
             on_press: press.into(),
             on_retry: retry.into(),
+            on_check_again: {
+                let mut check = check;
+                (move |()| check()).into()
+            },
             on_cancel: (move |()| confirming.set(false)).into(),
             on_confirm: confirm.into(),
         }
@@ -155,10 +183,105 @@ enum Busy {
 }
 
 /// What turning the features off does to the loader, in words
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum LoaderAfter {
     Back(String),
     Stays(String),
+}
+
+/// Whether the features could come back on after turning them off
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Again {
+    Yes,
+    No,
+    /// Could not be checked: it will be when they are turned back on
+    Unknown,
+}
+
+/// The dialog's fresh look at what turning the features off does
+#[derive(Clone, Debug, PartialEq)]
+enum Preview {
+    Checking,
+    /// The check itself failed: nothing is promised, and Turn off waits
+    /// for a check that works
+    Failed,
+    /// `loader` is `None` when turning them on switched nothing
+    Ready {
+        loader: Option<LoaderAfter>,
+        again: Again,
+    },
+}
+
+impl From<DisablePreview> for Preview {
+    fn from(found: DisablePreview) -> Self {
+        Preview::Ready {
+            loader: found.loader.map(|after| match after {
+                LoaderAfterDisable::Back(loader) => LoaderAfter::Back(loader_name(loader)),
+                LoaderAfterDisable::Stays(loader) => LoaderAfter::Stays(loader_name(loader)),
+            }),
+            again: match found.support_after {
+                FeatureSupport::Unsupported(_) => Again::No,
+                FeatureSupport::Unknown => Again::Unknown,
+                _ => Again::Yes,
+            },
+        }
+    }
+}
+
+/// The dialog's words beyond its first sentence, and what it lets the
+/// player do
+#[derive(Debug, PartialEq)]
+struct DialogCopy {
+    /// What happens to the loader, or that it is being (or couldn't be)
+    /// worked out
+    loader: Option<String>,
+    /// Whether they can come back on; only said once it is known
+    again: Option<String>,
+    can_confirm: bool,
+    /// Offer to check again
+    retry: bool,
+}
+
+fn dialog_copy(name: &str, preview: &Preview, busy: bool) -> DialogCopy {
+    match preview {
+        Preview::Checking => DialogCopy {
+            loader: Some(t("oneclient.cluster.settings.features.confirm.checking").to_owned()),
+            again: None,
+            can_confirm: false,
+            retry: false,
+        },
+        Preview::Failed => DialogCopy {
+            loader: Some(t("oneclient.cluster.settings.features.confirm.check_failed").to_owned()),
+            again: None,
+            can_confirm: false,
+            retry: true,
+        },
+        Preview::Ready { loader, again } => DialogCopy {
+            loader: loader.as_ref().map(|after| match after {
+                LoaderAfter::Back(loader) => tf(
+                    "oneclient.cluster.settings.features.confirm.loader_back",
+                    &[&name, loader],
+                ),
+                LoaderAfter::Stays(loader) => tf(
+                    "oneclient.cluster.settings.features.confirm.loader_stays",
+                    &[&name, loader],
+                ),
+            }),
+            // "Any time" only when that is known to be true
+            again: Some(
+                match again {
+                    Again::Yes => t("oneclient.cluster.settings.features.confirm.again"),
+                    Again::No => t("oneclient.cluster.settings.features.confirm.again_unavailable"),
+                    Again::Unknown => {
+                        t("oneclient.cluster.settings.features.confirm.again_unknown")
+                    }
+                }
+                .to_owned(),
+            ),
+            can_confirm: !busy,
+            retry: false,
+        },
+    }
 }
 
 #[derive(PartialEq)]
@@ -175,13 +298,12 @@ struct FeaturesView {
     /// That failure looks like the connection's
     offline: bool,
     confirming: bool,
-    /// What turning them off does to the loader, when turning them on
-    /// switched it
-    loader_after: Option<LoaderAfter>,
-    /// That has been worked out
-    loader_known: bool,
+    /// What turning them off does, checked as the dialog opened
+    preview: Preview,
     on_press: EventHandler<()>,
     on_retry: EventHandler<()>,
+    /// Checks what turning them off does again, after that failed
+    on_check_again: EventHandler<()>,
     on_cancel: EventHandler<()>,
     on_confirm: EventHandler<()>,
 }
@@ -283,9 +405,10 @@ impl Component for FeaturesView {
                 .child(control)
                 .into_element()
         };
+        let name = t("oneclient.cluster.settings.features.title").to_owned();
         let control: Element = if built_in {
             // On, and staying on: the accent, a lock, and the words
-            rect()
+            switch_a11y(rect(), true, false, Some(name.clone()))
                 .horizontal()
                 .cross_align(Alignment::Center)
                 .spacing(8.)
@@ -303,15 +426,19 @@ impl Component for FeaturesView {
                 .child(static_switch(true, 0.5))
                 .into_element()
         } else if unavailable {
-            label()
-                .text(t("oneclient.cluster.settings.features.unavailable"))
-                .font_size(text_size(12.5))
-                .font_weight(FontWeight::MEDIUM)
-                .color(colors::fg_secondary_readable())
+            switch_a11y(rect(), false, false, Some(name.clone()))
+                .child(
+                    label()
+                        .text(t("oneclient.cluster.settings.features.unavailable"))
+                        .font_size(text_size(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .color(colors::fg_secondary_readable()),
+                )
                 .into_element()
         } else if self.pending {
             // Where it is going, while it gets there
-            rect()
+            switch_a11y(rect(), !self.on, false, Some(name.clone()))
+                .a11y_builder(|node| node.set_busy())
                 .horizontal()
                 .cross_align(Alignment::Center)
                 .spacing(8.)
@@ -338,6 +465,8 @@ impl Component for FeaturesView {
                         toggle_controlled(self.on, self.on_press.clone())
                             .disabled(disabled)
                             .focus_id(switch_id)
+                            .name(name.clone())
+                            .description(self.description())
                             .roomy(),
                     ),
                 )
@@ -398,23 +527,6 @@ fn static_switch(on: bool, opacity: f32) -> Element {
 }
 
 impl FeaturesView {
-    /// The sentence about the loader: definite, never "if"
-    fn loader_sentence(&self) -> Option<String> {
-        if !self.loader_known {
-            return Some(t("oneclient.cluster.settings.features.confirm.checking").to_owned());
-        }
-        Some(match self.loader_after.as_ref()? {
-            LoaderAfter::Back(loader) => tf(
-                "oneclient.cluster.settings.features.confirm.loader_back",
-                &[&self.name, loader],
-            ),
-            LoaderAfter::Stays(loader) => tf(
-                "oneclient.cluster.settings.features.confirm.loader_stays",
-                &[&self.name, loader],
-            ),
-        })
-    }
-
     fn confirm_dialog(&self, switch_id: AccessibilityId, cancel_id: AccessibilityId) -> Element {
         let close = self.on_cancel.clone();
         let cancel = self.on_cancel.clone();
@@ -433,18 +545,14 @@ impl FeaturesView {
                     .color(colors::fg_primary()),
             )
             .span(Span::new(after.to_string()));
-        if let Some(sentence) = self.loader_sentence() {
+        let copy = dialog_copy(&self.name, &self.preview, self.busy.is_some());
+        for sentence in [copy.loader, copy.again].into_iter().flatten() {
             text = text.span(Span::new(format!(" {sentence}")));
         }
-        // "Any time" only while they could come back on
-        let again = if matches!(self.support, FeatureSupport::Unsupported(_)) {
-            t("oneclient.cluster.settings.features.confirm.again_unavailable")
-        } else {
-            t("oneclient.cluster.settings.features.confirm.again")
-        };
-        text = text.span(Span::new(format!(" {again}")));
-        // Turning off waits until what it does to the loader is known
-        let can_confirm = self.busy.is_none() && self.loader_known;
+        // Turning off waits for a fresh look at what it does
+        let can_confirm = copy.can_confirm;
+        let check_again = self.on_check_again.clone();
+        let checking = self.preview == Preview::Checking;
         OverlayPopup::new()
             .on_close(move |()| {
                 close.call(());
@@ -493,8 +601,28 @@ impl FeaturesView {
                                 rect()
                                     .horizontal()
                                     .width(Size::fill())
-                                    .main_align(Alignment::End)
+                                    .content(Content::Flex)
+                                    .cross_align(Alignment::Center)
                                     .spacing(8.)
+                                    // The check's state where the eye ends up,
+                                    // beside the button it holds back
+                                    .child(
+                                        rect()
+                                            .horizontal()
+                                            .width(Size::flex(1.))
+                                            .cross_align(Alignment::Center)
+                                            .maybe_child(checking.then(|| {
+                                                Spinner::new(14.).into_element()
+                                            }))
+                                            .maybe_child(copy.retry.then(|| {
+                                                Button::new()
+                                                    .secondary()
+                                                    .min_height(Size::px(36.))
+                                                    .on_press(move |_| check_again.call(()))
+                                                    .text(t("oneclient.common.try_again"))
+                                                    .into_element()
+                                            })),
+                                    )
                                     .child(FocusOnOpen { id: cancel_id })
                                     .child(
                                         Button::new()
@@ -561,4 +689,91 @@ pub(crate) fn features_chip(cluster_id: i64) -> Element {
             let _ = RouterContext::get().push(Route::ClusterSettings { cluster_id });
         })
         .into_element()
+}
+
+#[cfg(test)]
+mod dialog_tests {
+    use super::*;
+
+    #[test]
+    fn turning_off_waits_for_a_fresh_check_and_promises_only_what_it_knows() {
+        let name = "Survival";
+        // Still checking: no promise, Turn off waits
+        let copy = dialog_copy(name, &Preview::Checking, false);
+        assert!(!copy.can_confirm && !copy.retry && copy.again.is_none());
+
+        // The check failed: no loader claim, Try again, Turn off waits
+        let copy = dialog_copy(name, &Preview::Failed, false);
+        assert!(!copy.can_confirm && copy.retry && copy.again.is_none());
+        assert!(copy.loader.is_some());
+
+        // A fresh answer: the loader goes back, they are available again
+        let back = Preview::Ready {
+            loader: Some(LoaderAfter::Back("Vanilla".into())),
+            again: Again::Yes,
+        };
+        let copy = dialog_copy(name, &back, false);
+        assert!(copy.can_confirm && !copy.retry);
+        assert_eq!(
+            copy.loader.as_deref(),
+            Some("Survival goes back to Vanilla.")
+        );
+        assert_eq!(
+            copy.again.as_deref(),
+            Some(t("oneclient.cluster.settings.features.confirm.again"))
+        );
+        // Busy: still not now
+        assert!(!dialog_copy(name, &back, true).can_confirm);
+
+        // Nothing switched, and availability afterwards unknown: no "any
+        // time", only that it is checked then
+        let unknown = Preview::Ready {
+            loader: None,
+            again: Again::Unknown,
+        };
+        let copy = dialog_copy(name, &unknown, false);
+        assert!(copy.loader.is_none() && copy.can_confirm);
+        assert_eq!(
+            copy.again.as_deref(),
+            Some(t(
+                "oneclient.cluster.settings.features.confirm.again_unknown"
+            ))
+        );
+        let gone = Preview::Ready {
+            loader: Some(LoaderAfter::Stays("Fabric".into())),
+            again: Again::No,
+        };
+        assert_eq!(
+            dialog_copy(name, &gone, false).again.as_deref(),
+            Some(t(
+                "oneclient.cluster.settings.features.confirm.again_unavailable"
+            ))
+        );
+    }
+
+    #[test]
+    fn a_preview_says_whether_the_features_come_back() {
+        let preview = Preview::from(DisablePreview {
+            loader: Some(LoaderAfterDisable::Back(GameLoader::Vanilla)),
+            support_after: FeatureSupport::SupportedWithLoaderSwitch(GameLoader::Fabric),
+        });
+        assert!(matches!(
+            preview,
+            Preview::Ready {
+                loader: Some(LoaderAfter::Back(_)),
+                again: Again::Yes
+            }
+        ));
+        let preview = Preview::from(DisablePreview {
+            loader: None,
+            support_after: FeatureSupport::Unknown,
+        });
+        assert_eq!(
+            preview,
+            Preview::Ready {
+                loader: None,
+                again: Again::Unknown
+            }
+        );
+    }
 }

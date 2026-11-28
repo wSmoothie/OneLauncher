@@ -11,9 +11,11 @@ use super::plan::{SourcePlan, Stage};
 use super::source::{
     GRID_GAP, PickCard, PickLogo, card_rows, folder_action, logo_tile, pick_launcher_folder,
 };
-use super::sources::{instances_text, launcher_logo, newest_of, played_ago, source_id};
+use super::sources::{
+    install_folder, install_folder_of, instances_text, launcher_logo, newest_of, played_ago,
+    source_id, with_folder,
+};
 use crate::components::{Icon, IconType};
-use crate::hooks::Actions;
 use crate::i18n::{t, tf};
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
@@ -89,7 +91,7 @@ fn section_header(text: &str) -> Element {
         .into_element()
 }
 
-pub(crate) fn another_body(ctx: &ImportCtx, dispatch: Actions) -> Element {
+pub(crate) fn another_body(ctx: &ImportCtx) -> Element {
     let plan = ctx.plan.read();
     let done: Vec<SourcePlan> = plan.finished().cloned().collect();
     drop(plan);
@@ -102,11 +104,19 @@ pub(crate) fn another_body(ctx: &ImportCtx, dispatch: Actions) -> Element {
             let mut direction = ctx.direction;
             let starter = ctx.starter();
             let id = source.id.clone();
+            let twins = done
+                .iter()
+                .filter(|s| s.launcher == source.launcher)
+                .count()
+                > 1;
             DoneRow {
                 first: i == 0,
                 skipped: source.selected_count() == 0 || source.copies_nothing(),
                 launcher: source.launcher,
-                summary: summary(source),
+                summary: with_folder(
+                    install_folder_of(&source.id).filter(|_| twins),
+                    summary(source),
+                ),
                 on_edit: EventHandler::new(move |()| {
                     direction.set(Some(1.));
                     starter.forget_screen_state();
@@ -130,7 +140,7 @@ pub(crate) fn another_body(ctx: &ImportCtx, dispatch: Actions) -> Element {
             PickCard {
                 logo: PickLogo::Launcher(d.launcher),
                 title: d.launcher.display_name().to_string(),
-                meta,
+                meta: with_folder(install_folder(d, &ctx.sources), meta),
                 active: false,
                 badge: None,
                 ghost: false,
@@ -145,14 +155,7 @@ pub(crate) fn another_body(ctx: &ImportCtx, dispatch: Actions) -> Element {
         let extra = ctx.extra;
         let starter = ctx.starter();
         EventHandler::new(move |()| {
-            pick_launcher_folder(
-                dispatch.clone(),
-                extra,
-                listed.clone(),
-                starter.clone(),
-                Stage::Another,
-                None,
-            );
+            pick_launcher_folder(extra, listed.clone(), starter.clone(), Stage::Another, None);
         })
     };
 
@@ -203,6 +206,7 @@ struct DoneRow {
     /// Gone through with nothing coming
     skipped: bool,
     launcher: ExternalLauncher,
+    /// Led by its folder when two installs of the launcher came along
     summary: String,
     on_edit: EventHandler<()>,
 }

@@ -9,7 +9,7 @@ use oneclient_core::{ExternalDetection, ExternalInstance, SourceKind};
 
 use super::ImportCtx;
 use super::card::{InstanceCard, row_height, status_text};
-use super::frame::{FadedScroll, SCROLL_GUTTER, keyboard_ring};
+use super::frame::{JumpScroll, SCROLL_GUTTER, keyboard_ring};
 use super::plan::{ImportKey, SourcePlan, importable, main_target};
 use super::source::GRID_GAP;
 use super::sources::{count_text, import_key, size_text};
@@ -129,10 +129,19 @@ pub(crate) fn instances_body(
     let mut body: Vec<Element> = Vec::new();
     let grouped = groups(detection, &shown);
     let flat = grouped.iter().all(|g| g.0.is_none());
+    let client = detection.launcher.kind() == SourceKind::Client;
+    // A client's modpacks are their own group, below its own versions
+    let packs_group = client && grouped.len() == 2;
     let mut index = 0usize;
-    for (name, members) in &grouped {
+    for (i, (name, members)) in grouped.iter().enumerate() {
         if let Some(name) = name {
-            body.push(group_header(ctx, source, name, members));
+            body.push(group_header(
+                ctx,
+                source,
+                name,
+                members,
+                packs_group && i == 1,
+            ));
         }
         body.push(grid(ctx, source, members, &mut index));
     }
@@ -182,7 +191,17 @@ pub(crate) fn instances_body(
         }
     }
 
-    let toolbar = toolbar(ctx, source, &supported, &shown, searchable, flat);
+    let toolbar = toolbar(
+        ctx,
+        source,
+        &supported,
+        &shown,
+        searchable,
+        flat,
+        client,
+        packs_group,
+    );
+    let mut anchors = ctx.anchors;
 
     rect()
         .vertical()
@@ -201,14 +220,18 @@ pub(crate) fn instances_body(
             rect()
                 .width(Size::fill())
                 .height(Size::flex(1.))
-                .child(FadedScroll {
+                .child(JumpScroll {
                     content: rect()
                         .vertical()
                         .width(Size::fill())
                         .spacing(GRID_GAP)
                         .padding(Gaps::new(2., SCROLL_GUTTER, 12., 0.))
+                        .on_sized(move |e: Event<SizedEventData>| {
+                            anchors.write().0 = e.area.min_y();
+                        })
                         .children(body)
                         .into_element(),
+                    controller: ctx.scroll,
                 }),
         )
         .into_element()
@@ -280,7 +303,10 @@ fn unsupported_rows(instances: &[&ExternalInstance]) -> Element {
 }
 
 /// "4 of 5 selected · 1 can't come over", the search box and the bulk
-/// action. Grouped grids count per group instead, in their headers
+/// action. Grouped grids count per group instead, in their headers; a
+/// client's grid says where its picks go instead, the modpacks part a way
+/// down to them
+#[allow(clippy::too_many_arguments)]
 fn toolbar(
     ctx: &ImportCtx,
     source: &SourcePlan,
@@ -288,8 +314,10 @@ fn toolbar(
     shown: &[&ExternalInstance],
     searchable: bool,
     flat: bool,
+    client: bool,
+    packs_group: bool,
 ) -> Option<Element> {
-    if !flat && !searchable {
+    if !flat && !searchable && !client {
         return None;
     }
     let keys: Vec<ImportKey> = supported.iter().map(|i| import_key(i)).collect();
@@ -322,7 +350,9 @@ fn toolbar(
             .content(Content::Flex)
             .cross_align(Alignment::Center)
             .spacing(12.)
-            .child(
+            .child(if client {
+                client_split(ctx, source, supported, packs_group)
+            } else {
                 label()
                     .text(counter)
                     .font_size(text_size(13.))
@@ -330,8 +360,9 @@ fn toolbar(
                     .max_lines(1)
                     .text_overflow(TextOverflow::Ellipsis)
                     .width(Size::flex(1.))
-                    .color(colors::fg_secondary_readable()),
-            )
+                    .color(colors::fg_secondary_readable())
+                    .into_element()
+            })
             .maybe_child(searchable.then(|| {
                 rect()
                     .width(Size::px(if onboarding_dense() { 200. } else { 260. }))
@@ -492,13 +523,21 @@ fn group_header(
     source: &SourcePlan,
     name: &str,
     members: &[&ExternalInstance],
+    packs: bool,
 ) -> Element {
     let keys: Vec<ImportKey> = members.iter().map(|i| import_key(i)).collect();
     let chosen = keys
         .iter()
         .filter(|k| source.picks.get(*k).is_some_and(|p| p.selected))
         .count();
+    let mut anchors = ctx.anchors;
     rect()
+        // Where "2 modpacks selected" goes
+        .maybe(packs, |el| {
+            el.on_sized(move |e: Event<SizedEventData>| {
+                anchors.write().1 = Some(e.area.min_y());
+            })
+        })
         .horizontal()
         .width(Size::fill())
         .content(Content::Flex)
@@ -652,20 +691,107 @@ impl Component for CardRow {
     }
 }
 
-/// "5 instances · about 6.8 GB to copy"; with some going into OneClient's
-/// versions, "3 into OneClient · 2 new instances · about 6.8 GB to copy",
-/// which also says picks further down the grid are there
-pub(crate) fn tally(ctx: &ImportCtx, source: &SourcePlan) -> String {
-    tally_text(source, ctx.bytes_to_copy(source))
+/// "3 into OneClient · 1 new instance · 2 modpacks selected": what a
+/// client's picks become, said above its grid; the modpacks part takes the
+/// player down to them when they are a group of their own
+pub(crate) fn client_split_parts(
+    source: &SourcePlan,
+    packs: &[ImportKey],
+) -> (Vec<String>, String) {
+    let mut parts = Vec::new();
+    let mains = source.selected().filter(|(_, p)| p.main.is_some()).count();
+    if mains > 0 {
+        parts.push(tf("oneclient.onboarding.import.tally.into", &[&mains]));
+    }
+    let picked_packs = packs
+        .iter()
+        .filter(|k| source.picks.get(*k).is_some_and(|p| p.selected))
+        .count();
+    let own = source.selected_count() - mains - picked_packs;
+    if own > 0 {
+        parts.push(count_text(
+            own,
+            "oneclient.onboarding.import.tally.new.one",
+            "oneclient.onboarding.import.tally.new.other",
+        ));
+    }
+    let packs_text = if picked_packs == 0 {
+        t("oneclient.onboarding.import.instances.split.no_packs").to_string()
+    } else {
+        count_text(
+            picked_packs,
+            "oneclient.onboarding.import.instances.split.packs.one",
+            "oneclient.onboarding.import.instances.split.packs.other",
+        )
+    };
+    (parts, packs_text)
 }
 
-pub(crate) fn tally_text(source: &SourcePlan, bytes: Option<u64>) -> String {
+fn client_split(
+    ctx: &ImportCtx,
+    source: &SourcePlan,
+    supported: &[&ExternalInstance],
+    packs_group: bool,
+) -> Element {
+    let packs: Vec<ImportKey> = supported
+        .iter()
+        .filter(|i| !i.hints.client_profile)
+        .map(|i| import_key(i))
+        .collect();
+    let (parts, packs_text) = client_split_parts(source, &packs);
+    let lead = if parts.is_empty() {
+        String::new()
+    } else {
+        format!("{} · ", parts.join(" · "))
+    };
+    let words = |text: String| {
+        label()
+            .text(text)
+            .font_size(text_size(13.))
+            .font_weight(FontWeight::MEDIUM)
+            .max_lines(1)
+            .color(colors::fg_secondary_readable())
+            .into_element()
+    };
+    let anchors = ctx.anchors;
+    let mut scroll = ctx.scroll;
+    rect()
+        .horizontal()
+        .width(Size::flex(1.))
+        .cross_align(Alignment::Center)
+        .maybe_child((!lead.is_empty()).then(|| words(lead)))
+        .child(if packs_group {
+            text_action(packs_text, move || {
+                // The group's heading to the top of the grid, its cards
+                // under it
+                let (top, packs) = *anchors.peek();
+                if let Some(at) = packs {
+                    scroll.scroll_to_y(-((at - top - 2.).max(0.).round() as i32));
+                }
+            })
+        } else if packs.is_empty() {
+            rect().into_element()
+        } else {
+            words(packs_text)
+        })
+        .into_element()
+}
+
+/// "5 instances · about 6.8 GB to copy"; with some going into OneClient's
+/// versions, "3 into OneClient · 2 new instances · about 6.8 GB to copy",
+/// which also says picks further down the grid are there. A client says
+/// that split above its grid, so here it only counts
+pub(crate) fn tally(ctx: &ImportCtx, source: &SourcePlan, client: bool) -> String {
+    tally_text(source, ctx.bytes_to_copy(source), client)
+}
+
+pub(crate) fn tally_text(source: &SourcePlan, bytes: Option<u64>, client: bool) -> String {
     let n = source.selected_count();
     if n == 0 {
         return t("oneclient.onboarding.import.tally.nothing").to_string();
     }
     let mains = source.selected().filter(|(_, p)| p.main.is_some()).count();
-    if mains > 0 {
+    if mains > 0 && !client {
         let own = n - mains;
         let mut parts = vec![tf("oneclient.onboarding.import.tally.into", &[&mains])];
         if own > 0 {
@@ -700,7 +826,8 @@ pub(crate) fn tally_text(source: &SourcePlan, bytes: Option<u64>) -> String {
 /// The note under the grid: the tally, and above it a just-moved version
 /// with a way back
 pub(crate) fn instances_note(ctx: &ImportCtx, source: &SourcePlan) -> Element {
-    let tally = super::frame::note_line(IconType::InfoCircle, tally(ctx, source), None);
+    let client = source.launcher.kind() == SourceKind::Client;
+    let tally = super::frame::note_line(IconType::InfoCircle, tally(ctx, source, client), None);
     let Some(toast) = ctx.toast.read().clone() else {
         return tally;
     };

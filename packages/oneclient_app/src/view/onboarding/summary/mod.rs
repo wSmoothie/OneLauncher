@@ -18,6 +18,7 @@ use crate::routes::Route;
 use crate::theme::theme_display_name;
 use crate::utils::{home_cluster, sort_clusters_for_home};
 use crate::view::onboarding::import::plan::SourcePlan;
+use crate::view::onboarding::import::sources::install_label;
 use crate::view::onboarding::{
     ImportPlan, PlannedImport, bundle_plan, left_out_by_source, matching_new_cluster_id,
     onboarding_sources, part_label, planned_imports, use_onboarding_flow,
@@ -112,7 +113,10 @@ impl Component for OnboardingSummary {
             .iter()
             .flat_map(|d| d.instances.iter().cloned())
             .collect();
-        let support_query = use_import_feature_support(&candidates);
+        // Re-renders when the bundle catalog syncs, so the check runs again
+        let _launcher = crate::hooks::use_launcher();
+        let revision = crate::launcher::state().map_or(0, |state| state.bundles.catalog_revision());
+        let support_query = use_import_feature_support(&candidates, revision);
         let planned = planned_imports(&import_plan, &import_sources, &items, &|instance| {
             feature_support(&support_query, instance)
         });
@@ -241,7 +245,12 @@ pub(super) fn import_rows(
         }
         let own: Vec<&&PlannedImport<'_>> = jobs.iter().filter(|j| j.into.is_none()).collect();
         if !own.is_empty() {
-            let with = own.iter().filter(|j| j.features.is_some()).count();
+            // Only features known to be there count as coming; the rest are
+            // said apart below, as asked for
+            let with = own
+                .iter()
+                .filter(|j| j.features.is_some() && j.features_confirmed)
+                .count();
             let count = if own.len() == 1 {
                 t("oneclient.onboarding.summary.imports.new.one").to_string()
             } else {
@@ -262,6 +271,26 @@ pub(super) fn import_rows(
                 tf("oneclient.onboarding.summary.imports.from", &[&name]),
                 value,
             ));
+            // Asked for while availability could not be checked: setup
+            // tries, and says so if they can't be added
+            let unconfirmed: Vec<&&&PlannedImport<'_>> = own
+                .iter()
+                .filter(|j| j.features.is_some() && !j.features_confirmed)
+                .collect();
+            if let Some(only) = unconfirmed.first().filter(|_| unconfirmed.len() == 1) {
+                rows.push((
+                    only.instance.name.clone(),
+                    t("oneclient.onboarding.summary.imports.features_unconfirmed").to_string(),
+                ));
+            } else if !unconfirmed.is_empty() {
+                rows.push((
+                    tf(
+                        "oneclient.onboarding.import.instances.other",
+                        &[&unconfirmed.len()],
+                    ),
+                    t("oneclient.onboarding.summary.imports.features_unconfirmed").to_string(),
+                ));
+            }
         }
         // The client's HUD is set up in game, once, from the instance that
         // hands it over
@@ -290,24 +319,12 @@ pub(super) fn import_rows(
 /// "Prism Launcher"; "Prism Launcher (PrismLauncher-2)" when two installs
 /// of the same launcher are both coming
 fn source_label(source: &SourcePlan, bringing: &[&SourcePlan]) -> String {
-    let name = source.launcher.display_name().to_string();
-    if bringing
+    let twins = bringing
         .iter()
         .filter(|s| s.launcher == source.launcher)
         .count()
-        < 2
-    {
-        return name;
-    }
-    let folder = source
-        .id
-        .split_once('|')
-        .and_then(|(_, root)| std::path::Path::new(root).file_name())
-        .map(|folder| folder.to_string_lossy().to_string());
-    match folder {
-        Some(folder) => format!("{name} ({folder})"),
-        None => name,
-    }
+        > 1;
+    install_label(source.launcher, &source.id, twins)
 }
 
 /// "Screenshots, replays": the first part as it is named, the rest in
@@ -756,6 +773,103 @@ mod tests {
                     "From Lunar Client → 1 new instance",
                     "From Prism Launcher → 1 new instance",
                     "Left behind from Prism Launcher → Screenshots",
+                ]
+            );
+        }
+    }
+
+    mod features {
+        use super::super::import_rows;
+        use crate::hooks::ClusterBundles;
+        use crate::view::onboarding::import::plan::{ImportPlan, Stage};
+        use crate::view::onboarding::planned_imports;
+        use oneclient_common::domain::GameLoader;
+        use oneclient_core::clusters::features::FeatureSupport;
+        use oneclient_core::{ExternalDetection, ExternalInstance, ExternalLauncher};
+        use std::path::PathBuf;
+
+        fn instance(id: &str, loader: GameLoader) -> ExternalInstance {
+            ExternalInstance {
+                launcher: ExternalLauncher::Prism,
+                id: id.to_string(),
+                name: id.to_string(),
+                game_dir: PathBuf::from(format!("C:/prism/{id}")),
+                mc_version: "1.21.4".to_string(),
+                loader,
+                loader_version: None,
+                icon: None,
+                notes: None,
+                groups: Vec::new(),
+                played_secs: 0,
+                settings: Default::default(),
+                linked_pack: None,
+                unsupported_loader: None,
+                skipped_parts: Vec::new(),
+                layout: Default::default(),
+                hints: oneclient_core::ImportHints {
+                    last_played: Some(1_999_000_000),
+                    ..Default::default()
+                },
+            }
+        }
+
+        /// Features asked for on every instance; `support` per loader
+        fn rows(support: &dyn Fn(&ExternalInstance) -> Option<FeatureSupport>) -> Vec<String> {
+            let p = ExternalDetection {
+                launcher: ExternalLauncher::Prism,
+                root: PathBuf::from("C:/prism"),
+                instances: vec![
+                    instance("fabric", GameLoader::Fabric),
+                    instance("quilt", GameLoader::Quilt),
+                    instance("vanilla", GameLoader::Vanilla),
+                ],
+                problem: None,
+                settings: None,
+            };
+            let items: Vec<ClusterBundles> = Vec::new();
+            let mut plan = ImportPlan::default();
+            let id = plan.open_source(&p, &items, Stage::Source, 2_000_000_000);
+            plan.choose_first(Some(id.clone()));
+            let keys: Vec<String> = plan.source(&id).unwrap().picks.keys().cloned().collect();
+            for key in &keys {
+                plan.set_selected(&id, key, true);
+                plan.set_features(&id, key, true);
+            }
+            plan.source_mut(&id).unwrap().done = true;
+            let detections = vec![p];
+            let planned = planned_imports(&plan, &detections, &items, support);
+            import_rows(&planned, &plan)
+                .into_iter()
+                .map(|(name, value)| format!("{name} → {value}"))
+                .collect()
+        }
+
+        #[test]
+        fn features_not_yet_confirmed_are_said_apart() {
+            // Fabric confirmed, the others not checked yet
+            let one_known = rows(&|i: &ExternalInstance| {
+                (i.loader == GameLoader::Fabric).then_some(FeatureSupport::Supported)
+            });
+            assert_eq!(
+                one_known,
+                vec![
+                    "From Prism Launcher → 3 new instances · 1 with OneClient features",
+                    "2 instances → OneClient features requested · availability unconfirmed",
+                ]
+            );
+            // One unconfirmed: named
+            let two_known = rows(&|i: &ExternalInstance| match i.loader {
+                GameLoader::Vanilla => Some(FeatureSupport::Unknown),
+                GameLoader::Quilt => Some(FeatureSupport::SupportedWithLoaderSwitch(
+                    GameLoader::Fabric,
+                )),
+                _ => Some(FeatureSupport::Supported),
+            });
+            assert_eq!(
+                two_known,
+                vec![
+                    "From Prism Launcher → 3 new instances · 2 with OneClient features",
+                    "vanilla → OneClient features requested · availability unconfirmed",
                 ]
             );
         }

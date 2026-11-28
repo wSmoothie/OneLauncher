@@ -45,11 +45,29 @@ pub(crate) struct Screen {
     pub(crate) stage: Stage,
     /// The source the loop is on; for `Another`, the one just finished
     pub(crate) source: Option<SourceId>,
+    /// Which time the source was opened. Every screen of one walk through
+    /// it (its instances, what comes along, "Any other launchers?") shares
+    /// the visit, and the visit remembers the screen it was opened from.
+    /// `0` on the first pages, which belong to no visit
+    pub(crate) visit: u32,
 }
 
 impl Screen {
     pub(crate) fn new(stage: Stage, source: Option<SourceId>) -> Self {
-        Self { stage, source }
+        Self {
+            stage,
+            source,
+            visit: 0,
+        }
+    }
+
+    /// Another screen of the same visit
+    pub(crate) fn then(&self, stage: Stage) -> Self {
+        Self {
+            stage,
+            source: self.source.clone(),
+            visit: self.visit,
+        }
     }
 
     /// Remounts (and so replays the entrance) per stage and source
@@ -80,18 +98,16 @@ pub(crate) struct SourcePlan {
     pub(crate) picks: HashMap<ImportKey, InstancePick>,
     /// What comes along with every picked instance of this source
     pub(crate) parts: PartSet,
-    /// Set once the player changes `parts`, so later measurements stop
-    /// adjusting the defaults
-    pub(crate) parts_touched: bool,
+    /// Set once the player decides about distant terrain, on its own tile or
+    /// with "Everything we found": only then does its size stop setting the
+    /// default. Other tiles never count
+    pub(crate) terrain_touched: bool,
     /// The client's HUD settings profiles to bring; `None` for all
     pub(crate) settings_profiles: Option<Vec<String>>,
     /// Walked to the end (or skipped with nothing picked)
     pub(crate) done: bool,
     /// The page it was picked on
     pub(crate) picked_on: Stage,
-    /// The exact screen its first crumb leads back to: where it was picked,
-    /// or the "Any other launchers?" screen it was last opened from
-    pub(crate) opened_from: Screen,
     /// What "What should come along?" found and offered, once it was left;
     /// `None` until then, when every part counts
     pub(crate) found: Option<PartSet>,
@@ -113,6 +129,21 @@ impl SourcePlan {
             .into_iter()
             .filter(|p| found.contains(*p) && !self.parts.contains(*p))
             .collect()
+    }
+
+    /// Distant terrain over a gigabyte starts left out (it fills in again),
+    /// until the player decides about it themselves
+    pub(crate) fn settle_terrain(&mut self, bytes: Option<u64>) {
+        if !self.terrain_touched && bytes.is_some_and(|b| b > LARGE_TERRAIN_BYTES) {
+            self.parts.remove(Part::FarTerrain);
+        }
+    }
+
+    /// Whether going on still waits to hear how big distant terrain is: it
+    /// was found and can come, the player has not decided about it, and it
+    /// is not measured yet
+    pub(crate) fn terrain_pending(&self, found: bool, applies: bool, measured: bool) -> bool {
+        found && applies && !self.terrain_touched && !measured
     }
 
     /// Every pick goes into one of OneClient's versions and none of what
@@ -140,6 +171,8 @@ pub struct ImportPlan {
     pub(crate) sources: Vec<SourcePlan>,
     /// The screens walked so far; the last one is showing
     pub(crate) history: Vec<Screen>,
+    /// The screen each visit was opened from, by visit
+    pub(crate) openers: Vec<(u32, Screen)>,
 }
 
 impl ImportPlan {
@@ -169,36 +202,43 @@ impl ImportPlan {
     }
 
     /// Back to exactly `screen`, when it is still behind the current one;
-    /// otherwise to the latest screen of its stage
-    pub(crate) fn back_to_screen(&mut self, screen: &Screen) {
+    /// nothing happens otherwise
+    pub(crate) fn back_to_screen(&mut self, screen: &Screen) -> bool {
         let behind = self.history.len().saturating_sub(1);
         match self.history[..behind].iter().rposition(|s| s == screen) {
-            Some(at) => self.history.truncate(at + 1),
-            None => self.back_to(screen.stage, screen.source.as_deref()),
+            Some(at) => {
+                self.history.truncate(at + 1);
+                true
+            }
+            None => false,
         }
+    }
+
+    /// Opens `source`'s screens from the current screen: a new visit, whose
+    /// first crumb leads back to exactly here whatever later visits do
+    pub(crate) fn begin_visit(&mut self, source: &str) {
+        let here = self.screen();
+        let visit = self.openers.iter().map(|(v, _)| *v).max().unwrap_or(0) + 1;
+        self.openers.push((visit, here));
+        self.go(Screen {
+            stage: Stage::Instances,
+            source: Some(source.to_string()),
+            visit,
+        });
     }
 
     /// Opens `source` again from the current screen ("Edit" on the screen
-    /// listing what is coming): its first crumb then leads back here
+    /// listing what is coming)
     pub(crate) fn reopen(&mut self, source: &str) {
-        let here = self.screen();
-        if let Some(plan) = self.source_mut(source) {
-            plan.opened_from = here;
-        }
-        self.go(Screen::new(Stage::Instances, Some(source.to_string())));
+        self.begin_visit(source);
     }
 
-    /// Back to the latest screen of `stage` (for `Instances` and `Bring`,
-    /// of `source`); nothing happens when it was never shown
-    pub(crate) fn back_to(&mut self, stage: Stage, source: Option<&str>) {
-        let matches = |screen: &Screen| {
-            screen.stage == stage
-                && (matches!(stage, Stage::Source | Stage::More | Stage::Another)
-                    || screen.source.as_deref() == source)
-        };
-        if let Some(at) = self.history.iter().rposition(matches) {
-            self.history.truncate(at + 1);
-        }
+    /// The screen a visit was opened from
+    pub(crate) fn opener(&self, visit: u32) -> Option<&Screen> {
+        self.openers
+            .iter()
+            .find(|(v, _)| *v == visit)
+            .map(|(_, screen)| screen)
     }
 
     pub(crate) fn source(&self, id: &str) -> Option<&SourcePlan> {
@@ -235,15 +275,10 @@ impl ImportPlan {
         now: i64,
     ) -> SourceId {
         let id = source_id(detection);
-        let here = self.screen();
-        match self.source_mut(&id) {
-            Some(plan) => plan.opened_from = here,
-            None => {
-                let claimed: HashSet<i64> = self.claims(None).into_keys().collect();
-                let mut plan = default_source_plan(detection, items, &claimed, picked_on, now);
-                plan.opened_from = here;
-                self.sources.push(plan);
-            }
+        if self.source(&id).is_none() {
+            let claimed: HashSet<i64> = self.claims(None).into_keys().collect();
+            let plan = default_source_plan(detection, items, &claimed, picked_on, now);
+            self.sources.push(plan);
         }
         id
     }
@@ -476,11 +511,10 @@ pub(crate) fn default_source_plan(
         launcher: detection.launcher,
         picks,
         parts: PartSet::all(),
-        parts_touched: false,
+        terrain_touched: false,
         settings_profiles: None,
         done: false,
         picked_on,
-        opened_from: Screen::new(picked_on, None),
         found: None,
     }
 }
@@ -497,6 +531,15 @@ pub(crate) fn features_possible(support: Option<&FeatureSupport>) -> bool {
     )
 }
 
+/// Whether the features are known to be there for this support, rather
+/// than only not ruled out
+pub(crate) fn features_confirmed(support: Option<&FeatureSupport>) -> bool {
+    matches!(
+        support,
+        Some(FeatureSupport::Supported | FeatureSupport::SupportedWithLoaderSwitch(_))
+    )
+}
+
 /// One import the summary hands to the background importer
 #[derive(Debug, Clone)]
 pub(crate) struct PlannedImport<'a> {
@@ -506,6 +549,9 @@ pub(crate) struct PlannedImport<'a> {
     pub(crate) into: Option<&'a ClusterBundles>,
     pub(crate) parts: PartSet,
     pub(crate) features: Option<BundleSelection>,
+    /// The features were asked for and are known to be available; when
+    /// asked for but not confirmed, only setup will tell
+    pub(crate) features_confirmed: bool,
     pub(crate) settings_profiles: Option<Vec<String>>,
 }
 
@@ -541,15 +587,15 @@ pub(crate) fn planned_imports<'a>(
             if into.is_some() && !parts.iter().any(|p| found.contains(p)) {
                 continue;
             }
-            let features =
-                (into.is_none() && pick.features && features_possible(support(instance).as_ref()))
-                    .then_some(BundleSelection::Defaults);
+            let support = support(instance);
+            let requested = into.is_none() && pick.features && features_possible(support.as_ref());
             planned.push(PlannedImport {
                 source: source.id.clone(),
                 instance,
                 into,
                 parts,
-                features,
+                features: requested.then_some(BundleSelection::Defaults),
+                features_confirmed: requested && features_confirmed(support.as_ref()),
                 settings_profiles: source.settings_profiles.clone(),
             });
         }
@@ -865,11 +911,20 @@ mod tests {
         assert!(plan.back());
         assert_eq!(plan.screen().stage, Stage::Another);
 
-        // A crumb goes straight back to its page
-        plan.back_to(Stage::Instances, lunar.as_deref());
+        // A crumb goes straight back to its exact screen; one no longer
+        // behind does nothing
+        assert!(plan.back_to_screen(&Screen::new(Stage::Instances, lunar.clone())));
         assert_eq!(plan.screen(), Screen::new(Stage::Instances, lunar));
-        plan.back_to(Stage::Source, None);
+        assert!(!plan.back_to_screen(&Screen::new(Stage::Bring, prism)));
+        assert!(plan.back_to_screen(&Screen::new(Stage::Source, None)));
         assert_eq!(plan.history.len(), 1);
+    }
+
+    /// Walks a visit already begun to its "Any other launchers?" screen
+    fn walk_to_another(plan: &mut ImportPlan) {
+        let here = plan.screen();
+        plan.go(here.then(Stage::Bring));
+        plan.go(here.then(Stage::Another));
     }
 
     #[test]
@@ -879,38 +934,101 @@ mod tests {
         let p = prism();
         let lid = plan.open_source(&l, &items(), Stage::Source, NOW);
         plan.choose_first(Some(lid.clone()));
-        plan.go(Screen::new(Stage::Instances, Some(lid.clone())));
-        plan.go(Screen::new(Stage::Bring, Some(lid.clone())));
-        plan.go(Screen::new(Stage::Another, Some(lid.clone())));
+        plan.begin_visit(&lid);
+        walk_to_another(&mut plan);
+        let from = plan.screen();
         // Prism, added from Lunar's "Any other launchers?"
         let pid = plan.open_source(&p, &items(), Stage::Another, NOW);
-        let from = Screen::new(Stage::Another, Some(lid.clone()));
-        assert_eq!(plan.source(&pid).unwrap().opened_from, from);
-        plan.go(Screen::new(Stage::Instances, Some(pid.clone())));
-        plan.go(Screen::new(Stage::Bring, Some(pid.clone())));
-        plan.go(Screen::new(Stage::Another, Some(pid.clone())));
+        plan.begin_visit(&pid);
+        let prism_visit = plan.screen().visit;
+        assert_eq!(plan.opener(prism_visit), Some(&from));
+        walk_to_another(&mut plan);
+        assert_eq!(
+            plan.screen().visit,
+            prism_visit,
+            "one visit, all three screens"
+        );
 
         // On Prism's own "Any other launchers?", its crumb is not a no-op
-        plan.back_to_screen(&from);
+        assert!(plan.back_to_screen(&from));
         assert_eq!(plan.screen(), from);
 
-        // Edit Lunar from there: its crumb leads back to that screen, not
-        // to the first page
-        plan.go(Screen::new(Stage::Instances, Some(pid.clone())));
-        plan.go(Screen::new(Stage::Another, Some(pid.clone())));
+        // Edit Lunar from Prism's last screen: that visit's crumb leads back
+        // to it, not to the first page
+        plan.begin_visit(&pid);
+        walk_to_another(&mut plan);
         let edit_from = plan.screen();
         plan.reopen(&lid);
-        assert_eq!(
-            plan.screen(),
-            Screen::new(Stage::Instances, Some(lid.clone()))
-        );
-        assert_eq!(plan.source(&lid).unwrap().opened_from, edit_from);
-        plan.back_to_screen(&edit_from);
+        let edit = plan.screen();
+        assert_eq!(edit.stage, Stage::Instances);
+        assert_eq!(edit.source.as_deref(), Some(lid.as_str()));
+        assert_eq!(plan.opener(edit.visit), Some(&edit_from));
+        assert!(plan.back_to_screen(&edit_from));
         assert_eq!(plan.screen(), edit_from);
         // Back still undoes one screen at a time
         plan.reopen(&lid);
         assert!(plan.back());
         assert_eq!(plan.screen(), edit_from);
+    }
+
+    #[test]
+    fn an_edit_then_back_leaves_the_first_visits_crumb_where_it_was() {
+        let mut plan = ImportPlan::default();
+        let l = lunar();
+        let a = plan.open_source(&l, &items(), Stage::Source, NOW);
+        plan.choose_first(Some(a.clone()));
+        // Bring A from Source, reach Another
+        plan.begin_visit(&a);
+        let first = plan.screen().visit;
+        walk_to_another(&mut plan);
+        // Edit A from there, then Back twice
+        plan.reopen(&a);
+        assert_ne!(plan.screen().visit, first, "an edit is a visit of its own");
+        assert!(plan.back());
+        assert!(plan.back());
+        let bring = plan.screen();
+        assert_eq!(bring.stage, Stage::Bring);
+        assert_eq!(bring.visit, first);
+        // That Bring's source crumb still goes to the first page, which is
+        // still behind it
+        let opener = plan.opener(bring.visit).cloned().unwrap();
+        assert_eq!(opener, Screen::new(Stage::Source, None));
+        assert!(plan.back_to_screen(&opener));
+        assert_eq!(plan.screen(), opener);
+    }
+
+    #[test]
+    fn an_unrelated_tile_never_stops_the_terrain_default() {
+        let l = lunar();
+        let mut plan = ImportPlan::default();
+        let id = plan.open_source(&l, &items(), Stage::Source, NOW);
+        let source = plan.source_mut(&id).unwrap();
+        // Screenshots switched off while terrain is still being measured
+        source.parts.remove(Part::Screenshots);
+        assert!(
+            source.terrain_pending(true, true, false),
+            "Next keeps waiting for the terrain size"
+        );
+        source.settle_terrain(Some(3 * LARGE_TERRAIN_BYTES));
+        assert!(
+            !source.parts.contains(Part::FarTerrain),
+            "large terrain starts off"
+        );
+        assert!(!source.parts.contains(Part::Screenshots));
+        assert!(!source.terrain_pending(true, true, true));
+
+        // Small terrain stays on
+        let mut small = default_source_plan(&l, &items(), &HashSet::new(), Stage::Source, NOW);
+        small.settle_terrain(Some(LARGE_TERRAIN_BYTES / 2));
+        assert!(small.parts.contains(Part::FarTerrain));
+
+        // Decided on its own tile (or the master switch): the size no
+        // longer changes it, and Next no longer waits
+        let mut kept = default_source_plan(&l, &items(), &HashSet::new(), Stage::Source, NOW);
+        kept.terrain_touched = true;
+        assert!(!kept.terrain_pending(true, true, false));
+        kept.settle_terrain(Some(3 * LARGE_TERRAIN_BYTES));
+        assert!(kept.parts.contains(Part::FarTerrain));
     }
 
     #[test]
@@ -969,6 +1087,29 @@ mod tests {
         assert!(job("lunar-189").parts.contains(Part::MapData));
         assert!(job("badlion-189").into.is_none());
         assert_eq!(job("badlion-189").features, Some(BundleSelection::Defaults));
+        assert!(
+            !job("badlion-189").features_confirmed,
+            "asked for before support was known: not promised"
+        );
+        let switch = |i: &ExternalInstance| {
+            (i.loader == GameLoader::Vanilla).then_some(FeatureSupport::SupportedWithLoaderSwitch(
+                GameLoader::Fabric,
+            ))
+        };
+        let confirmed = planned_imports(&plan, &detections, &items, &switch);
+        let badlion = confirmed
+            .iter()
+            .find(|j| j.instance.id == "badlion-189")
+            .unwrap();
+        assert!(badlion.features.is_some() && badlion.features_confirmed);
+        let unknown = planned_imports(&plan, &detections, &items, &|_| {
+            Some(FeatureSupport::Unknown)
+        });
+        let badlion = unknown
+            .iter()
+            .find(|j| j.instance.id == "badlion-189")
+            .unwrap();
+        assert!(badlion.features.is_some() && !badlion.features_confirmed);
         assert!(job("badlion-189").parts.contains(Part::Mods));
         assert!(
             job("hoplite").features.is_none(),
