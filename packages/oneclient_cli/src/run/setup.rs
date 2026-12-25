@@ -315,14 +315,11 @@ async fn detections(from: Option<PathBuf>) -> anyhow::Result<Vec<ExternalDetecti
             .await?
             .with_context(|| {
                 format!(
-                    "no Prism, MultiMC or Modrinth App install in {}",
+                    "no launcher OneClient can import from in {}",
                     root.display()
                 )
             })?;
-        if !found
-            .iter()
-            .any(|detection| oneclient_core::same_external_folder(&detection.root, &extra.root))
-        {
+        if !found.iter().any(|detection| detection.covers(&extra)) {
             found.push(extra);
         }
     }
@@ -497,7 +494,8 @@ async fn import_external(
             continue;
         }
 
-        let check = oneclient_core::find_unpublished_mods(state, &instance).await;
+        let check =
+            oneclient_core::find_unpublished_mods(state, &instance, &Default::default()).await;
         let mut unpublished = Vec::new();
         if !check.mods.is_empty() {
             out.error(warn(format!(
@@ -551,7 +549,7 @@ async fn import_external(
         let mut replacements: Vec<(ProviderId, String, String)> = Vec::new();
         let flagged = screened
             .iter()
-            .find(|screened| screened.game_dir == instance.game_dir)
+            .find(|screened| screened.key == instance.key())
             .map(|screened| screened.flagged.as_slice())
             .unwrap_or_default();
         for item in flagged {

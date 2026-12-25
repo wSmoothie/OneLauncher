@@ -60,7 +60,7 @@
   "oneclient.actions.external_import.summary.title.one": "Instance imported",
   "oneclient.actions.external_import.summary.title.other": "%s instances imported",
   "oneclient.actions.external_import.summary.unavailable": "Could not find a version of %s to install instead.",
-  "oneclient.actions.external_import.summary.unreadable": "Could not copy %s; it may be open in another program.",
+  "oneclient.actions.external_import.summary.unreadable": "%s is missing files that could not be copied: %s. They may be open in another program, or the drive may be full.",
   "oneclient.actions.external_import.the_file": "the file",
   "oneclient.actions.external_import.unpacking": "Unpacking the instance",
   "oneclient.actions.external_import.unsupported.body": "This .zip isn't a OneClient, Prism Launcher, MultiMC or CurseForge export.",

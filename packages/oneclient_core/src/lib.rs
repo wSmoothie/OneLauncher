@@ -54,12 +54,14 @@ pub use game::{
 pub use images::ImageCacheStore;
 pub use migration::launchers::{
     ExternalDetection, ExternalImportReport, ExternalInstance, ExternalLauncher, FlaggedImportMod,
-    ImportAlternative, ImportChoices, InstanceArchive, ScreenedInstance, UnpublishedCheck,
-    UnpublishedFile, alternative_version_id, detect_all as detect_external_launchers,
-    detect_folder as detect_external_folder, discard_instance_archive, find_unpublished_mods,
-    import_instance as import_external_instance, instance_mods_stamp, is_instance_archive,
-    open_instance_archive, same_folder as same_external_folder,
-    screen_instances as screen_external_instances, screen_modpack_file, sweep_instance_archives,
+    GameLayout, ImportAlternative, ImportBadModCheck, ImportChoices, ImportHints,
+    InstanceArchive, InstanceKey, LinkedPack, Part, PartSet, ScreenedInstance, SourceKind,
+    UnpublishedCheck, UnpublishedFile, alternative_version_id, check_import_bad_mods,
+    detect_all as detect_external_launchers, detect_folder as detect_external_folder,
+    discard_instance_archive, find_unpublished_mods, import_instance as import_external_instance,
+    instance_mods_stamp, is_instance_archive, open_instance_archive,
+    screen_instances as screen_external_instances,
+    screen_modpack_file, sweep_instance_archives,
 };
 pub use migration::{
     ImportTarget, MigrationDetection, MigrationSource, SourceInstance, detect as detect_migration,

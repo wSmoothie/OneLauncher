@@ -22,9 +22,11 @@ use crate::clusters::modpack::{
     ModpackSource, PreparedModpack, create_modpack_instance, install_modpack_instance,
     instance_name, kind_for, prepare_modpack, unique_name,
 };
+use crate::game::SyncBlock;
 use crate::state::LauncherState;
 
-use super::{ExternalInstance, ExternalSettings, LinkedPack};
+use super::parts::{CopyPlan, WORLD_TERRAIN, is_world_terrain};
+use super::{ExternalInstance, ExternalSettings, LinkedPack, Part, PartSet};
 
 /// Content the package store manages; copied through the store rather than
 /// as plain files so it shows up (and updates) like anything else installed
@@ -54,8 +56,54 @@ const COPY_EXCLUDE_TOP: &[&str] = &[
     "downloads",
 ];
 
-/// Launcher bookkeeping inside the mods folder, meaningless to OneClient
-const MODS_SKIP: &[&str] = &[".index", ".connector"];
+/// Launcher bookkeeping inside the mods folder, meaningless to OneClient.
+/// No loader reads jars from `mods/dependencies`; Lunar unpacks the
+/// libraries of the player's mods there
+const MODS_SKIP: &[&str] = &[".index", ".connector", "dependencies"];
+
+/// Belongs to the launcher a folder came from, never to the game: sign-ins
+/// above all, plus the caches and runtimes clients leave in `.minecraft`
+const LAUNCHER_PRIVATE: &[&str] = &[
+    "launcher_*",
+    "accounts.json",
+    "accounts.local.json",
+    "accounts.dat",
+    "accounts.bin",
+    "account.txt",
+    "cmp.json",
+    "login_cache.dat",
+    ".auth_cache.json",
+    "TlauncherProfiles.json",
+    "tlauncher_profiles.json",
+    "launcher-tokens.json",
+    "tokens.json",
+    "user-accounts.json",
+    "authlib-injector-servers.json",
+    "hmcl.json",
+    "backend-account-links.local.json",
+    "cheatbreaker_accounts.json",
+    "client-id.json",
+    "clientId_v2.txt",
+    "webcache",
+    "webcache2",
+    "GPUCache",
+    "jre",
+    "runtime",
+    "jfr",
+    ".mojang",
+    "*.log",
+    "*.jfr",
+];
+
+/// Shared folders hold every profile's content and other launchers' files;
+/// only what the game itself keeps there comes along
+pub(super) const SHARED_EXCLUDE: &[&str] = &[
+    "shaders",
+    "feather",
+    "feather-mods",
+    "feather-versions",
+    "skin",
+];
 
 /// Held open by a running game on Windows and recreated on every world load
 const COPY_SKIP_FILES: &[&str] = &["session.lock"];
@@ -124,10 +172,43 @@ fn java_plan(
     }
 }
 
+impl ScannedContent {
+    fn keep_parts(&mut self, parts: PartSet) {
+        self.files.retain(|file| parts.wants(file.content_type));
+        self.loose.retain(|(_, relative)| {
+            if let Some(part) = Part::owning(&relative.to_string_lossy().replace('\\', "/")) {
+                return parts.contains(part);
+            }
+            let first = relative
+                .components()
+                .next()
+                .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            [
+                ContentType::Mod,
+                ContentType::ResourcePack,
+                ContentType::Shader,
+                ContentType::DataPack,
+            ]
+            .into_iter()
+            .find(|ty| ty.folder_name() == first)
+            .is_none_or(|ty| parts.wants(ty))
+        });
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ImportChoices {
     pub skip: HashSet<String>,
     pub move_files: bool,
+    /// Pour the profile's game (worlds, options, servers, packs) into this
+    /// existing cluster instead of creating one. Its mods and its own mod
+    /// configs stay behind: the cluster brings its own
+    pub into_cluster: Option<i64>,
+    pub parts: PartSet,
+    /// Things in [`Part::Other`] that stay behind, named as the survey names
+    /// them
+    pub leave_out: Vec<String>,
     /// "Improve with OneClient": the instance stays on Automatic Java, which
     /// ranks OneClient's default vendor first, instead of being pinned to the
     /// runtime the other launcher used
@@ -151,14 +232,17 @@ pub(super) struct LocalContent {
 #[derive(Debug, Default)]
 pub(super) struct ScannedContent {
     pub(super) files: Vec<LocalContent>,
-    /// Folder packs, shader option files and the like, copied verbatim
-    /// to the same relative path
-    loose: Vec<PathBuf>,
+    /// Folder packs, shader option files and the like, copied verbatim:
+    /// `(source, path relative to the game directory)`
+    loose: Vec<(PathBuf, PathBuf)>,
     /// Content that could not be read, relative to the game dir
     unreadable: Vec<String>,
     /// Every content file the scan could hash, including ones the user chose
     /// to leave out or that could not be staged: what the source really holds
     present: HashSet<String>,
+    /// Disabled files that could not be staged: they stay behind, but a
+    /// linked pack's own copy is still switched off
+    unstaged: Vec<LocalContent>,
 }
 
 impl ScannedContent {
@@ -175,13 +259,20 @@ impl ScannedContent {
                     .is_some_and(|name| strip_disabled(name).eq_ignore_ascii_case(file_name))
         })
     }
+
+    /// Whether a pack file the player has to download by hand is one they
+    /// still had and did not leave out
+    fn still_wants(&self, file: &BlockedFile, skip: &HashSet<String>, not_installed: bool) -> bool {
+        let hash = polyio::normalize_hash(&file.sha1);
+        !skip.contains(&hash)
+            && (not_installed
+                || hash.is_empty()
+                || self.present.is_empty()
+                || self.present.contains(&hash)
+                || self.might_hold(file.content_type, &file.file_name))
+    }
 }
 
-/// Creates a new isolated cluster from a third-party instance
-///
-/// Nothing in the source folder is modified, so the other launcher keeps
-/// working. A failure after the cluster exists removes it again rather than
-/// leaving a half-imported instance behind
 struct ImportStatus<'a> {
     session: Option<&'a GroupedProgressSession>,
     current: Option<GroupedProgressChild>,
@@ -211,6 +302,43 @@ impl<'a> ImportStatus<'a> {
     }
 }
 
+/// Whether the folders this import reads are no longer there, as on a drive
+/// that was unplugged. An instance that was never played may lack its game
+/// folder, but not the folder around it
+fn source_gone(instance: &ExternalInstance, choices: &ImportChoices) -> bool {
+    let parts = choices
+        .parts
+        .for_destination(choices.into_cluster.is_some());
+    // A folder of mods of its own can be on another drive altogether, set in
+    // the launcher or as a link
+    let mut content = [
+        ContentType::Mod,
+        ContentType::ResourcePack,
+        ContentType::Shader,
+    ]
+    .into_iter()
+    .filter(|kind| parts.wants(*kind))
+    .map(|kind| instance.content_dir(kind));
+    if content.any(|dir| super::drive_gone(&dir) || super::broken_link(&dir)) {
+        return true;
+    }
+    if instance.hints.not_installed {
+        return false;
+    }
+    let unplugged = |dir: &Path| {
+        super::drive_gone(dir)
+            || super::broken_link(dir)
+            || (!dir.exists() && !dir.parent().is_some_and(Path::exists))
+    };
+    let game = instance.game_dir.as_path();
+    match instance.layout.shared_dir.as_deref() {
+        Some(shared) => {
+            (parts.iter().any(Part::needs_shared) && unplugged(shared)) || unplugged(game)
+        }
+        None => unplugged(game) || (instance.hints.last_played.is_some() && !game.exists()),
+    }
+}
+
 #[tracing::instrument(skip(state, instance, progress), fields(name = %instance.name, launcher = instance.launcher.id()))]
 pub async fn import_instance(
     state: &Arc<LauncherState>,
@@ -227,12 +355,26 @@ pub async fn import_instance(
         }
         .into());
     }
+    if source_gone(instance, choices) {
+        return Err(oneclient_content::ContentError::InvalidData {
+            reason: format!(
+                "{}'s folder can't be found. If it's on another drive, connect it and try again.",
+                instance.name
+            ),
+        }
+        .into());
+    }
 
+    if let Some(cluster_id) = choices.into_cluster {
+        return merge_into(state, instance, cluster_id, choices, progress).await;
+    }
     let content = state.services.content();
     let mut status = ImportStatus::new(progress);
     status.stage(format!("Reading {}", instance.name));
     let staging = polyio::tempdir().await?;
-    let mut scanned = scan_content(&instance.game_dir).await;
+
+    let mut scanned = scan_instance(instance, choices.parts).await;
+    scanned.keep_parts(choices.parts);
     let found = scanned.files.len();
     scanned
         .files
@@ -249,13 +391,31 @@ pub async fn import_instance(
         .collect();
     let name = unique_name(&instance_name(&instance.name), &taken);
 
-    let prepared = match &instance.linked_pack {
+    // A modpack without its mods is no modpack; the files come as they are
+    let linked = instance.linked_pack.as_ref().filter(|_| {
+        // A linked pack would reinstall unchecked content from its manifest.
+        // One that was never downloaded has nothing else to bring
+        instance.hints.not_installed
+            || [Part::Mods, Part::ResourcePacks, Part::Shaders]
+                .into_iter()
+                .all(|part| choices.parts.contains(part))
+    });
+    let prepared = match linked {
         Some(pack) => {
             status.stage("Fetching the modpack");
             prepare_linked_pack(state, instance, pack, &name).await
         }
         None => None,
     };
+    if prepared.is_none() && instance.hints.not_installed {
+        return Err(oneclient_content::ContentError::InvalidData {
+            reason: format!(
+                "{} was never downloaded, and its modpack couldn't be fetched now. Check your connection and try again.",
+                instance.name
+            ),
+        }
+        .into());
+    }
 
     // Warm the store first so the modpack install below finds these files
     // by hash instead of downloading them again
@@ -404,8 +564,14 @@ async fn populate(
         report.blocked = installed.report.blocked;
         report.content_failed.extend(installed.report.failed);
         apply_linked_metadata(state, instance, cluster).await;
-        drop_pack_files_removed_locally(cluster.id, scanned, &content).await?;
+        // What a pack that was never downloaded lacks, nobody removed
+        if !instance.hints.not_installed {
+            drop_pack_files_removed_locally(cluster.id, scanned, &content).await?;
+        }
         drop_skipped_pack_files(cluster.id, &choices.skip, &content).await?;
+        report
+            .blocked
+            .retain(|file| scanned.still_wants(file, &choices.skip, instance.hints.not_installed));
     }
 
     report
@@ -415,42 +581,44 @@ async fn populate(
     let game_dir = cluster.game_dir()?;
     polyio::create_dir_all(&game_dir).await?;
     status.stage("Copying worlds and settings");
-    if instance.game_dir.is_dir() {
-        let source = instance.game_dir.as_path();
-        if choices.move_files {
-            move_tree(source, &game_dir, &mut report.files_skipped).await;
-        } else {
-            copy_tree(
-                source,
-                &game_dir,
-                source,
-                COPY_EXCLUDE_TOP,
-                &mut report.files_skipped,
-            )
-            .await;
-        }
-        for relative in &scanned.loose {
-            copy_tree(
-                &source.join(relative),
-                &game_dir.join(relative),
-                source,
-                &[],
-                &mut report.files_skipped,
-            )
-            .await;
-        }
-        report.mods_left_out = drop_skipped_nested_mods(source, &game_dir, &choices.skip).await;
+    let plan = CopyPlan {
+        leave_out: choices.leave_out.clone(),
+        ..choices.parts.for_destination(false).copy_plan()
+    };
+    copy_game(
+        instance,
+        &game_dir,
+        &plan,
+        choices.move_files,
+        &mut report.files_skipped,
+    )
+    .await;
+    if !choices.move_files && source_gone(instance, choices) {
+        report
+            .files_skipped
+            .push(instance.game_dir.display().to_string());
     }
+    copy_loose(
+        scanned,
+        &game_dir,
+        &instance.game_dir,
+        &choices.skip,
+        &mut report,
+    )
+    .await;
 
     status.stage(match scanned.files.len() {
         0 => "Importing mods and packs".to_string(),
         1 => "Importing 1 mod or pack".to_string(),
         n => format!("Importing {n} mods and packs"),
     });
-    import_content(cluster, scanned, &mut report, &content).await?;
+    import_content(cluster, scanned, &mut report, &content, false).await?;
 
     status.stage("Setting up Java");
     let mut settings = instance.settings.clone();
+    if choices.parts.is_empty() {
+        settings.drop_commands();
+    }
     let java_path = settle_java(
         state,
         cluster.id,
@@ -558,36 +726,6 @@ async fn drop_pack_files_removed_locally(
     Ok(())
 }
 
-async fn drop_skipped_nested_mods(source: &Path, game_dir: &Path, skip: &HashSet<String>) -> usize {
-    if skip.is_empty() {
-        return 0;
-    }
-    let mods = source.join(ContentType::Mod.folder_name());
-    let mut dropped = 0;
-    for file in list_mod_files(source).await {
-        let Ok(relative) = file.path.strip_prefix(&mods) else {
-            continue;
-        };
-        if relative.components().count() < 2 {
-            continue;
-        }
-        let Ok(hash) = polyio::sha1_file(&file.path).await else {
-            continue;
-        };
-        if !skip.contains(&polyio::normalize_hash(&hash)) {
-            continue;
-        }
-        let copied = game_dir.join(ContentType::Mod.folder_name()).join(relative);
-        match polyio::remove_file(&copied).await {
-            Ok(()) => dropped += 1,
-            Err(err) => {
-                tracing::warn!(path = %copied.display(), error = %err, "could not leave out a mod in a version folder");
-            }
-        }
-    }
-    dropped
-}
-
 async fn drop_skipped_pack_files(
     cluster_id: i64,
     skip: &HashSet<String>,
@@ -631,11 +769,12 @@ async fn import_content(
     scanned: &ScannedContent,
     report: &mut ExternalImportReport,
     content: &ContentCtx,
+    merging: bool,
 ) -> LauncherResult<()> {
-    let linked: HashSet<String> = PackageStore::list_linked_artifacts(cluster.id, content)
-        .await?
-        .into_iter()
-        .map(|artifact| artifact.hash)
+    let before = PackageStore::list_linked_artifacts(cluster.id, content).await?;
+    let linked: HashSet<String> = before
+        .iter()
+        .map(|artifact| artifact.hash.clone())
         .collect();
 
     // Disabled files arrive staged under their real name (see
@@ -648,6 +787,19 @@ async fn import_content(
             continue;
         }
         if linked.contains(&file.hash) {
+            // The options that come along may have a pack picked, and an
+            // optional mod of a linked modpack arrives switched off
+            let off = before
+                .iter()
+                .any(|have| have.hash == file.hash && !have.enabled);
+            if (merging || file.content_type == ContentType::Mod)
+                && file.enabled
+                && off
+                && let Err(err) =
+                    set_artifact_enabled_to(cluster.id, &file.hash, true, content).await
+            {
+                tracing::debug!(file = %file.path.display(), error = %err, "could not switch on the pack already there");
+            }
             continue;
         }
         if let Some(first) = seen.insert(file.hash.clone(), file.content_type) {
@@ -677,6 +829,35 @@ async fn import_content(
             }));
     }
 
+    // Two packs of one name would take turns in the game folder: the one that
+    // just came in is used, the other stays in the list, switched off
+    let in_use: HashSet<&str> = before
+        .iter()
+        .filter(|old| old.enabled)
+        .map(|old| old.hash.as_str())
+        .collect();
+    for old in before.iter().filter(|old| merging && old.enabled) {
+        let replaced = scanned.files.iter().any(|file| {
+            file.enabled
+                && file.content_type == old.content_type
+                && file.hash != old.hash
+                && !in_use.contains(file.hash.as_str())
+                && file.import_path.file_name().is_some_and(|name| {
+                    name.to_string_lossy()
+                        .eq_ignore_ascii_case(&old.cluster_file_name)
+                        && !report
+                            .content_failed
+                            .iter()
+                            .any(|failed| *failed == name.to_string_lossy())
+                })
+        });
+        if replaced
+            && let Err(err) = set_artifact_enabled_to(cluster.id, &old.hash, false, content).await
+        {
+            tracing::debug!(file = %old.cluster_file_name, error = %err, "could not switch off the pack it replaces");
+        }
+    }
+
     let enabled: HashSet<&str> = scanned
         .files
         .iter()
@@ -686,9 +867,13 @@ async fn import_content(
     for file in scanned
         .files
         .iter()
+        .chain(&scanned.unstaged)
         .filter(|f| !f.enabled && !enabled.contains(f.hash.as_str()))
     {
         if file.content_type == ContentType::Mod && cluster.lacks_mod_loader() {
+            continue;
+        }
+        if merging && linked.contains(&file.hash) {
             continue;
         }
         // The UI's own path: for a pack file it also records the choice so
@@ -834,17 +1019,37 @@ fn is_archive(content_type: ContentType, name: &str) -> bool {
     }
 }
 
-/// Never fails: a file that cannot be read is listed in `unreadable` so one
-/// bad jar does not stop the rest of the instance from coming over
+#[cfg(test)]
 async fn scan_content(game_dir: &Path) -> ScannedContent {
     scan_folders(game_dir, CONTENT_FOLDERS).await
 }
 
+/// Never fails: a file that cannot be read is listed in `unreadable` so one
+/// bad jar does not stop the rest of the instance from coming over
+async fn scan_instance(instance: &ExternalInstance, parts: PartSet) -> ScannedContent {
+    // Hashing packs that stay behind could take minutes
+    let dirs: Vec<(ContentType, PathBuf)> = CONTENT_FOLDERS
+        .iter()
+        .filter(|ty| **ty == ContentType::DataPack || parts.wants(**ty))
+        .map(|ty| (*ty, instance.content_dir(*ty)))
+        .collect();
+    scan_dirs(&dirs).await
+}
+
+#[cfg(test)]
 pub(super) async fn scan_folders(game_dir: &Path, folders: &[ContentType]) -> ScannedContent {
+    let dirs: Vec<(ContentType, PathBuf)> = folders
+        .iter()
+        .map(|ty| (*ty, game_dir.join(ty.folder_name())))
+        .collect();
+    scan_dirs(&dirs).await
+}
+
+async fn scan_dirs(dirs: &[(ContentType, PathBuf)]) -> ScannedContent {
     let mut scanned = ScannedContent::default();
 
-    for content_type in folders.iter().copied() {
-        let folder = game_dir.join(content_type.folder_name());
+    for (content_type, folder) in dirs {
+        let content_type = *content_type;
         if !folder.is_dir() {
             continue;
         }
@@ -914,7 +1119,7 @@ pub(super) async fn scan_folders(game_dir: &Path, folders: &[ContentType]) -> Sc
             } else if metadata.is_file() || metadata.is_dir() {
                 scanned
                     .loose
-                    .push(PathBuf::from(content_type.folder_name()).join(&name));
+                    .push((path, PathBuf::from(content_type.folder_name()).join(&name)));
             }
         }
     }
@@ -939,17 +1144,56 @@ pub(super) struct ModFile {
     modified: Option<SystemTime>,
 }
 
+#[cfg(test)]
 pub(super) async fn list_mod_files(game_dir: &Path) -> Vec<ModFile> {
-    let root = game_dir.join(ContentType::Mod.folder_name());
+    list_mods_in(&game_dir.join(ContentType::Mod.folder_name())).await
+}
+
+pub(super) async fn list_mods_in(root: &Path) -> Vec<ModFile> {
+    list_mods_checked(root).await.0
+}
+
+impl ModFile {
+    pub(super) fn active_for(&self, instance: &ExternalInstance) -> bool {
+        use oneclient_common::domain::GameLoader;
+        if matches!(instance.loader, GameLoader::Fabric | GameLoader::Ornithe)
+            && (self.name.starts_with('.') || !self.name.ends_with(".jar"))
+        {
+            return false;
+        }
+        self.enabled
+            && match self.name.split_once('/') {
+                None => true,
+                Some((dir, name)) => {
+                    instance.loader == GameLoader::Forge
+                        && dir == instance.mc_version
+                        && !name.contains('/')
+                }
+            }
+    }
+}
+
+pub(super) async fn list_mods_checked(root: &Path) -> (Vec<ModFile>, bool) {
+    let mut complete = true;
+    let root = root.to_path_buf();
     let mut pending = vec![(root.clone(), 0usize)];
     let mut files = Vec::new();
 
     while let Some((dir, depth)) = pending.pop() {
         let Ok(mut entries) = polyio::read_dir(&dir).await else {
+            complete &= matches!(dir.try_exists(), Ok(false));
             tracing::debug!(folder = %dir.display(), "could not list a mods folder");
             continue;
         };
-        while let Ok(Some(entry)) = entries.next_entry().await {
+        loop {
+            let entry = match entries.next_entry().await {
+                Ok(Some(entry)) => entry,
+                Ok(None) => break,
+                Err(_) => {
+                    complete = false;
+                    break;
+                }
+            };
             let name = entry.file_name().to_string_lossy().into_owned();
             if MODS_SKIP
                 .iter()
@@ -959,6 +1203,7 @@ pub(super) async fn list_mod_files(game_dir: &Path) -> Vec<ModFile> {
             }
             let path = entry.path();
             let Ok(metadata) = tokio::fs::metadata(&path).await else {
+                complete = false;
                 continue;
             };
             if metadata.is_dir() {
@@ -989,9 +1234,10 @@ pub(super) async fn list_mod_files(game_dir: &Path) -> Vec<ModFile> {
             });
         }
     }
-    files
+    (files, complete)
 }
 
+#[cfg(test)]
 pub(super) async fn scan_mod_jars(game_dir: &Path) -> Vec<ModJar> {
     hash_mod_files(list_mod_files(game_dir).await).await
 }
@@ -1010,6 +1256,11 @@ pub(super) fn mod_files_stamp(files: &[ModFile]) -> u64 {
 }
 
 pub(super) async fn hash_mod_files(files: Vec<ModFile>) -> Vec<ModJar> {
+    hash_mod_files_checked(files).await.0
+}
+
+pub(super) async fn hash_mod_files_checked(files: Vec<ModFile>) -> (Vec<ModJar>, bool) {
+    let mut complete = true;
     let mut seen = HashSet::new();
     let mut jars = Vec::new();
     for file in files {
@@ -1028,16 +1279,14 @@ pub(super) async fn hash_mod_files(files: Vec<ModFile>) -> Vec<ModJar> {
                 });
             }
             Err(err) => {
+                complete = false;
                 tracing::debug!(path = %file.path.display(), error = %err, "could not hash a mod");
             }
         }
     }
-    jars
+    (jars, complete)
 }
 
-/// Gives every disabled file a copy under its real name for the store; one
-/// that cannot be copied is moved to `unreadable` rather than imported under
-/// the wrong name
 async fn hash_file(
     path: &Path,
     fingerprint: bool,
@@ -1059,6 +1308,9 @@ async fn hash_file(
     Ok(hashed)
 }
 
+/// Gives every disabled file a copy under its real name for the store; one
+/// that cannot be copied is moved to `unreadable` rather than imported under
+/// the wrong name
 async fn stage_disabled(scanned: &mut ScannedContent, staging: &Path) {
     let mut kept = Vec::with_capacity(scanned.files.len());
     for mut file in std::mem::take(&mut scanned.files) {
@@ -1085,6 +1337,7 @@ async fn stage_disabled(scanned: &mut ScannedContent, staging: &Path) {
                 scanned
                     .unreadable
                     .push(format!("{}/{file_name}", file.content_type.folder_name()));
+                scanned.unstaged.push(file);
             }
         }
     }
@@ -1100,35 +1353,141 @@ fn strip_disabled(name: &str) -> &str {
     }
 }
 
-/// Copies `src` into `dst`, carrying on past anything it cannot read or
-/// write and listing it (relative to `display_root`) in `skipped`
-///
-/// Links are followed, since a linked `saves` or `screenshots` folder holds
-/// the user's real files; a folder already visited is not entered twice, so
-/// a link pointing back up the tree cannot loop
 async fn move_tree(source: &Path, dest: &Path, skipped: &mut Vec<String>) {
     let Ok(mut entries) = polyio::read_dir(source).await else {
-        copy_tree(source, dest, source, COPY_EXCLUDE_TOP, skipped).await;
+        copy_tree(source, dest, source, &never_copied(), skipped).await;
         return;
     };
+    let left_out = never_copied();
     while let Ok(Some(entry)) = entries.next_entry().await {
         let name = entry.file_name();
-        if COPY_EXCLUDE_TOP.contains(&name.to_string_lossy().as_ref()) {
+        let name_str = name.to_string_lossy();
+        if left_out
+            .iter()
+            .any(|pattern| name_matches(&name_str, pattern))
+        {
             continue;
         }
         let target = dest.join(&name);
         if !target.exists() && polyio::rename(entry.path(), &target).await.is_ok() {
             continue;
         }
-        copy_tree(&entry.path(), &target, source, &[], skipped).await;
+        copy_tree_except(
+            dest,
+            &entry.path(),
+            &target,
+            source,
+            &mut CopyFilter::default(),
+            skipped,
+        )
+        .await;
     }
 }
 
+/// Copies `src` into `dst`, carrying on past anything it cannot read or
+/// write and listing it (relative to `display_root`) in `skipped`
+///
+/// Links are followed, since a linked `saves` or `screenshots` folder holds
+/// the user's real files; a folder already visited is not entered twice, so
+/// a link pointing back up the tree cannot loop
 async fn copy_tree(
     src: &Path,
     dst: &Path,
     display_root: &Path,
     exclude_top: &[&str],
+    skipped: &mut Vec<String>,
+) {
+    copy_tree_except(
+        dst,
+        src,
+        dst,
+        display_root,
+        &mut CopyFilter::paths(exclude_top, &[]),
+        skipped,
+    )
+    .await;
+}
+
+pub(super) async fn resolved_output(path: &Path) -> std::io::Result<PathBuf> {
+    // Resolve the existing prefix before creating anything. A redirected
+    // source may already contain the proposed output folder.
+    for ancestor in path.ancestors() {
+        match tokio::fs::canonicalize(ancestor).await {
+            Ok(real) => return Ok(real.join(path.strip_prefix(ancestor).unwrap())),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::ErrorKind::NotFound.into())
+}
+
+#[derive(Default)]
+struct CopyFilter<'a> {
+    exclude_top: &'a [&'a str],
+    skip_nested: &'a [&'a str],
+    mod_hashes: Option<&'a HashSet<String>>,
+    omitted: usize,
+}
+
+impl<'a> CopyFilter<'a> {
+    fn paths(exclude_top: &'a [&'a str], skip_nested: &'a [&'a str]) -> Self {
+        Self {
+            exclude_top,
+            skip_nested,
+            ..Self::default()
+        }
+    }
+
+    // Check before touching the destination. It may already contain a pack
+    // file with the same name, even if copying this entry would fail.
+    async fn omit_mod(&mut self, path: &Path) -> Result<bool, polyio::IOError> {
+        let Some(hashes) = self.mod_hashes else {
+            return Ok(false);
+        };
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if !strip_disabled(&name).to_ascii_lowercase().ends_with(".jar") {
+            return Ok(false);
+        }
+        let hash = polyio::sha1_file(path).await?;
+        if hashes.contains(&polyio::normalize_hash(&hash)) {
+            self.omitted += 1;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+async fn copy_loose(
+    scanned: &ScannedContent,
+    game_dir: &Path,
+    source: &Path,
+    skip: &HashSet<String>,
+    report: &mut ExternalImportReport,
+) {
+    for (from, relative) in &scanned.loose {
+        let mut filter = CopyFilter::default();
+        if !skip.is_empty() && relative.starts_with(ContentType::Mod.folder_name()) {
+            filter.mod_hashes = Some(skip);
+        }
+        copy_tree_except(
+            game_dir,
+            from,
+            &game_dir.join(relative),
+            source,
+            &mut filter,
+            &mut report.files_skipped,
+        )
+        .await;
+        report.mods_left_out += filter.omitted;
+    }
+}
+
+async fn copy_tree_except(
+    game_dir: &Path,
+    src: &Path,
+    dst: &Path,
+    display_root: &Path,
+    filter: &mut CopyFilter<'_>,
     skipped: &mut Vec<String>,
 ) {
     let shown = |path: &Path| {
@@ -1137,6 +1496,18 @@ async fn copy_tree(
             .to_string_lossy()
             .replace('\\', "/")
     };
+
+    let Ok(output) = resolved_output(game_dir).await else {
+        skipped.push(shown(src));
+        return;
+    };
+    if !resolved_output(dst)
+        .await
+        .is_ok_and(|path| path.starts_with(&output))
+    {
+        skipped.push(shown(src));
+        return;
+    }
 
     match tokio::fs::metadata(src).await {
         Ok(metadata) if metadata.is_file() => {
@@ -1154,12 +1525,24 @@ async fn copy_tree(
         }
     }
 
-    let mut visited: HashSet<PathBuf> = HashSet::new();
+    let mut visited = HashSet::new();
+    let mut worlds = Vec::new();
+    // Folders in `saves` this import fills, some not made yet
+    let mut taken = HashSet::new();
     let mut stack = vec![(src.to_path_buf(), dst.to_path_buf(), true)];
     while let Some((cur_src, cur_dst, top)) = stack.pop() {
-        if let Ok(real) = tokio::fs::canonicalize(&cur_src).await
-            && !visited.insert(real)
-        {
+        let (Ok(real), Ok(target)) = (
+            tokio::fs::canonicalize(&cur_src).await,
+            resolved_output(&cur_dst).await,
+        ) else {
+            skipped.push(shown(&cur_src));
+            continue;
+        };
+        if target.starts_with(&real) || real.starts_with(&output) || !target.starts_with(&output) {
+            skipped.push(shown(&cur_src));
+            continue;
+        }
+        if !visited.insert(real) {
             continue;
         }
 
@@ -1189,9 +1572,10 @@ async fn copy_tree(
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
             if top
-                && exclude_top
+                && filter
+                    .exclude_top
                     .iter()
-                    .any(|e| e.eq_ignore_ascii_case(&name_str))
+                    .any(|e| name_matches(&name_str, e))
             {
                 continue;
             }
@@ -1203,10 +1587,53 @@ async fn copy_tree(
             }
 
             let child_src = entry.path();
-            let child_dst = cur_dst.join(&name);
+            let mut child_dst = cur_dst.join(&name);
+            let in_saves = shown(&cur_src).eq_ignore_ascii_case("saves");
+            // The game is still writing it, so a copy would be half old, half new
+            if in_saves && world_is_open(&child_src) {
+                skipped.push(format!("{} (open in Minecraft)", shown(&child_src)));
+                continue;
+            }
+            if in_saves {
+                worlds.push((child_src.clone(), last_played(&child_src)));
+            }
+            // Never combine the level or region files of two distinct worlds.
+            if in_saves
+                && (taken.contains(&name_str.to_lowercase())
+                    || child_dst.try_exists().unwrap_or(true))
+            {
+                let Some(free) = world_target(&child_src, &cur_dst, &name_str, &taken).await else {
+                    skipped.push(shown(&child_src));
+                    continue;
+                };
+                child_dst = free;
+            }
+            if in_saves && let Some(name) = child_dst.file_name() {
+                taken.insert(name.to_string_lossy().to_lowercase());
+            }
+            if !filter.skip_nested.is_empty() {
+                let relative = shown(&child_src);
+                if filter
+                    .skip_nested
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(&relative))
+                    || (filter.skip_nested.contains(&WORLD_TERRAIN) && is_world_terrain(&relative))
+                {
+                    continue;
+                }
+            }
             match tokio::fs::metadata(&child_src).await {
                 Ok(metadata) if metadata.is_dir() => stack.push((child_src, child_dst, false)),
                 Ok(metadata) if metadata.is_file() => {
+                    match filter.omit_mod(&child_src).await {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(err) => {
+                            tracing::debug!(path = %child_src.display(), error = %err, "could not check nested mod");
+                            skipped.push(shown(&child_src));
+                            continue;
+                        }
+                    }
                     if let Err(err) = copy_file(&child_src, &child_dst).await {
                         tracing::debug!(path = %child_src.display(), error = %err, "could not copy file");
                         skipped.push(shown(&child_src));
@@ -1221,366 +1648,473 @@ async fn copy_tree(
             }
         }
     }
+    // What came over of such a world can be from two moments
+    for (world, _) in worlds
+        .iter()
+        .filter(|(world, before)| world_is_open(world) || last_played(world) != *before)
+    {
+        skipped.push(format!(
+            "{} (played in Minecraft while copying)",
+            shown(world)
+        ));
+    }
+}
+
+/// When the game last opened and last saved the world: it writes the one file
+/// each time it opens it, the other with every save. Old versions like 1.8.9
+/// hold no lock that would tell
+fn last_played(world: &Path) -> [Option<std::time::SystemTime>; 2] {
+    ["session.lock", "level.dat"].map(|file| {
+        std::fs::metadata(world.join(file))
+            .and_then(|file| file.modified())
+            .ok()
+    })
+}
+
+/// Whether a running game holds the world's lock, where the system tells
+#[cfg(target_os = "linux")]
+fn world_is_open(world: &Path) -> bool {
+    use std::os::fd::AsRawFd;
+
+    let Ok(lock) = std::fs::File::open(world.join("session.lock")) else {
+        return false;
+    };
+    // Java locks with fcntl, which `File::try_lock` (flock) doesn't see here
+    let mut held: libc::flock = unsafe { std::mem::zeroed() };
+    held.l_type = libc::F_WRLCK as _;
+    held.l_whence = libc::SEEK_SET as _;
+    let asked = unsafe { libc::fcntl(lock.as_raw_fd(), libc::F_GETLK, &mut held) };
+    asked == 0 && held.l_type != libc::F_UNLCK as libc::c_short
+}
+
+/// Whether a running game holds the world's lock, where the system tells
+#[cfg(not(target_os = "linux"))]
+fn world_is_open(world: &Path) -> bool {
+    std::fs::File::open(world.join("session.lock"))
+        .is_ok_and(|lock| matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+}
+
+/// Where a world goes when its name is taken: the folder an earlier import
+/// of this very world went to, to finish it, or the first free "World (2)".
+/// `None` when it isn't a world that can be told apart
+/// `taken` are the folders, in lower case, other worlds of this import go to
+async fn world_target(
+    world: &Path,
+    saves: &Path,
+    name: &str,
+    taken: &HashSet<String>,
+) -> Option<PathBuf> {
+    let level = tokio::fs::read(world.join("level.dat")).await.ok()?;
+    for n in 1..100 {
+        let folder = if n == 1 {
+            name.to_string()
+        } else {
+            format!("{name} ({n})")
+        };
+        if taken.contains(&folder.to_lowercase()) {
+            continue;
+        }
+        let target = saves.join(folder);
+        match target.try_exists() {
+            Ok(false) => return Some(target),
+            Ok(true) => {
+                let there = tokio::fs::read(target.join("level.dat")).await;
+                if there.is_ok_and(|there| there == level) {
+                    return Some(target);
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// `pattern` is a name, `prefix*`, or `*suffix`, compared ignoring case
+pub(super) fn name_matches(name: &str, pattern: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let pattern = pattern.to_ascii_lowercase();
+    if let Some(prefix) = pattern.strip_suffix('*') {
+        name.starts_with(prefix)
+    } else if let Some(suffix) = pattern.strip_prefix('*') {
+        name.ends_with(suffix)
+    } else {
+        name == pattern
+    }
+}
+
+pub(super) fn is_left_out(name: &str, patterns: &[String]) -> bool {
+    patterns.iter().any(|pattern| name_matches(name, pattern))
+}
+
+/// What never comes along from any game folder, whatever the player picks
+pub(super) fn never_copied() -> Vec<&'static str> {
+    let mut all: Vec<&'static str> = COPY_EXCLUDE_TOP.to_vec();
+    all.extend(LAUNCHER_PRIVATE);
+    all.extend(super::CLIENT_LEFTOVERS);
+    all.extend(COPY_SKIP_FILES);
+    all
+}
+
+/// Lays an instance's game down in `dest`: the folder it shares with other
+/// profiles first, then its own files over it, then fallbacks for whatever
+/// it still lacks. `plan` says which parts of it come along
+async fn copy_game(
+    instance: &ExternalInstance,
+    dest: &Path,
+    plan: &CopyPlan,
+    move_files: bool,
+    skipped: &mut Vec<String>,
+) {
+    let source = instance.game_dir.as_path();
+    let mut own_exclude: Vec<String> = never_copied().iter().map(|s| (*s).to_string()).collect();
+    own_exclude.extend(instance.layout.exclude.iter().cloned());
+    own_exclude.extend(plan.exclude.iter().map(|s| (*s).to_string()));
+    own_exclude.extend(plan.leave_out.iter().cloned());
+    // A content folder redirected inside the profile is read through the
+    // store, never copied as it sits
+    for (_, dir) in &instance.layout.content_dirs {
+        if let Ok(relative) = dir.strip_prefix(source)
+            && let Some(first) = relative.components().next()
+        {
+            own_exclude.push(first.as_os_str().to_string_lossy().into_owned());
+        }
+    }
+    let own_exclude: Vec<&str> = own_exclude.iter().map(String::as_str).collect();
+    let keep = plan.allow.as_deref();
+    let skip: Vec<&str> = plan
+        .skip
+        .iter()
+        .copied()
+        .chain(plan.leave_out.iter().map(String::as_str))
+        .collect();
+    let everything = keep.is_none() && plan.exclude.is_empty() && skip.is_empty();
+
+    let mut roots: Vec<(&Path, Vec<&str>)> = Vec::new();
+    if let Some(shared) = &instance.layout.shared_dir
+        && shared.is_dir()
+    {
+        let mut exclude = own_exclude.clone();
+        exclude.extend(SHARED_EXCLUDE);
+        copy_filtered(shared, dest, &exclude, keep, &skip, skipped).await;
+        roots.push((shared.as_path(), exclude));
+    }
+
+    if source.is_dir() {
+        if move_files && everything && instance.layout.is_plain() {
+            move_tree(source, dest, skipped).await;
+        } else {
+            copy_filtered(source, dest, &own_exclude, keep, &skip, skipped).await;
+        }
+        roots.push((source, own_exclude.clone()));
+    }
+
+    // Wanted paths inside folders that were not copied whole (map data
+    // beside the mods, schematics inside the mod settings)
+    for (root, exclude) in &roots {
+        for nested in &plan.nested {
+            let top = nested.split('/').next().unwrap_or(nested);
+            let copied_whole = match keep {
+                Some(keep) => keep.iter().any(|k| k.eq_ignore_ascii_case(top)),
+                None => !exclude.iter().any(|e| name_matches(top, e)),
+            };
+            let from = root.join(nested);
+            if !copied_whole && (from.exists() || super::broken_link(&from)) {
+                copy_tree_except(
+                    dest,
+                    &from,
+                    &dest.join(nested),
+                    root,
+                    &mut CopyFilter::default(),
+                    skipped,
+                )
+                .await;
+            }
+        }
+    }
+
+    for (fallback, relative) in &instance.layout.fallback_files {
+        let target = dest.join(relative);
+        let wanted = match keep {
+            Some(keep) => keep.iter().any(|k| name_matches(relative, k)),
+            None => !plan.exclude.iter().any(|k| name_matches(relative, k)),
+        };
+        // What the profile lacks, not the destination, whose own file is
+        // kept beside it like any other
+        let has_own = roots.iter().any(|(root, _)| root.join(relative).is_file());
+        if wanted && !has_own && fallback.is_file() {
+            copy_tree_except(
+                dest,
+                fallback,
+                &target,
+                fallback,
+                &mut CopyFilter::default(),
+                skipped,
+            )
+            .await;
+        }
+    }
+}
+
+async fn copy_filtered(
+    source: &Path,
+    dest: &Path,
+    exclude: &[&str],
+    keep: Option<&[&str]>,
+    skip_nested: &[&str],
+    skipped: &mut Vec<String>,
+) {
+    let Some(keep) = keep else {
+        copy_tree_except(
+            dest,
+            source,
+            dest,
+            source,
+            &mut CopyFilter::paths(exclude, skip_nested),
+            skipped,
+        )
+        .await;
+        return;
+    };
+    for name in keep {
+        let from = source.join(name);
+        // A link to a folder that isn't there any more is reported below
+        if from.exists() || from.is_symlink() {
+            copy_tree_except(
+                dest,
+                &from,
+                &dest.join(name),
+                source,
+                &mut CopyFilter::paths(&[], skip_nested),
+                skipped,
+            )
+            .await;
+        }
+    }
+}
+
+/// Pours a profile into an existing cluster (one of OneClient's own
+/// versions): its worlds, options, servers and packs, none of its mods.
+/// The cluster stays even if something fails, since it was never ours
+async fn merge_into(
+    state: &Arc<LauncherState>,
+    instance: &ExternalInstance,
+    cluster_id: i64,
+    choices: &ImportChoices,
+    progress: Option<&GroupedProgressSession>,
+) -> LauncherResult<ExternalImportReport> {
+    let content = state.services.content();
+    let cluster = state.clusters.get(cluster_id).await?;
+    let mut status = ImportStatus::new(progress);
+    let mut report = ExternalImportReport {
+        cluster_id,
+        cluster_name: cluster.name.clone(),
+        parts_skipped: instance.skipped_parts.clone(),
+        ..ExternalImportReport::default()
+    };
+
+    status.stage(format!("Reading {}", instance.name));
+    let staging = polyio::tempdir().await?;
+    let parts = choices.parts.for_destination(true);
+    let packs: Vec<(ContentType, PathBuf)> = [ContentType::ResourcePack, ContentType::Shader]
+        .into_iter()
+        .filter(|ty| parts.wants(*ty))
+        .map(|ty| (ty, instance.content_dir(ty)))
+        .collect();
+    let mut scanned = scan_dirs(&packs).await;
+    scanned.keep_parts(parts);
+    scanned
+        .files
+        .retain(|file| !choices.skip.contains(&file.hash));
+    stage_disabled(&mut scanned, staging.dir_path()).await;
+    report.mods_left_out = list_mods_in(&instance.content_dir(ContentType::Mod))
+        .await
+        .len();
+
+    let game_dir = cluster.game_dir()?;
+    // No other instance may sync from a folder with half a world in it
+    let _held = state
+        .games
+        .begin_sync(cluster_id, &instance.game_dir, &game_dir)
+        .map_err(|block| oneclient_content::ContentError::InvalidData {
+            reason: match block {
+                SyncBlock::Running | SyncBlock::SharedInUse => {
+                    "Close Minecraft before importing into its game folder."
+                }
+                SyncBlock::AlreadySyncing | SyncBlock::FolderSyncing => {
+                    "This instance's folder is syncing. Try again once it finishes."
+                }
+            }
+            .into(),
+        })?;
+    polyio::create_dir_all(&game_dir).await?;
+    status.stage("Copying worlds and settings");
+    copy_game(
+        instance,
+        &game_dir,
+        &parts.copy_plan(),
+        false,
+        &mut report.files_skipped,
+    )
+    .await;
+    if source_gone(instance, choices) {
+        report
+            .files_skipped
+            .push(instance.game_dir.display().to_string());
+    }
+    report
+        .files_skipped
+        .extend(scanned.unreadable.iter().cloned());
+    copy_loose(
+        &scanned,
+        &game_dir,
+        &instance.game_dir,
+        &choices.skip,
+        &mut report,
+    )
+    .await;
+
+    status.stage(match scanned.files.len() {
+        0 => "Importing packs".to_string(),
+        1 => "Importing 1 pack".to_string(),
+        n => format!("Importing {n} packs"),
+    });
+    keep_packs_in_place(&game_dir, &mut scanned, &mut report).await;
+    let result = import_content(&cluster, &scanned, &mut report, &content, true).await;
+    status.finish();
+    result?;
+
+    tracing::info!(
+        cluster_id,
+        imported = report.content_imported,
+        "poured a third-party profile into an existing cluster"
+    );
+    Ok(report)
 }
 
 async fn copy_file(src: &Path, dst: &Path) -> Result<(), polyio::IOError> {
     if let Some(parent) = dst.parent() {
         polyio::create_dir_all(parent).await?;
     }
-    polyio::copy(src, dst).await?;
-    Ok(())
+    let mut backup = false;
+    let mut servers = None;
+    match tokio::fs::symlink_metadata(dst).await {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+        Ok(meta) if !meta.is_file() => {
+            return Err(std::io::Error::other("Import target is not a regular file").into());
+        }
+        Ok(meta) => {
+            if meta.len() == tokio::fs::metadata(src).await?.len()
+                && polyio::sha1_file(src).await? == polyio::sha1_file(dst).await?
+            {
+                return Ok(());
+            }
+            // OneClient's versions share one list, so the servers there stay in it
+            if dst.file_name().is_some_and(|name| name == "servers.dat") {
+                let list = polyio::read(src).await?;
+                if super::nbt_peek::server_addresses(&list).is_some_and(|found| found.is_empty()) {
+                    return Ok(());
+                }
+                servers = super::nbt_peek::with_servers_of(&list, &polyio::read(dst).await?);
+            }
+            backup = true;
+        }
+    }
+
+    // A profile can override a shared file. Keep both versions without
+    // buffering large maps or replays, and never truncate a linked file.
+    // A copy that fails half way never takes the file's name
+    let id = uuid::Uuid::new_v4();
+    let incoming = dst.with_file_name(format!(".{id}.import"));
+    let result = async {
+        match servers {
+            Some(list) => polyio::write(&incoming, list).await?,
+            None => polyio::copy(src, &incoming).await.map(drop)?,
+        }
+        if backup {
+            keep_existing(dst).await?;
+        }
+        polyio::rename(&incoming, dst).await
+    }
+    .await;
+    if result.is_err() {
+        let _ = polyio::remove_file(&incoming).await;
+    }
+    result
+}
+
+async fn keep_existing(file: &Path) -> Result<(), polyio::IOError> {
+    let id = uuid::Uuid::new_v4();
+    let kept = file.with_added_extension(format!("{id}.bak"));
+    let copied = polyio::copy(file, &kept).await;
+    if copied.is_err() {
+        let _ = polyio::remove_file(&kept).await;
+    }
+    copied.map(|_| ())
+}
+
+/// The next launch puts imported packs in the game folder by name, over
+/// whatever is there: keeps packs of the player's own that share a name. One
+/// that can't be kept stays, and the incoming pack is left out
+async fn keep_packs_in_place(
+    game_dir: &Path,
+    scanned: &mut ScannedContent,
+    report: &mut ExternalImportReport,
+) {
+    let mut left_out = HashSet::new();
+    for file in &scanned.files {
+        let Some(name) = file.import_path.file_name() else {
+            continue;
+        };
+        let there = game_dir.join(file.content_type.folder_name()).join(name);
+        let Ok(meta) = tokio::fs::symlink_metadata(&there).await else {
+            continue;
+        };
+        // The packs folder can be a link into another launcher's, whose files
+        // and links stay as they are
+        let ours = in_our_folders(game_dir, there.parent().unwrap_or(game_dir)).await;
+        if meta.is_dir() || (ours && !meta.is_file()) {
+            continue;
+        }
+        let same = polyio::sha1_file(&there)
+            .await
+            .is_ok_and(|hash| polyio::normalize_hash(&hash) == file.hash);
+        if same {
+            continue;
+        }
+        let kept = if ours {
+            keep_existing(&there).await
+        } else {
+            Err(std::io::Error::other("The pack belongs to another folder").into())
+        };
+        if let Err(err) = kept {
+            tracing::warn!(file = %there.display(), error = %err, "could not keep the pack already there");
+            report
+                .files_skipped
+                .push(name.to_string_lossy().into_owned());
+            left_out.insert(file.import_path.clone());
+        }
+    }
+    scanned
+        .files
+        .retain(|file| !left_out.contains(&file.import_path));
+}
+
+/// Whether `path` really is in the game folder, or in one OneClient shares between instances
+async fn in_our_folders(game_dir: &Path, path: &Path) -> bool {
+    let Ok(real) = resolved_output(path).await else {
+        return false;
+    };
+    for root in [Some(game_dir), oneclient_common::paths::data_dir().ok()]
+        .into_iter()
+        .flatten()
+    {
+        if resolved_output(root).await.is_ok_and(|root| real.starts_with(root)) {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    async fn touch(path: PathBuf) {
-        polyio::create_dir_all(path.parent().unwrap())
-            .await
-            .unwrap();
-        polyio::write(&path, path.to_string_lossy().as_bytes())
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn mods_screened_as_left_out_are_skipped_at_the_top_and_in_version_folders() {
-        let tmp = polyio::tempdir().await.unwrap();
-        let source = tmp.dir_path().join("source");
-        let dest = tmp.dir_path().join("dest");
-        let files = [
-            "mods/1.20.1/bad.jar",
-            "mods/1.20.1/good.jar",
-            "mods/bad-top.jar",
-            "mods/good-top.jar",
-        ];
-        for file in files {
-            touch(source.join(file)).await;
-            touch(dest.join(file)).await;
-        }
-        let skip: HashSet<String> = scan_mod_jars(&source)
-            .await
-            .into_iter()
-            .filter(|jar| jar.path.to_string_lossy().contains("bad"))
-            .map(|jar| jar.hash)
-            .collect();
-        assert_eq!(skip.len(), 2);
-
-        let mut scanned = scan_content(&source).await;
-        scanned.files.retain(|file| !skip.contains(&file.hash));
-        let dropped = drop_skipped_nested_mods(&source, &dest, &skip).await;
-
-        let kept: Vec<String> = scanned
-            .files
-            .iter()
-            .map(|file| {
-                file.path
-                    .file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .collect();
-        assert_eq!(kept, ["good-top.jar"]);
-        assert_eq!(dropped, 1);
-        assert!(!dest.join("mods/1.20.1/bad.jar").exists());
-        assert!(dest.join("mods/1.20.1/good.jar").exists());
-    }
-
-    #[tokio::test]
-    async fn mod_jars_are_found_in_version_folders_and_named_by_their_path() {
-        let tmp = polyio::tempdir().await.unwrap();
-        let root = tmp.dir_path();
-        for file in [
-            "mods/sodium.jar",
-            "mods/legacy.zip",
-            "mods/old.jar.disabled",
-            "mods/1.20.1/nested.jar",
-            "mods/1.20.1/bundle.zip",
-            "mods/.index/sodium.jar",
-            "mods/.connector/remapped.jar",
-            "mods/a/b/c/d/deep.jar",
-            "mods/a/b/c/d/e/too-deep.jar",
-            "config/elsewhere.jar",
-        ] {
-            touch(root.join(file)).await;
-        }
-
-        let mut found: Vec<(String, bool)> = scan_mod_jars(root)
-            .await
-            .into_iter()
-            .map(|jar| (jar.name, jar.enabled))
-            .collect();
-        found.sort();
-
-        assert_eq!(
-            found,
-            [
-                ("1.20.1/nested.jar".to_string(), true),
-                ("a/b/c/d/deep.jar".to_string(), true),
-                ("legacy.zip".to_string(), true),
-                ("old.jar".to_string(), false),
-                ("sodium.jar".to_string(), true),
-            ]
-        );
-        assert!(scan_mod_jars(&root.join("missing")).await.is_empty());
-    }
-
-    #[tokio::test]
-    async fn the_mods_stamp_changes_only_when_the_mods_do() {
-        let tmp = polyio::tempdir().await.unwrap();
-        let root = tmp.dir_path();
-        touch(root.join("mods/a.jar")).await;
-        touch(root.join("config/settings.json")).await;
-
-        let first = mod_files_stamp(&list_mod_files(root).await);
-        assert_eq!(mod_files_stamp(&list_mod_files(root).await), first);
-
-        touch(root.join("config/other.json")).await;
-        assert_eq!(mod_files_stamp(&list_mod_files(root).await), first);
-
-        touch(root.join("mods/1.20.1/b.jar")).await;
-        assert_ne!(mod_files_stamp(&list_mod_files(root).await), first);
-    }
-
-    #[tokio::test]
-    async fn scan_splits_store_content_from_loose_files() {
-        let tmp = polyio::tempdir().await.unwrap();
-        let root = tmp.dir_path();
-        for file in [
-            "mods/sodium.jar",
-            "mods/old.jar.disabled",
-            "mods/.index/sodium.pw.toml",
-            "mods/notes.txt",
-            "resourcepacks/faithful.zip",
-            "resourcepacks/Folder Pack/pack.mcmeta",
-            "shaderpacks/bsl.zip",
-            "shaderpacks/bsl.zip.txt",
-            "options.txt",
-        ] {
-            touch(root.join(file)).await;
-        }
-
-        let scanned = scan_content(root).await;
-
-        let mut stored: Vec<(String, bool)> = scanned
-            .files
-            .iter()
-            .map(|f| {
-                (
-                    f.path
-                        .strip_prefix(root)
-                        .unwrap()
-                        .to_string_lossy()
-                        .replace('\\', "/"),
-                    f.enabled,
-                )
-            })
-            .collect();
-        stored.sort();
-        assert_eq!(
-            stored,
-            vec![
-                ("mods/old.jar.disabled".to_string(), false),
-                ("mods/sodium.jar".to_string(), true),
-                ("resourcepacks/faithful.zip".to_string(), true),
-                ("shaderpacks/bsl.zip".to_string(), true),
-            ]
-        );
-
-        let mut loose: Vec<String> = scanned
-            .loose
-            .iter()
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .collect();
-        loose.sort();
-        assert_eq!(
-            loose,
-            vec![
-                "mods/notes.txt".to_string(),
-                "resourcepacks/Folder Pack".to_string(),
-                "shaderpacks/bsl.zip.txt".to_string(),
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn copy_tree_skips_excluded_and_lock_files() {
-        let src = polyio::tempdir().await.unwrap();
-        let dst = polyio::tempdir().await.unwrap();
-        let (src, dst) = (src.dir_path(), dst.dir_path());
-        for file in [
-            "options.txt",
-            "saves/World/level.dat",
-            "saves/World/session.lock",
-            "logs/latest.log",
-        ] {
-            touch(src.join(file)).await;
-        }
-
-        let mut skipped = Vec::new();
-        copy_tree(src, dst, src, &["logs"], &mut skipped).await;
-
-        assert!(skipped.is_empty(), "{skipped:?}");
-        assert!(dst.join("options.txt").is_file());
-        assert!(dst.join("saves/World/level.dat").is_file());
-        assert!(!dst.join("saves/World/session.lock").exists());
-        assert!(!dst.join("logs").exists());
-    }
-
-    #[tokio::test]
-    async fn moving_into_an_existing_folder_keeps_its_nested_folders() {
-        let src = polyio::tempdir().await.unwrap();
-        let dst = polyio::tempdir().await.unwrap();
-        let (src, dst) = (src.dir_path(), dst.dir_path());
-        touch(src.join("kubejs/assets/pack/texture.png")).await;
-        touch(src.join("logs/latest.log")).await;
-        touch(dst.join("kubejs/startup_scripts/main.js")).await;
-
-        let mut skipped = Vec::new();
-        move_tree(src, dst, &mut skipped).await;
-
-        assert!(skipped.is_empty(), "{skipped:?}");
-        assert!(dst.join("kubejs/assets/pack/texture.png").is_file());
-        assert!(dst.join("kubejs/startup_scripts/main.js").is_file());
-        assert!(!dst.join("logs").exists());
-    }
-
-    #[tokio::test]
-    async fn copy_tree_reports_a_missing_source() {
-        let src = polyio::tempdir().await.unwrap();
-        let dst = polyio::tempdir().await.unwrap();
-        let mut skipped = Vec::new();
-        copy_tree(
-            &src.dir_path().join("resourcepacks/Gone"),
-            &dst.dir_path().join("resourcepacks/Gone"),
-            src.dir_path(),
-            &[],
-            &mut skipped,
-        )
-        .await;
-        assert_eq!(skipped, vec!["resourcepacks/Gone".to_string()]);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn copy_tree_follows_links_without_looping() {
-        let shared = polyio::tempdir().await.unwrap();
-        let src = polyio::tempdir().await.unwrap();
-        let dst = polyio::tempdir().await.unwrap();
-        touch(shared.dir_path().join("World/level.dat")).await;
-        std::os::unix::fs::symlink(shared.dir_path(), src.dir_path().join("saves")).unwrap();
-        // Points back at the instance itself
-        std::os::unix::fs::symlink(src.dir_path(), src.dir_path().join("loop")).unwrap();
-
-        let mut skipped = Vec::new();
-        copy_tree(
-            src.dir_path(),
-            dst.dir_path(),
-            src.dir_path(),
-            &[],
-            &mut skipped,
-        )
-        .await;
-
-        assert!(skipped.is_empty(), "{skipped:?}");
-        assert!(dst.dir_path().join("saves/World/level.dat").is_file());
-    }
-
-    #[tokio::test]
-    async fn disabled_files_reach_the_store_under_their_real_name() {
-        let src = polyio::tempdir().await.unwrap();
-        let staging = polyio::tempdir().await.unwrap();
-        touch(src.dir_path().join("mods/old.jar.DISABLED")).await;
-        touch(src.dir_path().join("mods/live.jar")).await;
-
-        let mut scanned = scan_content(src.dir_path()).await;
-        stage_disabled(&mut scanned, staging.dir_path()).await;
-
-        assert!(scanned.unreadable.is_empty());
-        for file in &scanned.files {
-            let name = file.import_path.file_name().unwrap().to_string_lossy();
-            assert!(!name.to_ascii_lowercase().ends_with(".disabled"), "{name}");
-            assert!(file.import_path.is_file());
-        }
-        let disabled = scanned.files.iter().find(|f| !f.enabled).unwrap();
-        assert!(disabled.import_path.ends_with("old.jar"));
-    }
-
-    #[test]
-    fn only_what_could_not_be_read_stays_in_doubt() {
-        let scanned = ScannedContent {
-            unreadable: vec!["mods/Broken.jar.disabled".into(), "shaderpacks".into()],
-            ..ScannedContent::default()
-        };
-
-        assert!(scanned.might_hold(ContentType::Mod, "broken.jar"));
-        assert!(scanned.might_hold(ContentType::Shader, "anything.zip"));
-        assert!(!scanned.might_hold(ContentType::Mod, "deleted.jar"));
-        assert!(!scanned.might_hold(ContentType::ResourcePack, "broken.jar"));
-    }
-
-    #[test]
-    fn strip_disabled_only_strips_the_suffix() {
-        assert_eq!(strip_disabled("a.jar.disabled"), "a.jar");
-        assert_eq!(strip_disabled("a.jar.Disabled"), "a.jar");
-        assert_eq!(strip_disabled("a.jar"), "a.jar");
-        assert_eq!(strip_disabled(".disabled"), ".disabled");
-    }
-
-    #[test]
-    fn only_a_newer_recorded_java_is_pinned() {
-        assert_eq!(java_plan(Some(21), Some(17), true, false), JavaPlan::Pin(21));
-        assert_eq!(java_plan(Some(17), Some(17), true, false), JavaPlan::Default);
-        assert_eq!(java_plan(Some(8), Some(17), true, false), JavaPlan::Default);
-        assert_eq!(java_plan(None, Some(17), true, false), JavaPlan::Default);
-        assert_eq!(java_plan(Some(21), None, true, false), JavaPlan::Default);
-        // Nothing to protect: a Forge 1.16.5 instance stays on Java 8
-        assert_eq!(java_plan(Some(21), Some(8), false, false), JavaPlan::Default);
-    }
-
-    #[test]
-    fn improve_drops_the_arguments_a_pin_would_have_kept() {
-        assert_eq!(java_plan(Some(17), Some(8), true, true), JavaPlan::DropArgs(17));
-        assert_eq!(java_plan(Some(17), Some(17), true, true), JavaPlan::Default);
-        assert_eq!(java_plan(Some(17), Some(8), false, true), JavaPlan::Default);
-    }
-
-    #[test]
-    fn a_pinned_runtime_lands_in_the_profile() {
-        let update = profile_update(&ExternalSettings::default(), Some("/jdk21/bin/java".into()));
-        assert_eq!(update.java_path, Patch::Set("/jdk21/bin/java".to_string()));
-        assert!(
-            profile_update(&ExternalSettings::default(), None)
-                .java_path
-                .is_unchanged()
-        );
-    }
-
-    #[test]
-    fn env_values_with_spaces_are_dropped() {
-        let settings = ExternalSettings {
-            env: vec![
-                ("GOOD".into(), "1".into()),
-                ("BAD".into(), "two words".into()),
-            ],
-            mem_max: Some(4096),
-            ..Default::default()
-        };
-        let update = profile_update(&settings, None);
-        assert_eq!(update.launch_env, Patch::Set("GOOD=1".to_string()));
-        assert_eq!(update.mem_max, Patch::Set(4096));
-        assert!(update.launch_args.is_unchanged());
-    }
-
-    #[test]
-    fn overlong_groups_are_not_tags() {
-        let tags = valid_tags(&[
-            "Modded".into(),
-            "  ".into(),
-            "A group name far too long to be a tag".into(),
-        ]);
-        assert_eq!(tags, vec!["Modded".to_string()]);
-    }
-}
+mod tests;

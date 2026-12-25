@@ -12,7 +12,10 @@ use oneclient_common::domain::{GameLoader, ProviderId};
 
 use super::ini::Ini;
 use super::java;
-use super::{ExternalDetection, ExternalInstance, ExternalLauncher, ExternalSettings, LinkedPack};
+use super::{
+    ExternalDetection, ExternalInstance, ExternalLauncher, ExternalSettings, GameLayout,
+    ImportHints, LinkedPack,
+};
 
 const ICON_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif"];
 
@@ -22,6 +25,29 @@ fn config_file(launcher: ExternalLauncher) -> &'static str {
         ExternalLauncher::MultiMc => "multimc.cfg",
         _ => "prismlauncher.cfg",
     }
+}
+
+/// Prism's forks keep its format under their own names: data folder and
+/// config file. They are read as Prism
+const PRISM_FORKS: &[(&str, &str)] = &[
+    ("FjordLauncher", "fjordlauncher.cfg"),
+    ("FreesmLauncher", "freesmlauncher.cfg"),
+    ("ElyPrismLauncher", "elyprismlauncher.cfg"),
+    ("PollyMC", "pollymc.cfg"),
+    ("ShatteredPrism", "shatteredprism.cfg"),
+    ("UltimMC", "ultimmc.cfg"),
+];
+
+fn config_in(root: &Path, launcher: ExternalLauncher) -> &'static str {
+    let own = config_file(launcher);
+    if launcher != ExternalLauncher::Prism || root.join(own).is_file() {
+        return own;
+    }
+    PRISM_FORKS
+        .iter()
+        .map(|(_, cfg)| *cfg)
+        .find(|cfg| root.join(cfg).is_file())
+        .unwrap_or(own)
 }
 
 pub fn default_roots() -> Vec<(ExternalLauncher, PathBuf)> {
@@ -34,6 +60,29 @@ pub fn default_roots() -> Vec<(ExternalLauncher, PathBuf)> {
     if let Some(data) = directories::BaseDirs::new().map(|d| d.data_dir().to_path_buf()) {
         roots.push((ExternalLauncher::Prism, data.join("PrismLauncher")));
         roots.push((ExternalLauncher::PolyMc, data.join("PolyMC")));
+        for (folder, _) in PRISM_FORKS {
+            roots.push((ExternalLauncher::Prism, data.join(folder)));
+        }
+    }
+
+    // MultiMC is portable: it keeps everything beside `MultiMC.exe`, so
+    // only the places people usually unzip it to can be looked at
+    if let Some(dirs) = directories::UserDirs::new() {
+        let home = dirs.home_dir().to_path_buf();
+        let places = [
+            dirs.desktop_dir().map(Path::to_path_buf),
+            dirs.download_dir().map(Path::to_path_buf),
+            dirs.document_dir().map(Path::to_path_buf),
+            Some(home.clone()),
+            Some(home.join("Games")),
+            directories::BaseDirs::new().map(|d| d.data_local_dir().join("Programs")),
+        ];
+        for place in places.into_iter().flatten() {
+            let root = place.join("MultiMC");
+            if root.join(config_file(ExternalLauncher::MultiMc)).is_file() {
+                roots.push((ExternalLauncher::MultiMc, root));
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -65,6 +114,12 @@ pub fn looks_like_root(root: &Path) -> Option<ExternalLauncher> {
         root.join(config_file(*launcher)).is_file()
             || root.join("UserData").join(config_file(*launcher)).is_file()
     })
+    .or_else(|| {
+        PRISM_FORKS
+            .iter()
+            .any(|(_, cfg)| root.join(cfg).is_file() || root.join("UserData").join(cfg).is_file())
+            .then_some(ExternalLauncher::Prism)
+    })
 }
 
 #[tracing::instrument]
@@ -72,13 +127,14 @@ pub async fn detect_at(
     launcher: ExternalLauncher,
     root: &Path,
 ) -> LauncherResult<Option<ExternalDetection>> {
-    let root = if root.join("UserData").join(config_file(launcher)).is_file() {
-        root.join("UserData")
+    let user_data = root.join("UserData");
+    let root = if user_data.join(config_in(&user_data, launcher)).is_file() {
+        user_data
     } else {
         root.to_path_buf()
     };
 
-    let global = match polyio::read_to_string(root.join(config_file(launcher))).await {
+    let global = match polyio::read_to_string(root.join(config_in(&root, launcher))).await {
         Ok(text) => Ini::parse(&text),
         Err(_) => Ini::default(),
     };
@@ -342,10 +398,10 @@ async fn read_instance(
         .find(|path| path.is_dir())
         .unwrap_or_else(|| dir.join("minecraft"));
 
-    let icon = match cfg.get("iconKey") {
-        Some(key) => find_icon(source.icons_dir, key),
-        None => None,
-    };
+    let icon_key = cfg.get("iconKey").unwrap_or("default");
+    let icon = find_icon(source.icons_dir, icon_key);
+    // No file: one of Prism's own icons, which the import screens draw
+    let builtin_icon = icon.is_none().then(|| icon_key.to_string());
 
     let mut settings = read_settings(&cfg);
     settings.java_major = java_major(&cfg, source.root).await;
@@ -366,6 +422,15 @@ async fn read_instance(
         linked_pack: read_linked_pack(&cfg),
         unsupported_loader,
         skipped_parts,
+        layout: GameLayout::default(),
+        hints: ImportHints {
+            last_played: cfg
+                .number::<i64>("lastLaunchTime")
+                .filter(|ms| *ms > 0)
+                .map(|ms| ms / 1000),
+            builtin_icon,
+            ..ImportHints::default()
+        },
     }))
 }
 
@@ -392,6 +457,21 @@ fn find_icon(icons_dir: &Path, key: &str) -> Option<PathBuf> {
         .iter()
         .map(|ext| icons_dir.join(format!("{key}.{ext}")))
         .find(|path| path.is_file())
+        // Prism saves the icons of the modpacks it installs under the bare key
+        .or_else(|| Some(icons_dir.join(key)).filter(|path| is_image_file(path)))
+}
+
+fn is_image_file(path: &Path) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; 12];
+    let read = std::fs::File::open(path)
+        .and_then(|mut file| file.read(&mut head))
+        .unwrap_or(0);
+    let head = &head[..read];
+    head.starts_with(b"\x89PNG")
+        || head.starts_with(&[0xFF, 0xD8, 0xFF])
+        || head.starts_with(b"GIF8")
+        || (head.starts_with(b"RIFF") && head.get(8..12) == Some(&b"WEBP"[..]))
 }
 
 /// The instance's own Java, only when it overrides one
@@ -508,6 +588,20 @@ mod tests {
         let outside = tmp.dir_path().join("secret");
 
         assert!(find_icon(&icons, "custom").is_some());
+        // A modpack icon saved without an extension is found by its bytes
+        polyio::write(
+            icons.join("modrinth_pack"),
+            b"\x89PNG\r\n\x1a\n0000".to_vec(),
+        )
+        .await
+        .unwrap();
+        write(icons.join("not_a_picture"), "text").await;
+        assert!(find_icon(&icons, "modrinth_pack").is_some());
+        assert!(find_icon(&icons, "not_a_picture").is_none());
+        assert!(
+            find_icon(&icons, "default").is_none(),
+            "built-in icons have no file"
+        );
         assert!(find_icon(&icons, "../secret").is_none());
         assert!(find_icon(&icons, &outside.to_string_lossy()).is_none());
     }
@@ -566,6 +660,7 @@ mod tests {
         assert_eq!(instance.loader_version.as_deref(), Some("0.16.5"));
         assert_eq!(instance.game_dir, root.join("instances/fabric/.minecraft"));
         assert_eq!(instance.icon, Some(root.join("icons/custom.png")));
+        assert_eq!(instance.hints.builtin_icon, None);
         assert_eq!(instance.groups, vec!["Modded".to_string()]);
         assert_eq!(instance.played_secs, 3600);
         assert_eq!(instance.settings.mem_max, Some(6144));
@@ -608,10 +703,40 @@ mod tests {
         assert_eq!(looks_like_root(root), Some(ExternalLauncher::Prism));
 
         let tmp = polyio::tempdir().await.unwrap();
-        write(tmp.dir_path().join("multimc.cfg"), "").await;
+        write(tmp.dir_path().join("fjordlauncher.cfg"), "").await;
         assert_eq!(
             looks_like_root(tmp.dir_path()),
-            Some(ExternalLauncher::MultiMc)
+            Some(ExternalLauncher::Prism)
         );
+
+        // A MultiMC zip unpacked anywhere: the exe, its cfg and instances
+        let tmp = polyio::tempdir().await.unwrap();
+        let multimc = tmp.dir_path().join("MultiMC");
+        write(multimc.join("MultiMC.exe"), "MZ").await;
+        write(
+            multimc.join("multimc.cfg"),
+            "InstanceDir=instances
+",
+        )
+        .await;
+        write(
+            multimc.join("instances/Old/instance.cfg"),
+            "InstanceType=OneSix
+name=Old Faithful
+",
+        )
+        .await;
+        write(
+            multimc.join("instances/Old/mmc-pack.json"),
+            r#"{"components":[{"uid":"net.minecraft","version":"1.8.9"}],"formatVersion":1}"#,
+        )
+        .await;
+        assert_eq!(looks_like_root(&multimc), Some(ExternalLauncher::MultiMc));
+        let detection = detect_at(ExternalLauncher::MultiMc, &multimc)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(detection.instances[0].name, "Old Faithful");
+        assert_eq!(detection.instances[0].mc_version, "1.8.9");
     }
 }

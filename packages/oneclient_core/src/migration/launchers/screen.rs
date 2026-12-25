@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
-use oneclient_common::domain::GameLoader;
+use oneclient_common::domain::{ContentType, GameLoader};
 use oneclient_content::ContentCtx;
 use oneclient_content::modpacks;
 use oneclient_content::packages::{
@@ -16,8 +16,8 @@ use crate::clusters::modpack::{ModpackSource, PreparedModpack, kind_for, prepare
 use crate::state::LauncherState;
 use crate::{LauncherError, LauncherResult};
 
-use super::ExternalInstance;
-use super::import::{ModJar, hash_mod_files, list_mod_files, mod_files_stamp, scan_mod_jars};
+use super::import::{ModJar, hash_mod_files, list_mods_in, mod_files_stamp};
+use super::{ExternalInstance, InstanceKey};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlaggedImportMod {
@@ -44,7 +44,7 @@ pub struct UnpublishedFile {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScreenedInstance {
-    pub game_dir: PathBuf,
+    pub key: InstanceKey,
     pub name: String,
     pub mc_version: String,
     pub flagged: Vec<FlaggedImportMod>,
@@ -57,6 +57,84 @@ pub struct ScreenedInstance {
 pub struct UnpublishedCheck {
     pub mods: Vec<UnpublishedFile>,
     pub unconfirmed: usize,
+}
+
+/// Advisory only. This list is separate from optional improvements and publication checks.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportBadModCheck {
+    pub names: Vec<String>,
+    pub hashes: HashSet<String>,
+    /// False when a list, file or provider could not be checked.
+    pub complete: bool,
+}
+
+pub async fn check_import_bad_mods(
+    state: &Arc<LauncherState>,
+    instance: &ExternalInstance,
+) -> ImportBadModCheck {
+    let mut result = ImportBadModCheck {
+        complete: true,
+        ..ImportBadModCheck::default()
+    };
+    if !instance.loader.is_modded() {
+        return result;
+    }
+    let root = instance.content_dir(ContentType::Mod);
+    let (mut files, read_all) = super::import::list_mods_checked(&root).await;
+    files.retain(|file| file.active_for(instance));
+    result.complete = read_all;
+    if files.is_empty() {
+        return result;
+    }
+    let (jars, hashed_all) = super::import::hash_mod_files_checked(files).await;
+    let content = state.services.content();
+    let Ok(list) = oneclient_content::packages::fetch_bad_mods(&content).await else {
+        return ImportBadModCheck::default();
+    };
+    let (found, identified) = identify(&jars, &content).await;
+    result.complete &= hashed_all && identified;
+    let needs_authors = list.has_name_only_entries();
+    let projects = if needs_authors {
+        fetch_projects(&found, &content).await
+    } else {
+        HashMap::new()
+    };
+    collect_bad_mods(&mut result, &list, &jars, &found, &projects);
+    result
+}
+
+fn collect_bad_mods(
+    result: &mut ImportBadModCheck,
+    list: &BadModList,
+    jars: &[ModJar],
+    found: &ProviderVersionLookup,
+    projects: &HashMap<(ProviderId, String), ProjectDetail>,
+) {
+    let needs_authors = list.has_name_only_entries();
+    for jar in jars {
+        let hit = found.get(&jar.hash);
+        let project = hit
+            .and_then(|(provider, version)| projects.get(&(*provider, version.project_id.clone())));
+        if needs_authors && hit.is_some() && project.is_none() {
+            result.complete = false;
+        }
+        let entry = list
+            .find(&jar.hash)
+            .or_else(|| {
+                hit.and_then(|(provider, version)| {
+                    list.find_project(*provider, &version.project_id)
+                })
+            })
+            .or_else(|| project.and_then(|p| list.find_by_name_and_author(p)));
+        if let Some(entry) = entry {
+            result.hashes.insert(jar.hash.clone());
+            result
+                .names
+                .push(entry.name.clone().unwrap_or_else(|| file_name(jar)));
+        }
+    }
+    result.names.sort();
+    result.names.dedup();
 }
 
 #[tracing::instrument(skip_all, fields(instances = instances.len()))]
@@ -79,9 +157,9 @@ async fn screen_instance(
     list: &BadModList,
     content: &ContentCtx,
 ) -> ScreenedInstance {
-    let files = list_mod_files(&instance.game_dir).await;
+    let files = list_mods_in(&instance.content_dir(ContentType::Mod)).await;
     let mut screened = ScreenedInstance {
-        game_dir: instance.game_dir.clone(),
+        key: instance.key(),
         name: instance.name.clone(),
         mc_version: instance.mc_version.clone(),
         flagged: Vec::new(),
@@ -155,7 +233,7 @@ pub async fn screen_modpack_file(
     let manifest = &prepared.manifest;
 
     let mut screened = ScreenedInstance {
-        game_dir: path.to_path_buf(),
+        key: (path.to_path_buf(), String::new()),
         name: prepared.instance_name.clone(),
         mc_version: manifest.mc_version.clone(),
         flagged: Vec::new(),
@@ -244,14 +322,18 @@ fn pack_projects(manifest: &modpacks::ModpackManifest) -> HashSet<(ProviderId, S
 }
 
 #[tracing::instrument(skip_all, fields(instance = %instance.name))]
+/// Mods in `skip` (hashes the player chose to leave out) aren't checked
 pub async fn find_unpublished_mods(
     state: &Arc<LauncherState>,
     instance: &ExternalInstance,
+    skip: &HashSet<String>,
 ) -> UnpublishedCheck {
     if !instance.loader.is_modded() {
         return UnpublishedCheck::default();
     }
-    let jars = scan_mod_jars(&instance.game_dir).await;
+    let mut jars =
+        hash_mod_files(list_mods_in(&instance.content_dir(ContentType::Mod)).await).await;
+    jars.retain(|jar| !skip.contains(&polyio::normalize_hash(&jar.hash)));
     if jars.is_empty() {
         return UnpublishedCheck::default();
     }
@@ -261,7 +343,7 @@ pub async fn find_unpublished_mods(
 }
 
 pub async fn instance_mods_stamp(instance: &ExternalInstance) -> u64 {
-    mod_files_stamp(&list_mod_files(&instance.game_dir).await)
+    mod_files_stamp(&list_mods_in(&instance.content_dir(ContentType::Mod)).await)
 }
 
 fn check_result(
@@ -438,7 +520,7 @@ mod tests {
 
     fn jar(name: &str, enabled: bool) -> ModJar {
         ModJar {
-            path: PathBuf::from(name),
+            path: name.into(),
             name: name.to_string(),
             enabled,
             hash: format!("sha-{name}"),
