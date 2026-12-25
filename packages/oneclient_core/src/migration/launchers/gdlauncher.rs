@@ -1,0 +1,263 @@
+//! GDLauncher, both of them
+//!
+//! The current app ("Carbon") keeps its data in `gdlauncher_carbon/data`
+//! (movable through `runtime_path_override`), one folder per instance in
+//! `instances/<folder>/` with an `instance.json` and the game in its
+//! `instance/` subfolder. Sign-ins live in `gdl_conf.db`, outside them
+//!
+//! The legacy Electron app (`gdlauncher_next`, movable through
+//! `override.data`) names each instance folder after the instance and keeps
+//! its settings in a `config.json` beside the game files
+
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+use crate::LauncherResult;
+use oneclient_common::domain::ProviderId;
+
+use super::{
+    ExternalDetection, ExternalInstance, ExternalLauncher, ExternalSettings, LinkedPack, java,
+};
+
+const CARBON_DIR: &str = "gdlauncher_carbon";
+const LEGACY_DIR: &str = "gdlauncher_next";
+const LEGACY_EXCLUDE: &[&str] = &[
+    "config.json",
+    "manifest.json",
+    "installing.lock",
+    "background.*",
+];
+
+/// Electron's `appData` holds Carbon's `userData` on Windows and macOS;
+/// Linux uses the XDG data folder
+pub fn default_root() -> Option<PathBuf> {
+    let user_data = directories::BaseDirs::new()?.data_dir().join(CARBON_DIR);
+    carbon_location(&user_data, super::env_dir("GDL_RUNTIME_PATH"))
+}
+
+fn carbon_location(user_data: &Path, configured: Option<PathBuf>) -> Option<PathBuf> {
+    let saved = std::fs::read_to_string(user_data.join("runtime_path_override"))
+        .ok()
+        .map(|text| PathBuf::from(text.trim()));
+    [configured, saved, Some(user_data.join("data"))]
+        .into_iter()
+        .flatten()
+        .filter(|path| path.is_absolute())
+        .find_map(|path| carbon_runtime(&path))
+}
+
+/// The runtime folder (`.../data`), or the `gdlauncher_carbon` folder above it
+pub fn looks_like_root(root: &Path) -> bool {
+    carbon_runtime(root).is_some()
+}
+
+fn carbon_runtime(root: &Path) -> Option<PathBuf> {
+    [root.to_path_buf(), root.join("data")]
+        .into_iter()
+        .find(|dir| dir.join("instances").is_dir() && dir.join("gdl_conf.db").is_file())
+}
+
+#[tracing::instrument]
+pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>> {
+    let Some(runtime) = carbon_runtime(root) else {
+        return Ok(None);
+    };
+
+    let mut instances = Vec::new();
+    for dir in super::subfolders(&runtime.join("instances")).await {
+        let Some(json) = super::read_json_file(&dir.join("instance.json")).await else {
+            continue;
+        };
+        if let Some(instance) = read_carbon_instance(&dir, &json).await {
+            instances.push(instance);
+        }
+    }
+    Ok(Some(ExternalDetection::by_name(
+        ExternalLauncher::GdLauncher,
+        &runtime,
+        instances,
+    )))
+}
+
+async fn read_carbon_instance(dir: &Path, json: &Value) -> Option<ExternalInstance> {
+    let config = &json["game_configuration"];
+    let version = &config["version"];
+    let mc_version = version["release"]
+        .as_str()
+        .or_else(|| version.as_str())?
+        .to_string();
+    let folder = dir.file_name()?.to_string_lossy().into_owned();
+    let name = json["name"].as_str().unwrap_or(&folder).to_string();
+
+    let mut instance = ExternalInstance::blank(
+        ExternalLauncher::GdLauncher,
+        folder,
+        name,
+        dir.join("instance"),
+        mc_version.clone(),
+    );
+
+    if let Some(loader) = version["modloaders"].as_array().and_then(|l| l.first()) {
+        let kind = loader["type"]
+            .as_str()
+            .or_else(|| loader["type_"].as_str())
+            .unwrap_or_default();
+        instance.set_loader(kind, loader["version"].as_str());
+    }
+
+    instance.icon = json["icon"]
+        .as_str()
+        .filter(|icon| !icon.contains("..") && !Path::new(icon).is_absolute())
+        .map(|icon| dir.join(icon))
+        .filter(|icon| icon.is_file());
+    instance.notes = super::json_text(&json["notes"]);
+    instance.played_secs = json["seconds_played"].as_u64().unwrap_or(0);
+    instance.hints.last_played = super::parse_time(&json["last_played"]);
+    instance.linked_pack = carbon_pack(&json["modpack"]);
+
+    let mut settings = ExternalSettings {
+        mem_max: super::json_memory(&config["memory"]["max_mb"]),
+        jvm_args: super::json_text(&config["extra_java_args"]),
+        hook_pre: super::json_text(&json["pre_launch_hook"]),
+        hook_wrapper: super::json_text(&json["wrapper_command"]),
+        hook_post: super::json_text(&json["post_exit_hook"]),
+        ..ExternalSettings::default()
+    };
+    if let Some(java) = config["java_override"]["Path"].as_str() {
+        settings.java_major = java::major_from_install(Path::new(java)).await;
+    }
+    instance.settings = settings;
+    Some(instance)
+}
+
+fn carbon_pack(pack: &Value) -> Option<LinkedPack> {
+    let provider = match pack["platform"].as_str()? {
+        "Curseforge" | "CurseForge" => ProviderId::CurseForge,
+        "Modrinth" => ProviderId::Modrinth,
+        _ => return None,
+    };
+    let version_id =
+        super::json_id(&pack["file_id"]).or_else(|| super::json_id(&pack["version_id"]))?;
+    Some(LinkedPack {
+        provider,
+        project_id: super::json_id(&pack["project_id"])?,
+        version_id,
+    })
+}
+
+/// Electron's `appData`: Roaming on Windows, Application Support on macOS,
+/// `~/.config` on Linux
+pub fn default_legacy_root() -> Option<PathBuf> {
+    let dirs = directories::BaseDirs::new()?;
+    #[cfg(target_os = "linux")]
+    let base = dirs.config_dir().join(LEGACY_DIR);
+    #[cfg(not(target_os = "linux"))]
+    let base = dirs.data_dir().join(LEGACY_DIR);
+    let root = std::fs::read_to_string(base.join("override.data"))
+        .ok()
+        .map(|text| PathBuf::from(text.trim()))
+        .filter(|dir| dir.is_absolute() && dir.is_dir())
+        .unwrap_or(base);
+    looks_like_legacy_root(&root).then_some(root)
+}
+
+pub fn looks_like_legacy_root(root: &Path) -> bool {
+    let instances = root.join("instances");
+    instances.is_dir()
+        && std::fs::read_dir(&instances).is_ok_and(|mut entries| {
+            entries.any(|entry| {
+                entry.is_ok_and(|entry| {
+                    let config = entry.path().join("config.json");
+                    config.is_file() && !entry.path().join("instance.json").exists()
+                })
+            })
+        })
+}
+
+#[tracing::instrument]
+pub async fn detect_legacy_at(root: &Path) -> LauncherResult<Option<ExternalDetection>> {
+    if !looks_like_legacy_root(root) {
+        return Ok(None);
+    }
+
+    let mut instances = Vec::new();
+    for dir in super::subfolders(&root.join("instances")).await {
+        if dir.join("installing.lock").exists() {
+            continue;
+        }
+        let Some(json) = super::read_json_file(&dir.join("config.json")).await else {
+            continue;
+        };
+        if let Some(instance) = read_legacy_instance(&dir, &json).await {
+            instances.push(instance);
+        }
+    }
+    Ok(Some(ExternalDetection::by_name(
+        ExternalLauncher::GdLauncherLegacy,
+        root,
+        instances,
+    )))
+}
+
+async fn read_legacy_instance(dir: &Path, json: &Value) -> Option<ExternalInstance> {
+    let loader = &json["loader"];
+    let mc_version = loader["mcVersion"].as_str()?.to_string();
+    let name = dir.file_name()?.to_string_lossy().into_owned();
+    let mut instance = ExternalInstance::blank(
+        ExternalLauncher::GdLauncherLegacy,
+        name.clone(),
+        name,
+        dir.to_path_buf(),
+        mc_version.clone(),
+    );
+
+    let kind = loader["loaderType"].as_str().unwrap_or("vanilla");
+    instance.set_loader(kind, loader["loaderVersion"].as_str());
+
+    instance.icon = json["background"]
+        .as_str()
+        .filter(|icon| !icon.contains(['/', '\\']))
+        .map(|icon| dir.join(icon))
+        .filter(|icon| icon.is_file());
+    instance.notes = super::json_text(&json["notes"]);
+    // Counted in minutes
+    instance.played_secs = json["timePlayed"].as_u64().unwrap_or(0) * 60;
+    instance.hints.last_played = super::parse_time(&json["lastPlayed"]);
+    if loader["source"].as_str() == Some("curseforge") {
+        instance.linked_pack = LinkedPack::from_ids(
+            ProviderId::CurseForge,
+            &loader["projectID"],
+            &loader["fileID"],
+        );
+    }
+    instance.layout.exclude = LEGACY_EXCLUDE.iter().map(|s| (*s).to_string()).collect();
+
+    let jvm_args = match &json["javaArgs"] {
+        Value::String(args) => Some(args.trim().to_string()),
+        Value::Array(args) => Some(
+            args.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+        _ => None,
+    }
+    .filter(|args| !args.is_empty());
+    let resolution = match (
+        json["resolution"]["width"].as_u64(),
+        json["resolution"]["height"].as_u64(),
+    ) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => u32::try_from(w).ok().zip(u32::try_from(h).ok()),
+        _ => None,
+    };
+    let mut settings = ExternalSettings {
+        mem_max: super::json_memory(&json["javaMemory"]),
+        jvm_args,
+        resolution,
+        ..ExternalSettings::default()
+    };
+    settings.java_major = java::major_named(&json["customJavaPath"]).await;
+    instance.settings = settings;
+    Some(instance)
+}
