@@ -248,6 +248,18 @@ fn other_entries(instance: &ExternalInstance) -> Vec<PathBuf> {
     found
 }
 
+/// What one of [`Part::Other`]'s locations is called on the import screens
+/// and in [`ImportChoices::leave_out`](super::ImportChoices::leave_out): its
+/// path inside the game folder it came from
+pub(super) fn other_name(instance: &ExternalInstance, location: &Path) -> String {
+    std::iter::once(&instance.game_dir)
+        .chain(&instance.layout.shared_dir)
+        .find_map(|root| location.strip_prefix(root).ok())
+        .unwrap_or(location)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PartSet(u16);
 
