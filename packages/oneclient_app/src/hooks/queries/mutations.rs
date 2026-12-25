@@ -190,7 +190,7 @@ pub(crate) async fn turn_on_bundles(
     cluster_id: ClusterId,
     selected: Option<&[String]>,
 ) -> Option<String> {
-    match state.clusters.set_takes_bundles(cluster_id).await {
+    match state.clusters.set_takes_bundles(cluster_id, true).await {
         Ok(cluster) => {
             let failure = set_up_bundles(state, &cluster, selected).await;
             oneclient_content::modpacks::recheck_duplicates(

@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use interfrost::api::minecraft::VersionInfo;
 use oneclient_cluster::profiles::{
     clusters_pinned_to_java, get_profile_or_default, list_named_profiles,
@@ -14,18 +12,41 @@ use crate::state::LauncherState;
 
 #[tracing::instrument(skip(state, progress))]
 pub async fn apply_bundle_java_override(
-    state: &Arc<LauncherState>,
+    state: &LauncherState,
     cluster_id: i64,
     search_for_java: bool,
     auto_install_java: bool,
     progress: Option<&GroupedProgressSession>,
 ) -> LauncherResult<()> {
-    let db = &state.services.db;
     let cluster = state.clusters.get(cluster_id).await?;
+    if !cluster.uses_bundles() {
+        return Ok(());
+    }
+    apply_for_cluster(
+        state,
+        &cluster,
+        search_for_java,
+        auto_install_java,
+        progress,
+    )
+    .await
+}
+
+/// For an instance whose bundles were just installed, whether or not it
+/// counts as taking them yet
+pub(super) async fn apply_for_cluster(
+    state: &LauncherState,
+    cluster: &Cluster,
+    search_for_java: bool,
+    auto_install_java: bool,
+    progress: Option<&GroupedProgressSession>,
+) -> LauncherResult<()> {
+    let cluster_id = cluster.id;
+    let db = &state.services.db;
     let Some(profile_name) = cluster.setting_profile_name.as_deref() else {
         return Ok(());
     };
-    let Some((bundle, major)) = bundle_java_major(state, &cluster).await? else {
+    let Some((bundle, major)) = taken_java_major(state, cluster).await? else {
         return Ok(());
     };
     let bundle = bundle.as_str();
@@ -54,6 +75,9 @@ pub async fn apply_bundle_java_override(
                 auto_install_java,
                 progress,
             )
+            .await?;
+
+        oneclient_db::dao::cluster_feature::record_java(db, cluster_id, &runtime.absolute_path)
             .await?;
 
         state
@@ -94,13 +118,19 @@ pub async fn apply_bundle_java_override(
 }
 
 pub(crate) async fn bundle_java_major(
-    state: &Arc<LauncherState>,
+    state: &LauncherState,
     cluster: &Cluster,
 ) -> LauncherResult<Option<(String, u32)>> {
     if !cluster.uses_bundles() {
         return Ok(None);
     }
+    taken_java_major(state, cluster).await
+}
 
+async fn taken_java_major(
+    state: &LauncherState,
+    cluster: &Cluster,
+) -> LauncherResult<Option<(String, u32)>> {
     let archives = state
         .bundles
         .archives_for(
@@ -150,7 +180,7 @@ pub(crate) async fn bundle_java_major(
 }
 
 pub(crate) async fn effective_java_major(
-    state: &Arc<LauncherState>,
+    state: &LauncherState,
     cluster: &Cluster,
     info: &VersionInfo,
 ) -> Option<u32> {

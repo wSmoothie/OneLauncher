@@ -75,8 +75,12 @@ impl ClusterManager {
     }
 
     #[tracing::instrument(level = "debug", skip(self))]
-    pub async fn set_takes_bundles(&self, cluster_id: ClusterId) -> ClusterResult<Cluster> {
-        cluster_dao::set_takes_bundles(&self.db, cluster_id).await?;
+    pub async fn set_takes_bundles(
+        &self,
+        cluster_id: ClusterId,
+        on: bool,
+    ) -> ClusterResult<Cluster> {
+        cluster_dao::set_takes_bundles(&self.db, cluster_id, on).await?;
         let cluster = self.get(cluster_id).await?;
         if let Ok(dir) = cluster.dir() {
             crate::identity::write(&dir, &identity_of(&cluster)).await;
@@ -336,6 +340,17 @@ impl ClusterManager {
             tracing::info!(cluster_id = cluster.id, "restored the instance file");
         }
         Ok(())
+    }
+
+    pub async fn set_feature_loader(
+        &self,
+        cluster_id: ClusterId,
+        loader: oneclient_common::domain::GameLoader,
+        version: Option<&str>,
+        stage: ClusterStage,
+    ) -> ClusterResult<()> {
+        cluster_dao::set_loader(&self.db, cluster_id, loader as i64, version, stage as i64).await?;
+        self.refresh_identity(cluster_id).await
     }
 
     pub async fn refresh_identity(&self, cluster_id: ClusterId) -> ClusterResult<()> {
@@ -946,7 +961,7 @@ async fn duplicate_rows(
         .await?;
     }
     if source.takes_bundles {
-        cluster_dao::set_takes_bundles(db, row.id).await?;
+        cluster_dao::set_takes_bundles(db, row.id, true).await?;
     }
     cluster_dao::copy_content_state(db, source.id, row.id).await?;
 
@@ -1319,7 +1334,9 @@ mod tests {
         )
         .await
         .unwrap();
-        cluster_dao::set_takes_bundles(&db, row.id).await.unwrap();
+        cluster_dao::set_takes_bundles(&db, row.id, true)
+            .await
+            .unwrap();
         sqlx::query("INSERT INTO cluster_flags (cluster_id, key, value) VALUES (?, 'k', 'v')")
             .bind(row.id)
             .execute(&db)

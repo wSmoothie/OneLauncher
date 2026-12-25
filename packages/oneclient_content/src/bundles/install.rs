@@ -27,7 +27,7 @@ use crate::packages::dependencies::artifact_path;
 use crate::packages::read_jar_dependencies;
 use crate::packages::store::{
     CachedCopy, DownloadMeta, LiveSync, OldVersions, PackageStore, cached_copy, drop_unmanaged_mod,
-    evict_if_unused, sharing_with, try_unlink_materialized,
+    evict_if_unused, sharing_with, unlink_materialized,
 };
 use crate::packages::types::{ExternalFile, LinkedArtifactInfo, VersionDetail};
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
@@ -68,7 +68,11 @@ pub fn wanted_bundle_files<'a>(
         .collect()
 }
 
-fn wants_file(file: &BundleFile, user_override: Option<OverrideType>, taken: bool) -> bool {
+pub(super) fn wants_file(
+    file: &BundleFile,
+    user_override: Option<OverrideType>,
+    taken: bool,
+) -> bool {
     if taken {
         effective_enabled(file, user_override)
     } else {
@@ -414,7 +418,7 @@ pub async fn install_package_from_bundle(
     Ok(hash)
 }
 
-async fn resolve_bundle_version(
+pub(super) async fn resolve_bundle_version(
     provider: ProviderId,
     project_id: &str,
     version_id: &str,
@@ -647,8 +651,24 @@ pub async fn extract_bundle_overrides_for_cluster(
     ctx: &ContentCtx,
 ) -> ContentResult<()> {
     let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
-    overrides::sync_bundle_overrides(&archive.bundle.path, &archive.manifest.name, &cluster, None)
+    if feature_managed(cluster_id, ctx).await? {
+        oneclient_db::dao::cluster_feature::record_bundle(
+            &ctx.db,
+            cluster_id,
+            &archive.manifest.name,
+        )
         .await?;
+        overrides::sync_feature_overrides(&archive.bundle.path, &archive.manifest.name, &cluster)
+            .await?;
+    } else {
+        overrides::sync_bundle_overrides(
+            &archive.bundle.path,
+            &archive.manifest.name,
+            &cluster,
+            None,
+        )
+        .await?;
+    }
     Ok(())
 }
 
@@ -677,6 +697,20 @@ pub async fn install_bundle(
         .iter()
         .find(|a| a.manifest.name == bundle_name)
         .ok_or(BundleError::NotFound(bundle_name.to_string()))?;
+
+    if feature_managed(cluster_id, ctx).await? {
+        return super::feature_install::install(
+            cluster_id,
+            bundles,
+            &archives,
+            Some(bundle_name),
+            None,
+            ctx,
+            None,
+        )
+        .await
+        .map(|(installed, _)| installed);
+    }
 
     let meta = bundles.download_meta(&cluster).await;
     let installed = install_enabled_bundle_files(
@@ -953,7 +987,9 @@ pub(crate) async fn outdated_user_copies(
     ctx: &ContentCtx,
 ) -> ContentResult<std::collections::HashSet<String>> {
     let mut outdated = std::collections::HashSet::new();
-    if bisect_dao::is_active(&ctx.db, cluster_id).await? {
+    // Features added to a player's own instance never replace their mods
+    if bisect_dao::is_active(&ctx.db, cluster_id).await? || feature_managed(cluster_id, ctx).await?
+    {
         return Ok(outdated);
     }
 
@@ -1093,8 +1129,11 @@ async fn heal_bundle_activity_among(
     archives: &[BundleArchive],
     ctx: &ContentCtx,
 ) -> ContentResult<()> {
-    clear_reconciler_disables(cluster_id, archives, ctx).await?;
-    adopt_external_ids(cluster_id, archives, ctx).await?;
+    let protected = feature_managed(cluster_id, ctx).await?;
+    if !protected {
+        clear_reconciler_disables(cluster_id, archives, ctx).await?;
+        adopt_external_ids(cluster_id, archives, ctx).await?;
+    }
     clear_stale_disables(cluster_id, ctx).await?;
 
     let tracked = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id).await?;
@@ -1483,7 +1522,7 @@ pub(crate) async fn install_bundle_files(
         .await
 }
 
-fn file_child(
+pub(super) fn file_child(
     file: &BundleFile,
     progress: Option<&GroupedProgressSession>,
 ) -> Option<GroupedProgressChild> {
@@ -1880,6 +1919,12 @@ pub(crate) async fn bundle_cluster(
     Ok(cluster.uses_bundles().then_some(cluster))
 }
 
+pub(super) async fn feature_managed(cluster_id: i64, ctx: &ContentCtx) -> ContentResult<bool> {
+    Ok(oneclient_db::dao::cluster_feature::get(&ctx.db, cluster_id)
+        .await?
+        .is_some())
+}
+
 /// How long to wait for bundles the instance never had before asking. Longest while
 /// it has no bundle files at all, so it doesn't start with an empty mods folder
 pub async fn first_install_budget(cluster_id: i64, ctx: &ContentCtx) -> ContentResult<Duration> {
@@ -1949,6 +1994,19 @@ pub async fn install_cluster_bundles_until(
         archives = bundles
             .retired_archives_for(ctx, &cluster.mc_version, loader)
             .await?;
+    }
+    if feature_managed(cluster_id, ctx).await? {
+        return super::feature_install::install(
+            cluster_id,
+            bundles,
+            &archives,
+            None,
+            progress,
+            ctx,
+            first_install,
+        )
+        .await
+        .map(|(_, missing)| missing);
     }
     tracing::info!(
         cluster_id,
@@ -2218,7 +2276,7 @@ pub async fn detach_undo_artifacts(
     Ok(true)
 }
 
-async fn removable_content_type(
+pub(super) async fn removable_content_type(
     cluster_id: i64,
     hash: &str,
     ctx: &ContentCtx,
@@ -2242,7 +2300,8 @@ async fn finish_detach(
         (Some(content_type), Some(link)) => {
             let name = &link.cluster_file_name;
             drop_unmanaged_mod(cluster, content_type, name, hash, &ctx.db).await;
-            try_unlink_materialized(cluster, content_type, name, &ctx.db).await
+            let expected = (cluster.is_isolated() && cluster.uses_bundles()).then_some(hash);
+            unlink_materialized(cluster, content_type, name, &ctx.db, expected).await
                 == LiveSync::Deferred
         }
         _ => false,

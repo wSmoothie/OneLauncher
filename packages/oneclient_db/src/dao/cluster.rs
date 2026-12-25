@@ -259,8 +259,26 @@ pub async fn set_stage(pool: &SqlitePool, id: i64, stage: i64) -> Result<Cluster
     .await
 }
 
-pub async fn set_takes_bundles(pool: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE clusters SET takes_bundles = 1 WHERE id = ?")
+pub async fn set_takes_bundles(pool: &SqlitePool, id: i64, on: bool) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE clusters SET takes_bundles = ? WHERE id = ?")
+        .bind(on)
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn set_loader(
+    pool: &SqlitePool,
+    id: i64,
+    loader: i64,
+    version: Option<&str>,
+    stage: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE clusters SET mc_loader = ?, mc_loader_version = ?, stage = ? WHERE id = ?")
+        .bind(loader)
+        .bind(version)
+        .bind(stage)
         .bind(id)
         .execute(pool)
         .await?;
@@ -395,6 +413,16 @@ pub async fn copy_content_state(pool: &SqlitePool, from: i64, to: i64) -> Result
         SELECT ?, hash, provider, project_id, installed_version_id, installed_version_name, latest_version_id, latest_version_name, display_name, checked_at, skipped FROM browser_package_updates WHERE cluster_id = ?"#,
         r#"INSERT INTO release_migration_waitlist (target_cluster_id, provider, project_id, content_type, source_hash, display_name, added_at, expires_at, enabled)
         SELECT ?, provider, project_id, content_type, source_hash, display_name, added_at, expires_at, enabled FROM release_migration_waitlist WHERE target_cluster_id = ?"#,
+        // Which mods and settings the features brought, so they can be turned
+        // off in the copy too. The copy has its own settings profile
+        r#"INSERT INTO cluster_feature_state (cluster_id, java_before, java_set, java_profile, loader_before, loader_version_before, loader_set, stage_before, phase)
+        SELECT ?1, java_before, java_set, CASE WHEN java_profile IS NOT NULL THEN (SELECT setting_profile_name FROM clusters WHERE id = ?1) END, loader_before, loader_version_before, loader_set, stage_before, phase FROM cluster_feature_state WHERE cluster_id = ?2"#,
+        r#"INSERT INTO cluster_feature_existing_artifacts (cluster_id, hash, enabled)
+        SELECT ?, hash, enabled FROM cluster_feature_existing_artifacts WHERE cluster_id = ?"#,
+        r#"INSERT INTO cluster_feature_displaced_packages (cluster_id, bundle_name, package_id, previous_override)
+        SELECT ?, bundle_name, package_id, previous_override FROM cluster_feature_displaced_packages WHERE cluster_id = ?"#,
+        r#"INSERT INTO cluster_feature_bundle_names (cluster_id, name)
+        SELECT ?, name FROM cluster_feature_bundle_names WHERE cluster_id = ?"#,
     ] {
         sqlx::query(statement)
             .bind(to)
@@ -498,11 +526,15 @@ mod tests {
         assert!(modded.is_isolated());
         assert!(!modded.uses_bundles());
 
-        set_takes_bundles(&pool, seeded.id).await.unwrap();
+        set_takes_bundles(&pool, seeded.id, true).await.unwrap();
 
         let improved = get_by_id(&pool, seeded.id).await.unwrap().unwrap();
         assert!(improved.is_isolated());
         assert!(improved.uses_bundles());
+
+        set_takes_bundles(&pool, seeded.id, false).await.unwrap();
+        let plain = get_by_id(&pool, seeded.id).await.unwrap().unwrap();
+        assert!(!plain.uses_bundles());
     }
 
     #[tokio::test]

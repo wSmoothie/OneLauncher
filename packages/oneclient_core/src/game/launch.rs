@@ -340,7 +340,7 @@ async fn start(
         }
     }
 
-    let existing = state.clusters.get(cluster_id).await?;
+    let mut existing = state.clusters.get(cluster_id).await?;
     if let Some(group) = existing.missing_shared_group() {
         return Err(GameError::SharedFolderMissing(group).into());
     }
@@ -372,6 +372,10 @@ async fn start(
             let name = running_cluster_name(state, other).await;
             return Err(GameError::SharedDirectoryBusy(name).into());
         }
+    }
+
+    if crate::clusters::features::recover_before_launch(state, &existing).await? {
+        existing = state.clusters.get(cluster_id).await?;
     }
 
     match state.clusters.mark_played(cluster_id).await {

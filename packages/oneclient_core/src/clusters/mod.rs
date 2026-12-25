@@ -1,4 +1,5 @@
 mod bundle_setup;
+pub mod features;
 pub(crate) mod java_override;
 mod last_account;
 mod loader_update;

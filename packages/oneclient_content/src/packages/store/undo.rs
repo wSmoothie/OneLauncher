@@ -102,6 +102,65 @@ impl LocalModRequirements {
     }
 }
 
+/// Which of the `leaving` mods the rest of the instance still requires. A jar
+/// that can't be read asks for nothing here, or it would hold on to them all
+pub async fn still_required(
+    cluster_id: i64,
+    leaving: &HashSet<String>,
+    ctx: &ContentCtx,
+) -> ContentResult<HashSet<String>> {
+    let LocalModRequirements {
+        mut survivors,
+        linked,
+    } = LocalModRequirements::load(cluster_id, ctx).await?;
+    // A mod switched off still wants its libraries, but supplies none
+    let enabled: HashSet<_> = artifacts::list_cluster_artifacts_detailed(&ctx.db, cluster_id)
+        .await?
+        .into_iter()
+        .filter(|link| link.enabled != 0)
+        .map(|link| link.hash)
+        .collect();
+    // Many mods ship a few parts of a library such as Fabric API, often older
+    // ones: what counts is the mod that is the library, or ships the most of it
+    let supplies = |m: &JarDependencies, id: &String| {
+        if m.provides.contains(id) {
+            usize::MAX
+        } else if m.bundled.contains(id) {
+            m.bundled.len()
+        } else {
+            0
+        }
+    };
+    let mut going = HashMap::new();
+    let mut staying = Vec::new();
+    for (hash, metadata) in linked {
+        if leaving.contains(&hash) {
+            going.extend(metadata.map(|m| (hash, m)));
+        } else {
+            staying.extend(metadata.clone().filter(|_| enabled.contains(&hash)));
+            survivors.record(metadata);
+        }
+    }
+    let mut kept = HashSet::new();
+    let mut asked: Vec<String> = survivors.required.into_iter().collect();
+    while let Some(id) = asked.pop() {
+        let there = staying.iter().map(|m| supplies(m, &id)).max().unwrap_or(0);
+        let library = going
+            .iter()
+            .max_by_key(|(_, m)| supplies(m, &id))
+            .filter(|(_, m)| supplies(m, &id) > there)
+            .map(|(hash, _)| hash.clone());
+        if let Some(hash) = library
+            && let Some(metadata) = going.remove(&hash)
+        {
+            asked.extend(metadata.requires.iter().cloned());
+            staying.push(metadata);
+            kept.insert(hash);
+        }
+    }
+    Ok(kept)
+}
+
 async fn cached_jar_dependencies(
     hash: &str,
     ctx: &ContentCtx,
@@ -210,6 +269,10 @@ async fn scan_local_jars(
                 continue;
             }
 
+            // The game skips a link to a file that is gone
+            if !polyio::try_exists(&path).await? {
+                continue;
+            }
             let hash = polyio::normalize_hash(&polyio::sha1_file(&path).await?);
             if checked.contains(&hash) {
                 continue;
