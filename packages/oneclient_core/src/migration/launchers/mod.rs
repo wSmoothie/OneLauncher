@@ -13,24 +13,33 @@ mod art;
 mod art_lunar;
 mod art_prism;
 pub mod atlauncher;
+pub mod badlion;
 mod block_icon;
 pub mod crystal;
 pub mod curseforge;
 pub mod dawn;
+pub mod feather;
 pub mod ftb_app;
 pub mod gdlauncher;
+pub mod hmcl;
 mod import;
 mod ini;
 mod java;
+pub mod labymod;
 pub mod lunar;
 pub mod minecraft_launcher;
 pub mod modrinth_app;
 mod nbt_peek;
+pub mod norisk;
 mod parts;
+pub mod pcl;
+pub mod pojav;
 pub mod polymerium;
 pub mod prism;
 mod screen;
+pub mod sklauncher;
 pub mod technic;
+pub mod tlauncher;
 mod version_json;
 pub mod xmcl;
 
@@ -70,6 +79,17 @@ pub enum ExternalLauncher {
     Technic,
     Xmcl,
     Polymerium,
+    Hmcl,
+    Pcl,
+    BakaXl,
+    TLauncher,
+    LegacyLauncher,
+    SkLauncher,
+    Pojav,
+    Badlion,
+    Feather,
+    LabyMod,
+    NoRisk,
     Crystal,
 }
 
@@ -90,6 +110,17 @@ impl ExternalLauncher {
         Self::Technic,
         Self::Xmcl,
         Self::Polymerium,
+        Self::Hmcl,
+        Self::Pcl,
+        Self::BakaXl,
+        Self::TLauncher,
+        Self::LegacyLauncher,
+        Self::SkLauncher,
+        Self::Pojav,
+        Self::Badlion,
+        Self::Feather,
+        Self::LabyMod,
+        Self::NoRisk,
         Self::Crystal,
     ];
 
@@ -110,6 +141,17 @@ impl ExternalLauncher {
             Self::Technic => "technic",
             Self::Xmcl => "xmcl",
             Self::Polymerium => "polymerium",
+            Self::Hmcl => "hmcl",
+            Self::Pcl => "pcl",
+            Self::BakaXl => "bakaxl",
+            Self::TLauncher => "tlauncher",
+            Self::LegacyLauncher => "legacy_launcher",
+            Self::SkLauncher => "sklauncher",
+            Self::Pojav => "pojav",
+            Self::Badlion => "badlion",
+            Self::Feather => "feather",
+            Self::LabyMod => "labymod",
+            Self::NoRisk => "norisk",
             Self::Crystal => "crystal",
         }
     }
@@ -131,6 +173,17 @@ impl ExternalLauncher {
             Self::Technic => "Technic Launcher",
             Self::Xmcl => "X Minecraft Launcher",
             Self::Polymerium => "Polymerium",
+            Self::Hmcl => "HMCL",
+            Self::Pcl => "PCL",
+            Self::BakaXl => "BakaXL",
+            Self::TLauncher => "TLauncher",
+            Self::LegacyLauncher => "Legacy Launcher",
+            Self::SkLauncher => "SKLauncher",
+            Self::Pojav => "PojavLauncher",
+            Self::Badlion => "Badlion Client",
+            Self::Feather => "Feather Client",
+            Self::LabyMod => "LabyMod",
+            Self::NoRisk => "NoRisk Client",
             Self::Crystal => "Crystal Launcher",
         }
     }
@@ -142,7 +195,11 @@ impl ExternalLauncher {
     pub fn kind(self) -> SourceKind {
         match self {
             Self::Lunar
-            | Self::Dawn => SourceKind::Client,
+            | Self::Dawn
+            | Self::Feather
+            | Self::Badlion
+            | Self::LabyMod
+            | Self::NoRisk => SourceKind::Client,
             // The Minecraft Launcher and its look-alikes run versions and
             // loaders the player picked and add no features of their own;
             // their vanilla installs still go into OneClient's versions per
@@ -160,6 +217,13 @@ impl ExternalLauncher {
             | Self::Technic
             | Self::Xmcl
             | Self::Polymerium
+            | Self::Hmcl
+            | Self::Pcl
+            | Self::BakaXl
+            | Self::TLauncher
+            | Self::LegacyLauncher
+            | Self::SkLauncher
+            | Self::Pojav
             | Self::Crystal => SourceKind::Launcher,
         }
     }
@@ -430,6 +494,15 @@ impl ExternalDetection {
         Self::found(launcher, root, instances)
     }
 
+    pub(super) fn by_last_played(
+        launcher: ExternalLauncher,
+        root: &Path,
+        mut instances: Vec<ExternalInstance>,
+    ) -> Self {
+        instances.sort_by_key(|instance| std::cmp::Reverse(instance.hints.last_played));
+        Self::found(launcher, root, instances)
+    }
+
     fn found(launcher: ExternalLauncher, root: &Path, instances: Vec<ExternalInstance>) -> Self {
         tracing::info!(
             instances = instances.len(),
@@ -536,6 +609,8 @@ pub async fn detect_all() -> Vec<ExternalDetection> {
         };
     }
 
+    detect!(Badlion, badlion::default_root, badlion::detect_at);
+    detect!(Feather, feather::default_root, feather::detect_at);
     detect!(CurseForge, curseforge::default_roots, curseforge::detect_at);
     detect!(AtLauncher, atlauncher::default_roots, atlauncher::detect_at);
     detect!(GdLauncher, gdlauncher::default_root, gdlauncher::detect_at);
@@ -546,9 +621,21 @@ pub async fn detect_all() -> Vec<ExternalDetection> {
     );
     detect!(FtbApp, ftb_app::default_roots, ftb_app::detect_at);
     detect!(Technic, technic::default_root, technic::detect_at);
+    detect!(LabyMod, labymod::default_roots, labymod::detect_at);
+    detect!(NoRisk, norisk::default_root, norisk::detect_at);
     detect!(Xmcl, xmcl::default_root, xmcl::detect_at);
     detect!(Polymerium, polymerium::default_roots, polymerium::detect_at);
     detect!(Crystal, crystal::default_roots, crystal::detect_at);
+    detect!(TLauncher, tlauncher::default_root, tlauncher::detect_at);
+    detect!(
+        LegacyLauncher,
+        tlauncher::default_legacy_roots,
+        tlauncher::detect_legacy_at
+    );
+    detect!(SkLauncher, sklauncher::default_roots, sklauncher::detect_at);
+    detect!(Hmcl, hmcl::default_roots, hmcl::detect_at);
+    detect!(Pcl, pcl::default_roots, pcl::detect_at);
+    drop_borrowed_profiles(&mut found);
 
     for detection in &mut found {
         for instance in &mut detection.instances {
@@ -558,6 +645,35 @@ pub async fn detect_all() -> Vec<ExternalDetection> {
     }
 
     found
+}
+
+/// SKLauncher 3 writes its profiles into the Minecraft Launcher's
+/// `launcher_profiles.json`; unless that launcher was signed in to there as
+/// well, those profiles are SKLauncher's and listed once, under it
+fn drop_borrowed_profiles(found: &mut Vec<ExternalDetection>) {
+    let borrowed: Vec<PathBuf> = found
+        .iter()
+        .filter(|d| d.launcher == ExternalLauncher::SkLauncher)
+        .filter_map(|d| d.root.parent().map(Path::to_path_buf))
+        .collect();
+    found.retain(|d| {
+        d.launcher != ExternalLauncher::MinecraftLauncher
+            || !borrowed.iter().any(|mc| same_folder(mc, &d.root))
+            || mojang_signed_in(&d.root)
+    });
+}
+
+/// The Minecraft Launcher leaves its account files behind once used
+fn mojang_signed_in(game_dir: &Path) -> bool {
+    std::fs::read_dir(game_dir).is_ok_and(|mut entries| {
+        entries.any(|entry| {
+            entry.is_ok_and(|e| {
+                let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+                name.starts_with("launcher_accounts")
+                    || name.starts_with("launcher_msa_credentials")
+            })
+        })
+    })
 }
 
 fn push_detection(
@@ -596,6 +712,10 @@ pub async fn detect_folder(root: PathBuf) -> LauncherResult<Option<ExternalDetec
         lunar::detect_at(&root).await?
     } else if dawn::looks_like_root(&root) {
         dawn::detect_at(&root).await?
+    } else if badlion::looks_like_root(&root) {
+        badlion::detect_at(&root).await?
+    } else if feather::looks_like_root(&root) {
+        feather::detect_at(&root).await?
     } else if gdlauncher::looks_like_root(&root) {
         gdlauncher::detect_at(&root).await?
     } else if atlauncher::looks_like_root(&root) {
@@ -608,12 +728,32 @@ pub async fn detect_folder(root: PathBuf) -> LauncherResult<Option<ExternalDetec
         curseforge::detect_at(&root).await?
     } else if gdlauncher::looks_like_legacy_root(&root) {
         gdlauncher::detect_legacy_at(&root).await?
+    } else if norisk::looks_like_root(&root) {
+        norisk::detect_at(&root).await?
     } else if xmcl::looks_like_root(&root) {
         xmcl::detect_at(&root).await?
+    } else if labymod::looks_like_root(&root)
+        && let Some(detection) = labymod::detect_at(&root).await?
+    {
+        Some(detection)
     } else if polymerium::looks_like_root(&root) {
         polymerium::detect_at(&root).await?
     } else if crystal::looks_like_root(&root) {
         crystal::detect_at(&root).await?
+    } else if tlauncher::looks_like_root(&root) {
+        tlauncher::detect_at(&root).await?
+    } else if tlauncher::looks_like_legacy_root(&root) {
+        tlauncher::detect_legacy_at(&root).await?
+    } else if sklauncher::looks_like_root(&root) {
+        sklauncher::detect_at(&root).await?
+    } else if pojav::looks_like_root(&root) {
+        pojav::detect_at(&root).await?
+    } else if pcl::looks_like_bakaxl_root(&root) {
+        pcl::detect_bakaxl_at(&root).await?
+    } else if hmcl::looks_like_root(&root) {
+        hmcl::detect_at(&root).await?
+    } else if pcl::looks_like_root(&root) {
+        pcl::detect_at(&root).await?
     } else if minecraft_launcher::looks_like_root(&root) {
         minecraft_launcher::detect_at(&root).await?
     } else {

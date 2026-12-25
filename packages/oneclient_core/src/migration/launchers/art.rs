@@ -37,9 +37,9 @@ pub(super) async fn fill(detection: &mut ExternalDetection) {
                 }
             }
         }
-        ExternalLauncher::Dawn => {
+        ExternalLauncher::Dawn | ExternalLauncher::Feather => {
             // Dawn draws every profile on the same banner unless it has its
-            // own
+            // own, and Feather's players are on Dawn now
             if let Some(banner) = dawn::profile_banner(&cache.join("dawn")).await {
                 for instance in &mut detection.instances {
                     instance.hints.banner.get_or_insert_with(|| banner.clone());
