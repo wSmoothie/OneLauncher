@@ -35,6 +35,10 @@ pub fn toggle(value: State<bool>) -> impl IntoElement {
         value,
         on_press: (move |()| v.toggle()).into(),
         disabled: false,
+        focus_id: None,
+        roomy: false,
+        name: None,
+        description: None,
     }
 }
 
@@ -44,6 +48,10 @@ pub fn toggle_disabled(value: State<bool>) -> impl IntoElement {
         value,
         on_press: (|()| {}).into(),
         disabled: true,
+        focus_id: None,
+        roomy: false,
+        name: None,
+        description: None,
     }
 }
 
@@ -52,6 +60,10 @@ pub fn toggle_controlled(on: bool, on_toggle: EventHandler<()>) -> ToggleControl
         on,
         on_toggle,
         disabled: false,
+        focus_id: None,
+        roomy: false,
+        name: None,
+        description: None,
     }
 }
 
@@ -60,11 +72,37 @@ pub struct ToggleControlled {
     on: bool,
     on_toggle: EventHandler<()>,
     disabled: bool,
+    focus_id: Option<AccessibilityId>,
+    roomy: bool,
+    name: Option<String>,
+    description: Option<String>,
 }
 
 impl ToggleControlled {
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    pub fn focus_id(mut self, id: AccessibilityId) -> Self {
+        self.focus_id = Some(id);
+        self
+    }
+
+    pub fn roomy(mut self) -> Self {
+        self.roomy = true;
+        self
+    }
+
+    /// What the switch turns on and off, for assistive technology: the
+    /// words beside it on screen
+    pub fn name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    pub fn description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
         self
     }
 }
@@ -77,6 +115,10 @@ impl Component for ToggleControlled {
             value,
             on_press: self.on_toggle.clone(),
             disabled: self.disabled,
+            focus_id: self.focus_id,
+            roomy: self.roomy,
+            name: self.name.clone(),
+            description: self.description.clone(),
         }
     }
 }
@@ -86,14 +128,20 @@ struct Switch {
     value: State<bool>,
     on_press: EventHandler<()>,
     disabled: bool,
+    focus_id: Option<AccessibilityId>,
+    roomy: bool,
+    name: Option<String>,
+    description: Option<String>,
 }
 
 /// A switch's state for assistive technology: its role, whether it is on,
-/// and whether it can be used
-fn switch_a11y(el: Rect, on: bool, enabled: bool) -> Rect {
+/// whether it can be used, and what it is called. Shared with switches drawn
+/// in a state they can't leave (locked on, or busy)
+pub fn switch_a11y(el: Rect, on: bool, enabled: bool, name: Option<String>) -> Rect {
     el.a11y_role(AccessibilityRole::Switch)
         .a11y_enabled(enabled)
         .a11y_builder(move |node| node.set_toggled(Toggled::from(on)))
+        .map(name, |el, name| el.a11y_alt(name))
 }
 
 impl Component for Switch {
@@ -103,7 +151,8 @@ impl Component for Switch {
         let on = *value.read();
         let disabled = self.disabled;
 
-        let a11y_id = use_a11y();
+        let own_id = use_a11y();
+        let a11y_id = self.focus_id.unwrap_or(own_id);
         let focus = use_focus(a11y_id);
 
         let knob_align = if on { Alignment::End } else { Alignment::Start };
@@ -145,10 +194,14 @@ impl Component for Switch {
         let switch = rect()
             .horizontal()
             .cross_align(Alignment::Center)
+            .maybe(self.roomy, |el| el.padding(Gaps::new_symmetric(5., 0.)))
             .spacing(8.)
             .a11y_id(a11y_id)
             .a11y_focusable(!disabled);
-        switch_a11y(switch, on, !disabled)
+        switch_a11y(switch, on, !disabled, self.name.clone())
+            .map(self.description.clone(), |el, description| {
+                el.a11y_builder(move |node| node.set_description(description))
+            })
             .maybe(!disabled, |el| {
                 el.cursor(CursorIcon::Pointer).on_press(move |_| {
                     on_press.call(());

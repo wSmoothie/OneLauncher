@@ -2,12 +2,13 @@ use freya::query::{Mutation, MutationCapability, QueriesStorage, UseMutation, us
 use oneclient_common::domain::{ContentType, GameLoader};
 use oneclient_content::packages::LiveSync;
 use oneclient_core::clusters::Cluster;
+use oneclient_core::clusters::features::{self, BundleSelection};
 use oneclient_db::models::{ClusterId, ClusterKind};
 use std::path::PathBuf;
 
 use super::bundles::{
     AvailableBundlesQuery, BundleOverridesQuery, BundleUpdatesQuery, BundlesWithStatusQuery,
-    ImportedModpacksQuery, ModpackSourcesQuery,
+    FeatureSupportQuery, ImportedModpacksQuery, ModpackSourcesQuery, OnboardingBundlesQuery,
 };
 use super::cluster_content::{
     ClusterContentQuery, FolderPacksQuery, MigratableRoutesQuery, ShadowedModsQuery,
@@ -32,6 +33,7 @@ async fn timed(step: &'static str, fut: impl std::future::Future<Output = ()>) {
 
 pub async fn invalidate_cluster_queries() {
     let started = std::time::Instant::now();
+    QueriesStorage::<FeatureSupportQuery>::invalidate_all().await;
     timed(
         "cluster_content",
         QueriesStorage::<ClusterContentQuery>::invalidate_all(),
@@ -55,6 +57,13 @@ pub async fn invalidate_cluster_queries() {
     timed(
         "bundles_with_status",
         QueriesStorage::<BundlesWithStatusQuery>::invalidate_all(),
+    )
+    .await;
+    // Onboarding can open before OneClient's own versions are created; without
+    // this its list stays empty and nothing can be matched to them
+    timed(
+        "onboarding_bundles",
+        QueriesStorage::<OnboardingBundlesQuery>::invalidate_all(),
     )
     .await;
     timed(
@@ -165,18 +174,13 @@ pub(crate) async fn take_bundles(
     state: &std::sync::Arc<oneclient_core::LauncherState>,
     cluster_id: ClusterId,
     name: &str,
+    batch: Option<(usize, usize)>,
     bundles: &[String],
 ) {
     if bundles.is_empty() {
         return;
     }
-    let state = state.clone();
-    let bundles = bundles.to_vec();
-    let failure = crate::launcher::off_ui(async move {
-        turn_on_bundles(&state, cluster_id, Some(&bundles)).await
-    })
-    .await;
-    if let Some(reason) = failure {
+    if let Err(reason) = set_up_bundles(state, cluster_id, name, batch, Some(bundles)).await {
         actions
             .notify(tf("oneclient.mutations.take_bundles_failed", &[&name]))
             .body(reason)
@@ -185,48 +189,41 @@ pub(crate) async fn take_bundles(
     }
 }
 
-pub(crate) async fn turn_on_bundles(
-    state: &std::sync::Arc<oneclient_core::LauncherState>,
-    cluster_id: ClusterId,
-    selected: Option<&[String]>,
-) -> Option<String> {
-    match state.clusters.set_takes_bundles(cluster_id, true).await {
-        Ok(cluster) => {
-            let failure = set_up_bundles(state, &cluster, selected).await;
-            oneclient_content::modpacks::recheck_duplicates(
-                cluster_id,
-                oneclient_content::modpacks::MODPACK_BUNDLE_NAME,
-                &state.services.content(),
-            )
-            .await;
-            failure
-        }
-        Err(err) => {
-            tracing::warn!(cluster_id, error = %err, "could not turn on bundles for the instance");
-            Some(err.to_string())
-        }
+pub(crate) fn setting_up_title(name: &str, batch: Option<(usize, usize)>) -> String {
+    match batch {
+        Some((position, total)) if total > 1 => tf(
+            "oneclient.mutations.setting_up_batch",
+            &[&name, &position, &total],
+        ),
+        _ => tf("oneclient.mutations.setting_up", &[&name]),
     }
 }
 
 async fn set_up_bundles(
     state: &std::sync::Arc<oneclient_core::LauncherState>,
-    cluster: &oneclient_core::clusters::Cluster,
+    cluster_id: ClusterId,
+    name: &str,
+    batch: Option<(usize, usize)>,
     selected: Option<&[String]>,
-) -> Option<String> {
-    let session = oneclient_events::GroupedProgressSession::start(
-        &state.services.events,
-        tf("oneclient.mutations.setting_up", &[&cluster.display_name()]),
-    );
-    let selected: Option<std::collections::HashSet<String>> =
-        selected.map(|selected| selected.iter().cloned().collect());
-    let failure =
-        oneclient_core::clusters::set_up_bundles(state, cluster, selected.as_ref(), &session).await;
-    if failure.is_none() {
-        session.finish();
-    } else {
-        session.abort();
-    }
-    failure
+) -> Result<(), String> {
+    let state = state.clone();
+    let title = setting_up_title(name, batch);
+    let selection = match selected {
+        Some(keys) => BundleSelection::Picked(keys.to_vec()),
+        _ => BundleSelection::Defaults,
+    };
+    crate::launcher::off_ui(async move {
+        let progress =
+            oneclient_events::GroupedProgressSession::start(&state.services.events, title);
+        let result = features::enable_with_progress(&state, cluster_id, selection, &progress).await;
+        if result.is_ok() {
+            progress.finish();
+        } else {
+            progress.abort();
+        }
+        result.map_err(|err| err.to_string())
+    })
+    .await
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -234,6 +231,10 @@ pub struct ClusterMutation;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub enum ClusterAction {
+    SetFeatures {
+        cluster_id: ClusterId,
+        on: bool,
+    },
     SetArtifactEnabled {
         cluster_id: ClusterId,
         hash: String,
@@ -424,6 +425,51 @@ impl ClusterMutation {
             _ if diagnosing => Err(oneclient_content::ContentError::InvalidData {
                 reason: t("oneclient.mutations.blocked.bisect_before_toggle").to_string(),
             }),
+            ClusterAction::SetFeatures { cluster_id, on } => {
+                let cluster = state
+                    .clusters
+                    .get(*cluster_id)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                let reason = if crate::hooks::update_check_running(*cluster_id)
+                    || crate::hooks::modpack_job_running(*cluster_id)
+                    || crate::hooks::exporting(*cluster_id)
+                {
+                    Err(t("oneclient.cluster.settings.features.wait_content").to_owned())
+                } else if let Some(syncing) =
+                    crate::hooks::sync_actions::sync_launch_block(*cluster_id).await
+                {
+                    Err(syncing.to_owned())
+                } else if *on {
+                    set_up_bundles(&state, *cluster_id, &cluster.name, None, None).await
+                } else {
+                    let state = state.clone();
+                    let id = *cluster_id;
+                    crate::launcher::off_ui(async move {
+                        features::disable(&state, id)
+                            .await
+                            .map_err(|err| err.to_string())
+                    })
+                    .await
+                };
+                match reason {
+                    Ok(()) => {
+                        services
+                            .events
+                            .signal(oneclient_events::Signal::ClustersChanged);
+                        Ok(())
+                    }
+                    Err(reason) => {
+                        let title = if *on {
+                            tf("oneclient.mutations.take_bundles_failed", &[&cluster.name])
+                        } else {
+                            t("oneclient.cluster.settings.features.disable_failed").to_owned()
+                        };
+                        services.events.notify(title).body(&reason).error().send();
+                        Err(oneclient_content::ContentError::InvalidData { reason })
+                    }
+                }
+            }
             ClusterAction::SetArtifactEnabled { cluster_id, .. }
             | ClusterAction::RemoveArtifact { cluster_id, .. }
             | ClusterAction::RemoveBundlePackageFromDisk { cluster_id, .. }
@@ -765,7 +811,15 @@ impl ClusterMutation {
                         }
 
                         let bundle_failure = if cluster.uses_bundles() {
-                            set_up_bundles(&state, &cluster, bundles.as_deref()).await
+                            set_up_bundles(
+                                &state,
+                                cluster.id,
+                                &cluster.name,
+                                None,
+                                bundles.as_deref(),
+                            )
+                            .await
+                            .err()
                         } else {
                             None
                         };
@@ -1110,6 +1164,7 @@ impl MutationCapability for ClusterMutation {
 
     async fn on_settled(&self, keys: &ClusterAction, result: &Result<Option<ClusterId>, String>) {
         if let Err(err) = result
+            && !matches!(keys, ClusterAction::SetFeatures { .. })
             && let Ok(state) = crate::launcher::state()
         {
             state

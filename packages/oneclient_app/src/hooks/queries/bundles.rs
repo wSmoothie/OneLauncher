@@ -301,7 +301,9 @@ pub fn available_bundles(query: &UseQuery<AvailableBundlesQuery>) -> Option<Arc<
     super::state::settled_or_loading(query)
 }
 
-pub use oneclient_core::clusters::{UNCREATED_CLUSTER, bundle_plan, bundle_taken, pkg_key};
+pub use oneclient_core::clusters::features::{
+    UNCREATED_CLUSTER, bundle_plan, bundle_taken, pkg_key,
+};
 
 pub fn shared_mod_keys(
     cluster_id: i64,
@@ -334,4 +336,28 @@ pub fn toggle_keys(selected: &mut HashSet<String>, keys: &[String]) {
     } else {
         selected.extend(keys.iter().cloned());
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct FeatureSupportQuery;
+
+impl QueryCapability for FeatureSupportQuery {
+    type Ok = oneclient_core::clusters::features::FeatureSupport;
+    type Err = LauncherError;
+    type Keys = (ClusterId, u64);
+
+    async fn run(&self, &(cluster_id, _): &Self::Keys) -> Result<Self::Ok, Self::Err> {
+        let state = crate::launcher::state()?;
+        off_ui(async move {
+            oneclient_core::clusters::features::cluster_support(&state, cluster_id).await
+        })
+        .await
+    }
+}
+
+pub(crate) fn use_feature_support(
+    cluster_id: ClusterId,
+    revision: u64,
+) -> UseQuery<FeatureSupportQuery> {
+    use_query(Query::new((cluster_id, revision), FeatureSupportQuery))
 }

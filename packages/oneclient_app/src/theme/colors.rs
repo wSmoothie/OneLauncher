@@ -228,6 +228,12 @@ pub fn fg_secondary_readable() -> Color {
     color(readable(palette().text_secondary.rgb()))
 }
 
+/// The accent as text (links, "Edit", "Select all"): the accent itself
+/// when it reads well, lightened or darkened toward the text otherwise
+pub fn brand_text() -> Color {
+    color(readable(brand_rgb()))
+}
+
 pub fn fg_secondary_hover() -> Color {
     color(mix(palette().text_secondary.rgb(), (0, 0, 0), 0.2))
 }
