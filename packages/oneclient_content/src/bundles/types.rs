@@ -243,6 +243,24 @@ pub struct BundleOptionalPackage {
     pub file: BundleFile,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MissingBundles {
+    /// Downloads were still running at the deadline, so none of it is linked
+    pub late: Vec<String>,
+    pub failed: Vec<String>,
+}
+
+impl MissingBundles {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.late.is_empty() && self.failed.is_empty()
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &String> {
+        self.late.iter().chain(&self.failed)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ApplyBundleUpdatesResult {
     pub updates_applied: Vec<BundlePackageUpdate>,
