@@ -85,6 +85,25 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
     instances.sort_by_key(|instance| std::cmp::Reverse(instance.hints.last_played));
     tracing::info!(instances = instances.len(), "detected Feather Launcher");
 
+    // Feather keeps its in-game settings in the shared game folder, the
+    // same files Dawn later took over
+    let feather = game_dir.join("feather");
+    let settings = if feather.join("configuration").join("profiles").is_dir() {
+        let dir = feather.clone();
+        tokio::task::spawn_blocking(move || {
+            super::client_settings::read(ExternalLauncher::Feather, &dir)
+        })
+        .await
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if !settings.is_empty() {
+        for instance in &mut instances {
+            instance.layout.settings_dir = Some(feather.clone());
+        }
+    }
+
     Ok(Some(ExternalDetection {
         launcher: ExternalLauncher::Feather,
         root: root.to_path_buf(),

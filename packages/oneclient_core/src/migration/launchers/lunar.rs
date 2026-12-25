@@ -93,6 +93,25 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
     instances.sort_by_key(|i| std::cmp::Reverse(i.hints.last_played));
     tracing::info!(instances = instances.len(), "detected Lunar Client");
 
+    // The in-game settings profiles are Lunar's own, shared by every
+    // launcher profile
+    let settings_dir = root.join("settings").join("game");
+    let settings = {
+        let dir = settings_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            super::client_settings::read(ExternalLauncher::Lunar, &dir)
+        })
+        .await
+        .unwrap_or_default()
+    };
+    if !settings.is_empty() {
+        for instance in &mut instances {
+            if instance.hints.client_profile {
+                instance.layout.settings_dir = Some(settings_dir.clone());
+            }
+        }
+    }
+
     Ok(Some(ExternalDetection {
         launcher: ExternalLauncher::Lunar,
         root: root.to_path_buf(),

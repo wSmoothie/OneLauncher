@@ -167,9 +167,11 @@ pub async fn import_game_dir(
     };
 
     polyio::create_dir_all(&dest).await?;
-    polyio::copy_dir(&src, &dest, IMPORT_EXCLUDE_TOP).await?;
-
-    Ok(())
+    let copied = polyio::copy_dir(&src, &dest, IMPORT_EXCLUDE_TOP).await;
+    // Options that made it over count even when a later file could not be read
+    let kept = super::launchers::client_settings::keep_options(&dest).await;
+    copied?;
+    kept
 }
 
 #[cfg(test)]

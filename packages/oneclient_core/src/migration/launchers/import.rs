@@ -593,6 +593,7 @@ async fn populate(
         &mut report.files_skipped,
     )
     .await;
+    keep_copied_options(&game_dir, choices.parts).await;
     if !choices.move_files && source_gone(instance, choices) {
         report
             .files_skipped
@@ -1369,7 +1370,12 @@ async fn move_tree(source: &Path, dest: &Path, skipped: &mut Vec<String>) {
             continue;
         }
         let target = dest.join(&name);
-        if !target.exists() && polyio::rename(entry.path(), &target).await.is_ok() {
+        // Walk the handoff parent so a pending import cannot ride along
+        // inside a wholesale directory rename.
+        if !is_handoff_parent(&name_str)
+            && !target.exists()
+            && polyio::rename(entry.path(), &target).await.is_ok()
+        {
             continue;
         }
         copy_tree_except(
@@ -1586,6 +1592,12 @@ async fn copy_tree_except(
                 continue;
             }
 
+            if cur_dst
+                .strip_prefix(game_dir)
+                .is_ok_and(|parent| is_handoff(parent, &name_str))
+            {
+                continue;
+            }
             let child_src = entry.path();
             let mut child_dst = cur_dst.join(&name);
             let in_saves = shown(&cur_src).eq_ignore_ascii_case("saves");
@@ -1753,6 +1765,20 @@ pub(super) fn never_copied() -> Vec<&'static str> {
     all.extend(super::CLIENT_LEFTOVERS);
     all.extend(COPY_SKIP_FILES);
     all
+}
+
+pub(super) fn is_handoff_parent(name: &str) -> bool {
+    super::client_settings::HANDOFF_DIR
+        .split('/')
+        .next()
+        .is_some_and(|p| p.eq_ignore_ascii_case(name))
+}
+
+pub(super) fn is_handoff(parent: &Path, name: &str) -> bool {
+    let Some((dir, child)) = super::client_settings::HANDOFF_DIR.split_once('/') else {
+        return false;
+    };
+    parent.to_string_lossy().eq_ignore_ascii_case(dir) && child.eq_ignore_ascii_case(name)
 }
 
 /// Lays an instance's game down in `dest`: the folder it shares with other
@@ -1962,6 +1988,7 @@ async fn merge_into(
         &mut report.files_skipped,
     )
     .await;
+    keep_copied_options(&game_dir, parts).await;
     if source_gone(instance, choices) {
         report
             .files_skipped
@@ -1970,6 +1997,36 @@ async fn merge_into(
     report
         .files_skipped
         .extend(scanned.unreadable.iter().cloned());
+    if parts.contains(Part::ClientSettings)
+        && let Some(dir) = instance.layout.settings_dir.clone()
+    {
+        status.stage("Getting the HUD and mod settings ready for the game");
+        let launcher = instance.launcher;
+        // Read after options.txt is copied: Lunar's HUD is sized against
+        // the GUI scale there
+        let target = game_dir.clone();
+        let version = cluster.mc_version.clone();
+        let profiles = tokio::task::spawn_blocking(move || {
+            super::client_settings::read_for_game(launcher, &dir, &target, &version)
+        })
+        .await
+        .unwrap_or_default();
+        // The game's setup brings them in, where the player sees their HUD
+        // arrive and can say no
+        // The worlds and options are in; a handoff that could not be
+        // written only means the in-game setup starts from defaults
+        if let Err(err) =
+            super::client_settings::hand_over(launcher, &profiles, &game_dir, &cluster.mc_version)
+                .await
+        {
+            report.files_skipped.push(format!(
+                "{}/{}.json",
+                super::client_settings::HANDOFF_DIR,
+                launcher.id()
+            ));
+            tracing::warn!(error = %err, "could not hand the client's settings to the game")
+        }
+    }
     copy_loose(
         &scanned,
         &game_dir,
@@ -1995,6 +2052,15 @@ async fn merge_into(
         "poured a third-party profile into an existing cluster"
     );
     Ok(report)
+}
+
+/// The game's first start puts its own values on some options otherwise
+async fn keep_copied_options(game_dir: &Path, parts: PartSet) {
+    if parts.contains(Part::Settings)
+        && let Err(err) = super::client_settings::keep_options(game_dir).await
+    {
+        tracing::warn!(error = %err, "could not name the copied game options to keep");
+    }
 }
 
 async fn copy_file(src: &Path, dst: &Path) -> Result<(), polyio::IOError> {
