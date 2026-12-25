@@ -27,7 +27,9 @@ use oneclient_common::domain::GameLoader;
 use oneclient_common::paths;
 use oneclient_content::bundles::BUNDLE_APPLY_BUDGET;
 use oneclient_discord::Presence;
-use oneclient_events::{CrashModIssue, CrashRemedy, GroupedProgressSession, LaunchStage};
+use oneclient_events::{
+    Choice, CrashModIssue, CrashRemedy, GroupedProgressSession, LaunchStage, Prompt,
+};
 use oneclient_mc::{
     self as arguments, copy_legacy_resources, download_minecraft, download_version_info,
     game_files_missing, get_loader_version, resolve_minecraft_version,
@@ -50,10 +52,19 @@ pub async fn launch_cluster(
     account: &MinecraftAccount,
     search_for_java: bool,
 ) -> LauncherResult<LaunchedGame> {
-    launch_cluster_with(state, cluster_id, account, search_for_java, None, None).await
+    launch_cluster_with(
+        state,
+        cluster_id,
+        account,
+        search_for_java,
+        None,
+        None,
+        &LaunchText::ENGLISH,
+    )
+    .await
 }
 
-#[tracing::instrument(skip(state, account))]
+#[tracing::instrument(skip(state, account, text))]
 pub async fn launch_cluster_with(
     state: &Arc<LauncherState>,
     cluster_id: i64,
@@ -61,6 +72,7 @@ pub async fn launch_cluster_with(
     search_for_java: bool,
     extra_jvm_arg: Option<&str>,
     bundle_budget: Option<Duration>,
+    text: &LaunchText,
 ) -> LauncherResult<LaunchedGame> {
     tracing::info!(cluster_id, search_for_java, "launching cluster");
 
@@ -81,6 +93,7 @@ pub async fn launch_cluster_with(
         search_for_java,
         extra_jvm_arg,
         bundle_budget,
+        text,
     )
     .await;
 
@@ -95,14 +108,20 @@ pub async fn launch_cluster_with(
     result
 }
 
-pub struct RepairText {
+pub struct LaunchText {
     pub started_title: fn() -> String,
     pub started_body: fn() -> String,
     pub complete_title: fn() -> String,
     pub failed: fn(&str, &str) -> String,
+    pub bundles_late_title: fn() -> String,
+    pub bundles_late_body: fn(&str) -> String,
+    pub bundles_late_wait: fn() -> String,
+    pub bundles_late_play: fn() -> String,
+    pub bundles_missing_title: fn() -> String,
+    pub bundles_missing_body: fn(&str) -> String,
 }
 
-impl RepairText {
+impl LaunchText {
     pub const ENGLISH: Self = Self {
         started_title: || "Repairing installation".to_string(),
         started_body: || {
@@ -110,6 +129,20 @@ impl RepairText {
         },
         complete_title: || "Repair complete".to_string(),
         failed: |original, repair| format!("{original} (repair also failed: {repair})"),
+        bundles_late_title: || "Some mods are still downloading".to_string(),
+        bundles_late_body: |names| {
+            format!(
+                "Not ready yet: {names}. Keep waiting to start with all your mods, or play now without these. They get added at a later launch, once they have downloaded."
+            )
+        },
+        bundles_late_wait: || "Keep waiting".to_string(),
+        bundles_late_play: || "Play now".to_string(),
+        bundles_missing_title: || "Playing without some mods".to_string(),
+        bundles_missing_body: |names| {
+            format!(
+                "Not fully installed: {names}. Leave OneClient open to finish the download, then launch again to add them."
+            )
+        },
     };
 }
 
@@ -122,7 +155,7 @@ pub async fn launch_cluster_or_repair(
     search_for_java: bool,
     extra_jvm_arg: Option<&str>,
     bundle_budget: Option<Duration>,
-    text: &RepairText,
+    text: &LaunchText,
 ) -> anyhow::Result<LaunchedGame> {
     let original = match launch_cluster_with(
         state,
@@ -131,6 +164,7 @@ pub async fn launch_cluster_or_repair(
         search_for_java,
         extra_jvm_arg,
         bundle_budget,
+        text,
     )
     .await
     {
@@ -184,6 +218,7 @@ pub async fn launch_cluster_or_repair(
         search_for_java,
         extra_jvm_arg,
         None,
+        text,
     )
     .await
     .inspect_err(|err| {
@@ -200,6 +235,65 @@ fn jvm_args_with(profile_args: Option<&str>, extra: Option<&str>) -> String {
     }
 }
 
+/// Asks before a bundle this instance never had is left out for being slow
+async fn install_bundles(
+    state: &Arc<LauncherState>,
+    cluster_id: i64,
+    progress: &GroupedProgressSession,
+    budget: Duration,
+    first_install_budget: Duration,
+    text: &LaunchText,
+) -> LauncherResult<()> {
+    let ctx = state.services.content();
+    let events = &state.services.events;
+    let deadline = Instant::now() + budget;
+    let missing = loop {
+        let first_install = Instant::now() + first_install_budget;
+        let missing = oneclient_content::bundles::install_cluster_bundles_until(
+            cluster_id,
+            state.bundles.as_ref(),
+            Some(progress),
+            &ctx,
+            Some(deadline),
+            Some(first_install.max(deadline)),
+        )
+        .await?;
+        if missing.late.is_empty() {
+            break missing;
+        }
+        let prompt = Prompt::new(
+            (text.bundles_late_title)(),
+            (text.bundles_late_body)(&missing.late.join(", ")),
+        )
+        .option(Choice::primary("wait", (text.bundles_late_wait)()), true)
+        .option(Choice::new("play", (text.bundles_late_play)()), false);
+        let wait = match events.ask(prompt).await {
+            Ok(chosen) => chosen.is_some_and(|chosen| chosen.value),
+            Err(err) => {
+                tracing::warn!(cluster_id, error = %err, "could not ask about slow bundle downloads");
+                false
+            }
+        };
+        if !wait {
+            break missing;
+        }
+    };
+    if missing.is_empty() {
+        return Ok(());
+    }
+
+    let names = missing.names().cloned().collect::<Vec<_>>().join(", ");
+    tracing::warn!(cluster_id, bundles = %names, "launching without some bundles");
+    events
+        .notify((text.bundles_missing_title)())
+        .body((text.bundles_missing_body)(&names))
+        .error()
+        .send();
+    let state = state.clone();
+    tokio::spawn(async move { super::preflight::prefetch_bundles(&state, cluster_id).await });
+    Ok(())
+}
+
 async fn start(
     state: &Arc<LauncherState>,
     cluster_id: i64,
@@ -207,6 +301,7 @@ async fn start(
     search_for_java: bool,
     extra_jvm_arg: Option<&str>,
     bundle_budget: Option<Duration>,
+    text: &LaunchText,
 ) -> LauncherResult<LaunchedGame> {
     let events = state.services.events.clone();
     let stage = |s: LaunchStage| {
@@ -328,13 +423,16 @@ async fn start(
         }
     };
     if cluster.uses_bundles()
-        && let Err(err) = oneclient_content::bundles::install_cluster_bundles(
+        && let Err(err) = Box::pin(install_bundles(
+            state,
             cluster_id,
-            state.bundles.as_ref(),
-            Some(&progress),
-            &state.services.content(),
-            Some(Instant::now() + bundle_budget.unwrap_or(BUNDLE_APPLY_BUDGET)),
-        )
+            &progress,
+            bundle_budget.unwrap_or(BUNDLE_APPLY_BUDGET),
+            oneclient_content::bundles::first_install_budget(cluster_id, &state.services.content())
+                .await
+                .unwrap_or(BUNDLE_APPLY_BUDGET),
+            text,
+        ))
         .await
     {
         tracing::warn!(cluster_id, error = %err, "failed to install bundle content");
