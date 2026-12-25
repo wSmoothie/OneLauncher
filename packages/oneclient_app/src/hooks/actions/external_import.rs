@@ -12,9 +12,10 @@ use oneclient_core::busy::{claim_import, import_running, modpack_job_idle, set_i
 use oneclient_core::clusters::ModpackSource;
 use oneclient_core::clusters::features::{self, BundleSelection};
 use oneclient_core::{
-    ExternalImportReport, ExternalInstance, ImportChoices, InstanceArchive, UnpublishedCheck,
-    UnpublishedFile, alternative_version_id, discard_instance_archive, find_unpublished_mods,
-    import_external_instance, instance_mods_stamp, is_instance_archive, open_instance_archive,
+    ExternalImportReport, ExternalInstance, ImportChoices, InstanceArchive, InstanceKey,
+    UnpublishedCheck, UnpublishedFile, alternative_version_id, discard_instance_archive,
+    find_unpublished_mods, import_external_instance, instance_mods_stamp, is_instance_archive,
+    open_instance_archive,
 };
 use oneclient_events::{GroupedProgressSession, TaskCategory, TaskPhase};
 
@@ -142,6 +143,10 @@ pub struct AlternativePick {
     pub provider: ProviderId,
     pub project_id: String,
     pub name: String,
+}
+
+fn should_review_mods(choices: &ImportChoices) -> bool {
+    choices.into_cluster.is_none() && choices.parts.contains(oneclient_core::Part::Mods)
 }
 
 impl ExternalImportJob {
@@ -276,17 +281,21 @@ impl Actions {
                 actions.start_external_imports(held.jobs.take().unwrap_or_default());
                 return;
             };
-            let to_check: Vec<ReviewedInstance> = held
+            let to_check: Vec<(ReviewedInstance, HashSet<String>)> = held
                 .jobs
                 .iter()
                 .flatten()
-                .map(|job| (job.instance.clone(), job.reviewed.clone()))
+                .filter(|job| should_review_mods(&job.choices))
+                .map(|job| {
+                    let reviewed = (job.instance.clone(), job.reviewed.clone());
+                    (reviewed, job.choices.skip.clone())
+                })
                 .collect();
             let found = off_ui(async move {
                 let mut session = None;
                 let mut found = Vec::new();
-                for (instance, reviewed) in to_check {
-                    let check = match reviewed {
+                for ((instance, reviewed), skip) in to_check {
+                    let mut check = match reviewed {
                         Some((stamp, mods)) if instance_mods_stamp(&instance).await == stamp => {
                             UnpublishedCheck {
                                 mods,
@@ -300,9 +309,12 @@ impl Actions {
                                     t("oneclient.actions.external_import.checking"),
                                 )
                             });
-                            find_unpublished_mods(&state, &instance).await
+                            find_unpublished_mods(&state, &instance, &skip).await
                         }
                     };
+                    check
+                        .mods
+                        .retain(|file| !skip.contains(&polyio::normalize_hash(&file.hash)));
                     if !check.mods.is_empty() || check.unconfirmed > 0 {
                         found.push(unpublished_view(&instance, check));
                     }
@@ -320,17 +332,17 @@ impl Actions {
                 actions.start_external_imports(jobs);
                 return;
             }
-            let warned: HashMap<PathBuf, Vec<String>> = found
+            let warned: HashMap<_, Vec<String>> = found
                 .iter()
-                .map(|(game_dir, view)| {
+                .map(|(key, view)| {
                     let hashes = view.mods.iter().map(|file| file.hash.clone()).collect();
-                    (game_dir.clone(), hashes)
+                    (key.clone(), hashes)
                 })
                 .collect();
             let held: Vec<HeldImport> = jobs
                 .into_iter()
                 .map(|job| {
-                    let unpublished = warned.get(&job.instance.game_dir).cloned();
+                    let unpublished = warned.get(&job.instance.key()).cloned();
                     (job, unpublished)
                 })
                 .collect();
@@ -725,7 +737,7 @@ impl Actions {
 fn unpublished_view(
     instance: &ExternalInstance,
     check: UnpublishedCheck,
-) -> (PathBuf, UnpublishedInstance) {
+) -> (InstanceKey, UnpublishedInstance) {
     let loader = match &instance.loader_version {
         Some(version) => format!("{} {version}", instance.loader),
         None => instance.loader.to_string(),
@@ -736,7 +748,7 @@ fn unpublished_view(
         mods: check.mods,
         unconfirmed: check.unconfirmed,
     };
-    (instance.game_dir.clone(), view)
+    (instance.key(), view)
 }
 
 /// Copies and imports on their way that `import_running` doesn't know of
@@ -871,6 +883,17 @@ fn notify_summary(actions: &Actions, imported: &[ExternalImportReport], unavaila
                 ],
             ));
         }
+        if !report.files_skipped.is_empty() {
+            tracing::warn!(instance = %report.cluster_name, files = ?report.files_skipped, "import skipped files it could not copy");
+            body.push(' ');
+            body.push_str(&tf(
+                "oneclient.actions.external_import.summary.unreadable",
+                &[
+                    &report.cluster_name,
+                    &listed(report.files_skipped.iter().cloned()),
+                ],
+            ));
+        }
         if let Some(major) = report.java_pinned {
             body.push(' ');
             body.push_str(&tf(
@@ -885,18 +908,6 @@ fn notify_summary(actions: &Actions, imported: &[ExternalImportReport], unavaila
                 &[&report.cluster_name, &major],
             ));
         }
-    }
-    let unreadable: Vec<String> = imported
-        .iter()
-        .flat_map(|r| r.files_skipped.iter().cloned())
-        .collect();
-    if !unreadable.is_empty() {
-        tracing::warn!(files = ?unreadable, "import skipped files it could not read");
-        body.push(' ');
-        body.push_str(&tf(
-            "oneclient.actions.external_import.summary.unreadable",
-            &[&listed(unreadable.into_iter())],
-        ));
     }
 
     let title = match imported.len() {

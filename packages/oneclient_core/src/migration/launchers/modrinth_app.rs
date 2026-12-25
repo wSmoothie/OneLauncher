@@ -16,7 +16,10 @@ use crate::LauncherResult;
 use oneclient_common::domain::{GameLoader, ProviderId};
 use oneclient_content::ContentError;
 
-use super::{ExternalDetection, ExternalInstance, ExternalLauncher, ExternalSettings, LinkedPack};
+use super::{
+    ExternalDetection, ExternalInstance, ExternalLauncher, ExternalSettings, GameLayout,
+    ImportHints, LinkedPack,
+};
 
 const DB_FILE: &str = "app.db";
 const PROFILES_DIR: &str = "profiles";
@@ -113,6 +116,37 @@ async fn has_table(pool: &SqlitePool, name: &str) -> bool {
         .is_some()
 }
 
+const INSTANCES_QUERY: &str = "SELECT i.id, i.path, i.name, i.icon_path, \
+        i.submitted_time_played, i.recent_time_played, i.last_played, \
+        cs.game_version, cs.loader, cs.loader_version, \
+        l.modrinth_project_id, l.modrinth_version_id, \
+        CASE WHEN json_valid(o.overrides, 9) THEN json(o.overrides) END AS overrides \
+ FROM instances i \
+ LEFT JOIN instance_content_sets cs ON cs.id = i.applied_content_set_id \
+ LEFT JOIN instance_links l ON l.instance_id = i.id \
+ LEFT JOIN instance_launch_overrides o ON o.instance_id = i.id";
+
+const INSTANCES_QUERY_UNDATED: &str = "SELECT i.id, i.path, i.name, i.icon_path, \
+        i.submitted_time_played, i.recent_time_played, NULL AS last_played, \
+        cs.game_version, cs.loader, cs.loader_version, \
+        l.modrinth_project_id, l.modrinth_version_id, \
+        CASE WHEN json_valid(o.overrides, 9) THEN json(o.overrides) END AS overrides \
+ FROM instances i \
+ LEFT JOIN instance_content_sets cs ON cs.id = i.applied_content_set_id \
+ LEFT JOIN instance_links l ON l.instance_id = i.id \
+ LEFT JOIN instance_launch_overrides o ON o.instance_id = i.id";
+
+async fn has_column(pool: &SqlitePool, table: &str, column: &str) -> bool {
+    sqlx::query("SELECT 1 FROM pragma_table_info(?) WHERE name = ?")
+        .bind(table)
+        .bind(column)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+}
+
 async fn custom_dir(pool: &SqlitePool) -> Option<PathBuf> {
     let row = sqlx::query("SELECT custom_dir FROM settings LIMIT 1")
         .fetch_optional(pool)
@@ -128,19 +162,13 @@ async fn read_instances(
 ) -> LauncherResult<Vec<ExternalInstance>> {
     let groups = read_groups(pool).await;
 
-    let rows = sqlx::query(
-        "SELECT i.id, i.path, i.name, i.icon_path, \
-                i.submitted_time_played, i.recent_time_played, \
-                cs.game_version, cs.loader, cs.loader_version, \
-                l.modrinth_project_id, l.modrinth_version_id, \
-                CASE WHEN json_valid(o.overrides, 9) THEN json(o.overrides) END AS overrides \
-         FROM instances i \
-         LEFT JOIN instance_content_sets cs ON cs.id = i.applied_content_set_id \
-         LEFT JOIN instance_links l ON l.instance_id = i.id \
-         LEFT JOIN instance_launch_overrides o ON o.instance_id = i.id",
-    )
-    .fetch_all(pool)
-    .await?;
+    // Not every build of the app records when an instance was last played
+    let query = if has_column(pool, "instances", "last_played").await {
+        INSTANCES_QUERY
+    } else {
+        INSTANCES_QUERY_UNDATED
+    };
+    let rows = sqlx::query(query).fetch_all(pool).await?;
 
     let mut instances: Vec<ExternalInstance> = Vec::with_capacity(rows.len());
     let mut seen: HashMap<String, usize> = HashMap::new();
@@ -188,6 +216,11 @@ async fn read_instances(
             ),
             unsupported_loader: None,
             skipped_parts: Vec::new(),
+            layout: GameLayout::default(),
+            hints: ImportHints {
+                last_played: last_played(&row),
+                ..ImportHints::default()
+            },
             id: path,
         };
         match seen.get(&id) {
@@ -325,6 +358,11 @@ async fn read_legacy_profiles(
             ),
             unsupported_loader: None,
             skipped_parts: Vec::new(),
+            layout: GameLayout::default(),
+            hints: ImportHints {
+                last_played: last_played(&row),
+                ..ImportHints::default()
+            },
             id: path,
         });
     }
@@ -353,6 +391,18 @@ fn parse_loader(raw: &str) -> Option<GameLoader> {
             None
         }
     }
+}
+
+/// When the app last started the instance, in unix seconds; it records
+/// this itself, which beats guessing from file dates
+fn last_played(row: &sqlx::sqlite::SqliteRow) -> Option<i64> {
+    let at = row
+        .try_get::<Option<i64>, _>("last_played")
+        .ok()
+        .flatten()?;
+    // Some builds store milliseconds
+    let secs = if at > 100_000_000_000 { at / 1000 } else { at };
+    (secs > 0).then_some(secs)
 }
 
 fn played(row: &sqlx::sqlite::SqliteRow) -> u64 {

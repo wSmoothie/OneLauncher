@@ -668,7 +668,7 @@ impl PackageStore {
         ctx: &ContentCtx,
     ) -> ContentResult<ArtifactRow> {
         let cluster = Self::get_cluster(cluster_id, ctx).await?;
-        let row = store_local_file(path, hash, content_type, &cluster, ctx).await?;
+        let row = store_local_file(path, hash, None, content_type, &cluster, ctx).await?;
 
         describe_imports(&[(row.clone(), content_type)], ctx).await;
         Ok(row)
@@ -691,7 +691,10 @@ impl PackageStore {
         let mut stored = Vec::with_capacity(files.len());
 
         for (path, content_type) in files {
-            match store_local_file(path, None, *content_type, &cluster, ctx).await {
+            // The store may know these bytes under another name; options files
+            // name packs by the one they have here
+            let name = path.file_name().and_then(|name| name.to_str());
+            match store_local_file(path, None, name, *content_type, &cluster, ctx).await {
                 Ok(row) => {
                     stored.push((row.clone(), *content_type));
                     report.imported.push(row);
@@ -784,6 +787,7 @@ pub(crate) async fn ensure_mods_unlocked(
 async fn store_local_file(
     path: &Path,
     hash: Option<&str>,
+    name: Option<&str>,
     content_type: ContentType,
     cluster: &ClusterRow,
     ctx: &ContentCtx,
@@ -794,7 +798,7 @@ async fn store_local_file(
         Some(hash) => cache_hashed_file(path, hash, content_type, ctx).await?,
         None => cache_local_file(path, content_type, ctx).await?,
     };
-    PackageStore::link_artifact(&row, cluster, None, ctx).await?;
+    PackageStore::link_artifact(&row, cluster, name, ctx).await?;
     Ok(row)
 }
 

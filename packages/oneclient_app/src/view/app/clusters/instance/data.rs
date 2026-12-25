@@ -8,7 +8,8 @@ use oneclient_content::packages::ProviderId;
 use oneclient_core::clusters::features::BundleSelection;
 use oneclient_core::clusters::{ClusterKind, PackChoices};
 use oneclient_core::{
-    BundleArchive, ExternalInstance, GameVersionKind, ImportAlternative, ScreenedInstance,
+    BundleArchive, ExternalInstance, GameVersionKind, ImportAlternative, InstanceKey,
+    ScreenedInstance,
 };
 
 use super::model::*;
@@ -70,7 +71,7 @@ impl BundlePicks {
 
 #[derive(Clone)]
 pub struct BundleTarget {
-    pub key: PathBuf,
+    pub key: InstanceKey,
     pub name: String,
     pub mc_version: String,
     pub loader: GameLoader,
@@ -485,7 +486,7 @@ pub fn resolve(w: Wizard) -> Picks {
                         .file_stem()
                         .map(|stem| stem.to_string_lossy().into_owned())
                         .unwrap_or_default(),
-                    key,
+                    key: (key, String::new()),
                     mc_version,
                     loader,
                 })
@@ -498,7 +499,7 @@ pub fn resolve(w: Wizard) -> Picks {
                 .iter()
                 .filter(|instance| catalogue.offers(&instance.mc_version, instance.loader))
                 .map(|instance| BundleTarget {
-                    key: instance.game_dir.clone(),
+                    key: instance.key(),
                     name: instance.name.clone(),
                     mc_version: instance.mc_version.clone(),
                     loader: instance.loader,
@@ -599,7 +600,7 @@ pub fn resolve(w: Wizard) -> Picks {
 pub fn import_jobs(
     screening: &[ScreenedInstance],
     chosen: &[ExternalInstance],
-    bundles: &HashMap<PathBuf, Vec<String>>,
+    bundles: &HashMap<InstanceKey, Vec<String>>,
     improve: bool,
 ) -> Vec<ExternalImportJob> {
     chosen
@@ -607,12 +608,11 @@ pub fn import_jobs(
         .map(|instance| {
             let mut job = ExternalImportJob::as_is(instance.clone());
             job.choices.improve = improve;
-            let screened = screening
-                .iter()
-                .find(|screened| screened.game_dir == instance.game_dir);
+            let key = instance.key();
+            let screened = screening.iter().find(|screened| screened.key == key);
             job.features = improve.then(|| {
                 bundles
-                    .get(&instance.game_dir)
+                    .get(&key)
                     .cloned()
                     .map(BundleSelection::Picked)
                     .unwrap_or(BundleSelection::Defaults)
@@ -709,7 +709,7 @@ mod tests {
     #[test]
     fn flagged_mods_are_replaced_automatically_and_kept_without_a_build() {
         let screened = ScreenedInstance {
-            game_dir: PathBuf::from("pack.mrpack"),
+            key: (PathBuf::from("pack.mrpack"), String::new()),
             name: "Pack".to_string(),
             mc_version: "1.21.1".to_string(),
             flagged: vec![
@@ -755,12 +755,14 @@ mod tests {
             linked_pack: None,
             unsupported_loader: None,
             skipped_parts: Vec::new(),
+            layout: Default::default(),
+            hints: Default::default(),
         }
     }
 
     fn screened(dir: &str, unconfirmed: usize) -> ScreenedInstance {
         ScreenedInstance {
-            game_dir: PathBuf::from(dir),
+            key: instance(dir).key(),
             name: dir.to_string(),
             mc_version: "1.21.1".to_string(),
             flagged: vec![flagged(dir, vec![alternative("better", true, false)])],
@@ -773,7 +775,7 @@ mod tests {
     #[test]
     fn each_import_gets_its_own_bundles_and_only_a_confirmed_check_is_reused() {
         let screening = [screened("a", 0), screened("b", 2)];
-        let bundles = HashMap::from([(PathBuf::from("a"), vec!["Core".to_string()])]);
+        let bundles = HashMap::from([(instance("a").key(), vec!["Core".to_string()])]);
 
         let jobs = import_jobs(&screening, &[instance("a"), instance("b")], &bundles, true);
 
