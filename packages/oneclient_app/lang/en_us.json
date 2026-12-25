@@ -1030,7 +1030,6 @@
   "oneclient.cluster.settings.features.confirm.button": "Turn off",
   "oneclient.cluster.settings.features.confirm.title": "Turn off OneClient features?",
   "oneclient.cluster.settings.features.description": "OneClient's performance mods, HUD and settings, on top of this instance.",
-  "oneclient.cluster.settings.features.loader_switch": "With features on, it runs on %s.",
   "oneclient.cluster.settings.features.description_switch": "OneClient's performance mods, HUD and settings. Turning this on switches it to %s.",
   "oneclient.cluster.settings.features.disable_failed": "Couldn't turn off OneClient features",
   "oneclient.cluster.settings.features.disabling": "Removing OneClient features...",
