@@ -39,6 +39,7 @@ pub mod polymerium;
 pub mod prism;
 mod screen;
 pub mod sklauncher;
+mod survey;
 pub mod technic;
 pub mod tlauncher;
 mod version_json;
@@ -62,6 +63,7 @@ pub use screen::{
     UnpublishedFile, check_import_bad_mods, find_unpublished_mods, instance_mods_stamp,
     screen_instances, screen_modpack_file,
 };
+pub use survey::{CancellationToken, ImportSurvey, PartFinding, survey_counts, survey_sizes};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ExternalLauncher {
