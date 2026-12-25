@@ -6,12 +6,15 @@ use freya::router::{Outlet, use_route};
 use crate::Route;
 use crate::components::OnboardingNavbar;
 use crate::hooks::{
-    OnboardingSelectionState, has_migration_data, onboarding_bundles_items, use_launcher,
-    use_migration, use_onboarding_bundles, use_provide_onboarding_selection, use_settings_snapshot,
+    OnboardingSelectionState, onboarding_bundles_items, use_launcher, use_onboarding_bundles,
+    use_provide_onboarding_selection, use_settings_snapshot,
 };
 use crate::i18n::t;
 use crate::theme::{colors, text_size};
-use crate::view::onboarding::{default_selection, onboarding_step_index, onboarding_total};
+use crate::view::onboarding::{
+    default_selection, onboarding_step_index, onboarding_total,
+    use_onboarding_flow,
+};
 
 #[derive(PartialEq)]
 pub struct OnboardingShell;
@@ -46,11 +49,10 @@ impl Component for OnboardingShell {
             chrome_opacity,
         });
 
-        let migration_query = use_migration();
-        let detected_migration = has_migration_data(&migration_query);
+        let flow = use_onboarding_flow();
 
         let choosing_location = *picks_location.read();
-        let step_index = onboarding_step_index(&route, detected_migration, choosing_location);
+        let step_index = onboarding_step_index(&route, flow, choosing_location);
 
         let onboarded = use_settings_snapshot().settings.seen_onboarding;
         let reconsent = onboarded && matches!(&route, Route::OnboardingTerms {});
@@ -93,7 +95,7 @@ impl Component for OnboardingShell {
                             .opacity(chrome)
                             .child(progress_bar(
                                 step_index,
-                                onboarding_total(detected_migration, choosing_location),
+                                onboarding_total(flow, choosing_location),
                             ))
                             .into_element()
                     }))

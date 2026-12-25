@@ -7,15 +7,17 @@ use crate::components::{
     SegmentedControl,
 };
 use crate::hooks::{
-    TermsQuery, has_migration_data, terms_document, terms_error, terms_is_loading, use_dispatch,
-    use_migration, use_onboarding_selection, use_settings_snapshot, use_terms,
+    TermsQuery, terms_document, terms_error, terms_is_loading, use_dispatch,
+    use_onboarding_selection, use_settings_snapshot, use_terms,
 };
 use crate::i18n::t;
 use crate::platform::open_url;
 use crate::routes::Route;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
-use crate::view::onboarding::{onboarding_illustration, onboarding_page, step_heading};
+use crate::view::onboarding::{
+    nav_padding, onboarding_illustration, onboarding_page, step_heading,
+};
 
 #[derive(Clone, Copy, PartialEq)]
 enum LegalTab {
@@ -31,7 +33,6 @@ impl Component for OnboardingTerms {
         let settings = use_settings_snapshot().settings;
         let dispatch = use_dispatch();
         let query = use_terms();
-        let migration_query = use_migration();
 
         let document = terms_document(&query);
         let error = terms_error(&query);
@@ -47,8 +48,6 @@ impl Component for OnboardingTerms {
             Route::SettingsLauncher {}
         } else if returning {
             Route::Home {}
-        } else if has_migration_data(&migration_query) {
-            Route::OnboardingMigration {}
         } else {
             Route::OnboardingLanguage {}
         };
@@ -301,7 +300,7 @@ fn terms_nav(
         .main_align(Alignment::End)
         .cross_align(Alignment::Center)
         .spacing(12.)
-        .padding(Gaps::new(0., 40., 32., 40.))
+        .padding(nav_padding())
         .maybe_child(back.map(|route| {
             Button::new()
                 .secondary()

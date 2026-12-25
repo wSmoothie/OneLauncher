@@ -1,10 +1,7 @@
 use freya::prelude::*;
 
 use crate::components::{IconType, ScrollArea};
-use crate::hooks::{
-    Actions, has_migration_data, use_dispatch, use_migration, use_onboarding_selection,
-    use_settings_snapshot,
-};
+use crate::hooks::{Actions, use_dispatch, use_onboarding_selection, use_settings_snapshot};
 use crate::i18n::{t, tf};
 use crate::routes::Route;
 use crate::theme::{colors, rounded, text_size};
@@ -24,12 +21,7 @@ impl Component for OnboardingLanguage {
         let current = use_settings_snapshot().settings.language;
         let dispatch = use_dispatch();
         let language = use_onboarding_selection().language;
-        let migration_query = use_migration();
-        let back = if has_migration_data(&migration_query) {
-            Route::OnboardingMigration {}
-        } else {
-            Route::OnboardingTerms {}
-        };
+        let back = Route::OnboardingTerms {};
 
         let rows: Vec<Element> = translations::choices()
             .into_iter()
@@ -59,6 +51,7 @@ impl Component for OnboardingLanguage {
                     .width(Size::fill())
                     .max_height(Size::px(LIST_MAX_H))
                     .show_scrollbar(true)
+                    .scrollbar_gutter(true)
                     .spacing(4.)
                     .children(rows),
             )

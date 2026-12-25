@@ -25,9 +25,9 @@ use crate::view::{
         },
     },
     onboarding::{
-        OnboardingAccount, OnboardingBundlePicker, OnboardingBundles, OnboardingLanguage, OnboardingLocation,
-        OnboardingMigration, OnboardingPreferences, OnboardingSummary, OnboardingTerms,
-        OnboardingWelcome,
+        OnboardingAccount, OnboardingBundlePicker, OnboardingLanguage,
+        OnboardingLocation, OnboardingMigration, OnboardingPreferences, OnboardingSummary,
+        OnboardingTerms, OnboardingWelcome,
     },
 };
 
@@ -57,8 +57,6 @@ pub enum Route {
             OnboardingPreferences {},
             #[route("/onboarding/bundle-picker")]
             OnboardingBundlePicker {},
-            #[route("/onboarding/bundles")]
-            OnboardingBundles {},
             #[route("/onboarding/summary")]
             OnboardingSummary {},
         #[end_layout]
@@ -155,10 +153,7 @@ impl Route {
             Route::OnboardingLanguage { .. } => t("oneclient.routes.onboarding_language"),
             Route::OnboardingAccount { .. } => t("oneclient.routes.onboarding_account"),
             Route::OnboardingPreferences { .. } => t("oneclient.routes.onboarding_preferences"),
-            Route::OnboardingBundlePicker { .. } => {
-                t("oneclient.routes.onboarding_bundle_picker")
-            }
-            Route::OnboardingBundles { .. } => t("oneclient.routes.onboarding_bundles"),
+            Route::OnboardingBundlePicker { .. } => t("oneclient.routes.onboarding_bundle_picker"),
             Route::OnboardingSummary { .. } => t("oneclient.routes.onboarding_summary"),
             Route::Home { .. } => t("oneclient.routes.home"),
             Route::Clusters { .. } => t("oneclient.routes.clusters"),
