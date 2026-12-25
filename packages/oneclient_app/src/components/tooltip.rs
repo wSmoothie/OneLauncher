@@ -21,6 +21,9 @@ pub enum TooltipPlacement {
     Top,
     #[default]
     Bottom,
+    /// Below, its right edge on the anchor's: for anchors at the right end
+    /// of a card or column, so the bubble never reaches past it
+    BottomEnd,
     Left,
     Right,
 }
@@ -307,6 +310,14 @@ fn place(anchor: AnchorRect, placement: TooltipPlacement, size: Size2D) -> (f32,
         ),
         TooltipPlacement::Bottom => (
             centered_x,
+            if fits_below || !fits_above {
+                below
+            } else {
+                above
+            },
+        ),
+        TooltipPlacement::BottomEnd => (
+            anchor.x + anchor.width - size.width,
             if fits_below || !fits_above {
                 below
             } else {

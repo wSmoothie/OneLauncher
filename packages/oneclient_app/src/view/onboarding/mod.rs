@@ -98,6 +98,18 @@ pub(crate) fn onboarding_slide(content: impl IntoElement) -> impl IntoElement {
     slide_in(direction, content)
 }
 
+/// When the current screen came in. A card built long after that (the window
+/// was resized, a search was cleared) is simply there instead of arriving
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+pub(crate) struct ScreenArrival(std::time::Instant);
+
+impl ScreenArrival {
+    pub(crate) fn just_now(self) -> bool {
+        self.0.elapsed() < std::time::Duration::from_millis(500)
+    }
+}
+
 fn slide_in(direction: f32, content: impl IntoElement) -> impl IntoElement {
     let reduce_motion = use_onboarding_selection().reduce_motion;
 
