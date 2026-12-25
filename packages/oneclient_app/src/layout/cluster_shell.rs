@@ -1,5 +1,6 @@
 use freya::prelude::*;
 use freya::router::*;
+use oneclient_db::models::ClusterKind;
 
 use oneclient_content::packages::ContentType;
 
@@ -29,6 +30,9 @@ const ACTION_ICON_SIZE: f32 = 20.;
 /// Fits the longest launch stage ("Downloading") in every theme's font. A minimum width won't do:
 /// Freya adds the button's content on top of it.
 const LAUNCH_WIDTH: f32 = 124.;
+/// What the OneClient features chip and the gap before it take beside an
+/// instance's name
+const CHIP_ROOM: f32 = 190.;
 
 #[derive(PartialEq, Clone, Copy)]
 pub enum ClusterViewShellTab {
@@ -401,6 +405,7 @@ impl Component for InstanceHeader {
                 }
             });
         let title = branded.unwrap_or_else(|| cluster.display_name());
+        let features = cluster.uses_bundles() && cluster.kind != ClusterKind::OneClient;
 
         header
             .child(
@@ -417,13 +422,29 @@ impl Component for InstanceHeader {
                     .width(Size::flex(1.))
                     .spacing(2.)
                     .child(
-                        label()
-                            .text(title)
-                            .font_size(text_size(title_size))
-                            .max_lines(1)
-                            .text_overflow(TextOverflow::Ellipsis)
-                            .font_weight(FontWeight::BOLD)
-                            .color(colors::fg_primary()),
+                        rect()
+                            .horizontal()
+                            .cross_align(Alignment::Center)
+                            .spacing(10.)
+                            .width(Size::fill())
+                            .child(
+                                label()
+                                    .text(title)
+                                    .font_size(text_size(title_size))
+                                    .max_lines(1)
+                                    .text_overflow(TextOverflow::Ellipsis)
+                                    .font_weight(FontWeight::BOLD)
+                                    .max_width(if features {
+                                        Size::func(|ctx| Some((ctx.parent - CHIP_ROOM).max(0.)))
+                                    } else {
+                                        Size::fill()
+                                    })
+                                    .color(colors::fg_primary()),
+                            )
+                            .maybe_child(
+                                features
+                                    .then(|| crate::view::app::cluster::features_chip(cluster_id)),
+                            ),
                     )
                     .child(
                         label()

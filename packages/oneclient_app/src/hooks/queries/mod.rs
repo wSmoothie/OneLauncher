@@ -56,6 +56,7 @@ pub use auth::{
     use_remove_account, use_set_default_account,
 };
 pub use bisect::{BisectAction, BisectMutation, bisect_report, use_bisect, use_bisect_mutation};
+pub(crate) use bundles::use_feature_support;
 pub use bundles::{
     AvailableBundlesQuery, BundleOverridesQuery, BundlesWithStatusQuery, ClusterBundles,
     OnboardingBundlesQuery, available_bundles,
@@ -96,7 +97,7 @@ pub use logs::{
     use_log_action, use_log_content, use_upload_log,
 };
 pub use migration::{MigrationQuery, has_migration_data, migration_detection, use_migration};
-pub(crate) use mutations::{take_bundles, turn_on_bundles};
+pub(crate) use mutations::{setting_up_title, take_bundles};
 pub use mutations::{
     ClusterAction, ClusterMutation, invalidate_after_cli, invalidate_cluster_content_queries,
     invalidate_cluster_queries, invalidate_profile_queries, use_cluster_mutation,

@@ -55,7 +55,7 @@ pub use actions::{
 };
 pub use queries::ALL_VERSIONS;
 pub use queries::PackageUpdatesQuery;
-pub(crate) use queries::{take_bundles, turn_on_bundles};
+pub(crate) use queries::{setting_up_title, take_bundles, use_feature_support};
 pub(crate) use queries::use_folder_watch;
 pub use queries::wardrobe;
 pub use queries::{

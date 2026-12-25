@@ -9,6 +9,7 @@ use oneclient_content::modpacks::{MODPACK_BUNDLE_NAME, SHARE_EXTENSION, detect_f
 use oneclient_content::packages::PackageError;
 use oneclient_core::busy::{claim_import, import_running, modpack_job_idle, set_import_running};
 use oneclient_core::clusters::ModpackSource;
+use oneclient_core::clusters::features::{self, BundleSelection};
 use oneclient_core::{
     ExternalImportReport, ExternalInstance, ImportChoices, InstanceArchive, UnpublishedCheck,
     UnpublishedFile, alternative_version_id, discard_instance_archive, find_unpublished_mods,
@@ -130,7 +131,7 @@ pub struct ExternalImportJob {
     pub choices: ImportChoices,
     pub alternatives: Vec<AlternativePick>,
     pub workdir: Option<PathBuf>,
-    pub bundles: Option<Vec<String>>,
+    pub features: Option<BundleSelection>,
     pub reviewed: Option<(u64, Vec<UnpublishedFile>)>,
 }
 
@@ -148,7 +149,7 @@ impl ExternalImportJob {
             choices: ImportChoices::default(),
             alternatives: Vec::new(),
             workdir: None,
-            bundles: None,
+            features: None,
             reviewed: None,
         }
     }
@@ -160,10 +161,73 @@ impl ExternalImportJob {
             .map(|instance| {
                 let mut job = Self::as_is(instance);
                 job.choices.move_files = true;
+                job.features = Some(BundleSelection::Defaults);
                 job.workdir = Some(workdir.clone());
                 job
             })
             .collect()
+    }
+}
+
+/// Turns OneClient's features on for a freshly imported instance. Bundles
+/// the player picked by name keep going through the path that records
+/// their choices
+async fn enable_features(
+    actions: &Actions,
+    state: &std::sync::Arc<oneclient_core::LauncherState>,
+    report: &ExternalImportReport,
+    selection: BundleSelection,
+    batch: (usize, usize),
+) {
+    match selection {
+        BundleSelection::Picked(bundles) => {
+            crate::hooks::take_bundles(
+                actions,
+                state,
+                report.cluster_id,
+                &report.cluster_name,
+                Some(batch),
+                &bundles,
+            )
+            .await;
+        }
+        BundleSelection::Defaults => {
+            let cluster_id = report.cluster_id;
+            let title = crate::hooks::setting_up_title(&report.cluster_name, Some(batch));
+            let outcome = off_ui({
+                let state = state.clone();
+                async move {
+                    if matches!(
+                        features::cluster_support(&state, cluster_id).await,
+                        Ok(features::FeatureSupport::Unsupported(_))
+                    ) {
+                        return Ok(());
+                    }
+                    let progress = GroupedProgressSession::start(&state.services.events, title);
+                    let result = features::enable_with_progress(
+                        &state,
+                        cluster_id,
+                        BundleSelection::Defaults,
+                        &progress,
+                    )
+                    .await;
+                    progress.finish();
+                    result
+                }
+            })
+            .await;
+            if let Err(err) = outcome {
+                tracing::warn!(cluster_id, error = %err, "could not turn on OneClient features for the imported instance");
+                actions
+                    .notify(tf(
+                        "oneclient.actions.external_import.features_failed",
+                        &[&report.cluster_name],
+                    ))
+                    .body(err.to_string())
+                    .error()
+                    .send();
+            }
+        }
     }
 }
 
@@ -372,7 +436,7 @@ impl Actions {
                         choices,
                         alternatives,
                         workdir: _,
-                        bundles,
+                        features,
                         reviewed: _,
                     } = job;
                     let name = instance.name.clone();
@@ -402,11 +466,9 @@ impl Actions {
                                 Some(&session),
                             )
                             .await;
-                            if outcome.is_ok() {
-                                session.finish();
-                            } else {
-                                session.abort();
-                            }
+                            // The batch summary below is the completion notice. Remove the
+                            // temporary progress card before the next instance starts.
+                            session.abort();
                             outcome
                         }
                     })
@@ -429,13 +491,13 @@ impl Actions {
                                     open_when_done: false,
                                 });
                             }
-                            if let Some(bundles) = bundles {
-                                crate::hooks::take_bundles(
+                            if let Some(selection) = features {
+                                enable_features(
                                     &actions,
                                     &state,
-                                    report.cluster_id,
-                                    &report.cluster_name,
-                                    &bundles,
+                                    &report,
+                                    selection,
+                                    (position, total),
                                 )
                                 .await;
                                 crate::hooks::invalidate_cluster_queries().await;
