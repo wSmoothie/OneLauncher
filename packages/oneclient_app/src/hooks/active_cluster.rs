@@ -229,12 +229,17 @@ pub struct OnboardingSelectionState {
     /// late-settling bundle list still gets the right defaults
     pub user_touched: State<bool>,
     /// `None` means "no migration decision yet"
+    pub importing_client: State<bool>,
     pub migrated_categories: State<Option<Vec<String>>>,
     pub language: State<String>,
     pub reduce_motion: State<bool>,
     /// `None` = don't import
     pub import_folder: State<Option<String>>,
     pub import_dedicated: State<bool>,
+    /// Which instances come over from which launchers, and how; starting
+    /// fresh until the player picks a source
+    pub import_plan: State<crate::view::onboarding::ImportPlan>,
+    pub import_extra: State<Vec<oneclient_core::ExternalDetection>>,
     pub picks_location: State<bool>,
     pub chrome_opacity: State<f32>,
 }
