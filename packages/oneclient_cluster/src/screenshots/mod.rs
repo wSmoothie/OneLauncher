@@ -99,10 +99,27 @@ pub fn load_screenshot(path: &Path, max_edge: Option<u32>) -> ClusterResult<Byte
 
 pub fn load_picked_image(path: &Path, max_edge: Option<u32>) -> ClusterResult<Bytes> {
     let raw = std::fs::read(path).map_err(ScreenshotsError::Io)?;
-    Ok(match max_edge {
-        Some(edge) => thumbnail(&raw, edge).unwrap_or_else(|| Bytes::from(raw)),
-        None => Bytes::from(raw),
-    })
+    let resized = max_edge.and_then(|edge| thumbnail(&raw, edge));
+    // The UI draws PNG and JPEG; anything else (the WebP icons other
+    // launchers keep) is turned into a PNG, or it would not show at all
+    Ok(resized
+        .or_else(|| (!drawable(&raw)).then(|| as_png(&raw)).flatten())
+        .unwrap_or_else(|| Bytes::from(raw)))
+}
+
+fn drawable(raw: &[u8]) -> bool {
+    matches!(
+        image::guess_format(raw),
+        Ok(image::ImageFormat::Png | image::ImageFormat::Jpeg) | Err(_)
+    )
+}
+
+fn as_png(raw: &[u8]) -> Option<Bytes> {
+    let img = image::load_from_memory(raw).ok()?;
+    let mut out = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .ok()?;
+    Some(Bytes::from(out))
 }
 
 pub(crate) fn thumbnail(raw: &[u8], max_edge: u32) -> Option<Bytes> {
