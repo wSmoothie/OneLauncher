@@ -20,6 +20,12 @@ pub(crate) use selection::{
 
 pub use account::OnboardingAccount;
 pub use bundle_picker::OnboardingBundlePicker;
+pub use import::OnboardingImport;
+pub(crate) use import::plan::ImportPlan;
+pub(crate) use import::{
+    PlannedImport, import_sources, left_out_by_source, onboarding_sources, part_label,
+    planned_imports,
+};
 pub use language::OnboardingLanguage;
 pub use location::OnboardingLocation;
 pub use migration::OnboardingMigration;
@@ -37,31 +43,54 @@ use freya::router::{RouterContext, use_route};
 
 use crate::Route;
 use crate::components::{Button, Icon, IconType};
-use crate::hooks::{has_migration_data, use_migration, use_onboarding_selection};
+use crate::hooks::{
+    external_launchers, migration_detection, use_external_launchers, use_migration,
+    use_onboarding_selection,
+};
 use crate::i18n::t;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::{border_all_color, entrance_motion_layer};
+use oneclient_core::{ExternalLauncher, MigrationSource};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct OnboardingFlow {
+    /// OneClient's own earlier install, or a bare `.minecraft` without the
+    /// Minecraft Launcher's profiles
     pub migration: bool,
+    pub imports: bool,
 }
 
 pub(crate) fn use_onboarding_flow() -> OnboardingFlow {
     let migration_query = use_migration();
+    let imports_query = use_external_launchers();
+    // Unknown until the scan is done; offered before, the copy could be
+    // picked and then disappear again
+    let minecraft = external_launchers(&imports_query).is_none_or(|found| {
+        import_sources(found)
+            .iter()
+            .any(|source| source.launcher == ExternalLauncher::MinecraftLauncher)
+    });
+    // The import step lists the Minecraft Launcher's profiles itself, so the
+    // plain folder copy is only the fallback
+    let migration = migration_detection(&migration_query).is_some_and(|detection| {
+        !detection.instances.is_empty()
+            && (detection.source != MigrationSource::Vanilla || !minecraft)
+    });
+    // Manual folder selection is available even when the scan finds nothing.
     OnboardingFlow {
-        migration: has_migration_data(&migration_query),
+        migration,
+        imports: true,
     }
 }
 
 pub fn onboarding_total(flow: OnboardingFlow, picks_location: bool) -> usize {
-    7 + usize::from(flow.migration) + usize::from(picks_location)
+    7 + usize::from(flow.migration) + usize::from(flow.imports) + usize::from(picks_location)
 }
 
 pub fn onboarding_step_index(route: &Route, flow: OnboardingFlow, picks_location: bool) -> usize {
     let location = usize::from(picks_location);
     let migration = usize::from(flow.migration);
-    let shift = location + migration;
+    let shift = location + migration + usize::from(flow.imports);
 
     match route {
         Route::OnboardingWelcome {} => 0,
@@ -70,6 +99,7 @@ pub fn onboarding_step_index(route: &Route, flow: OnboardingFlow, picks_location
         Route::OnboardingLanguage {} => 2 + location,
         Route::OnboardingAccount {} => 3 + location,
         Route::OnboardingMigration {} => 4 + location,
+        Route::OnboardingImport {} => 4 + location + migration,
         Route::OnboardingBundlePicker {} => 4 + shift,
         Route::OnboardingPreferences {} => 5 + shift,
         Route::OnboardingSummary {} => 6 + shift,
@@ -101,12 +131,27 @@ pub(crate) fn onboarding_slide(content: impl IntoElement) -> impl IntoElement {
 /// When the current screen came in. A card built long after that (the window
 /// was resized, a search was cleared) is simply there instead of arriving
 #[derive(Clone, Copy)]
-#[allow(dead_code)]
 pub(crate) struct ScreenArrival(std::time::Instant);
 
 impl ScreenArrival {
     pub(crate) fn just_now(self) -> bool {
         self.0.elapsed() < std::time::Duration::from_millis(500)
+    }
+}
+
+/// The same entrance for pages inside a step (the import step's screens);
+/// remount it with a new key to play it again
+#[derive(PartialEq)]
+pub(crate) struct StageSlide {
+    pub(crate) direction: f32,
+    pub(crate) content: Element,
+}
+
+impl Component for StageSlide {
+    fn render(&self) -> impl IntoElement {
+        let direction = use_hook(|| self.direction);
+        use_hook(|| provide_context(ScreenArrival(std::time::Instant::now())));
+        slide_in(direction, self.content.clone())
     }
 }
 
@@ -521,6 +566,9 @@ mod tests {
         if steps.migration {
             routes.push(Route::OnboardingMigration {});
         }
+        if steps.imports {
+            routes.push(Route::OnboardingImport {});
+        }
 
         routes.extend([
             Route::OnboardingBundlePicker {},
@@ -534,26 +582,28 @@ mod tests {
     #[test]
     fn every_run_numbers_its_steps_one_after_another() {
         for migration in [false, true] {
-            for picks_location in [false, true] {
-                let steps = OnboardingFlow { migration };
-                let routes = flow(steps, picks_location);
-                let total = onboarding_total(steps, picks_location);
+            for imports in [false, true] {
+                for picks_location in [false, true] {
+                    let steps = OnboardingFlow { migration, imports };
+                    let routes = flow(steps, picks_location);
+                    let total = onboarding_total(steps, picks_location);
 
-                assert_eq!(
-                    routes.len(),
-                    total,
-                    "the bar is drawn out of {total} but the run has {} steps \
-                     ({steps:?}, folder: {picks_location})",
-                    routes.len()
-                );
-
-                for (position, route) in routes.iter().enumerate() {
                     assert_eq!(
-                        onboarding_step_index(route, steps, picks_location),
-                        position,
-                        "{route:?} is numbered off its place in the run \
-                         ({steps:?}, folder: {picks_location})"
+                        routes.len(),
+                        total,
+                        "the bar is drawn out of {total} but the run has {} steps \
+                         ({steps:?}, folder: {picks_location})",
+                        routes.len()
                     );
+
+                    for (position, route) in routes.iter().enumerate() {
+                        assert_eq!(
+                            onboarding_step_index(route, steps, picks_location),
+                            position,
+                            "{route:?} is numbered off its place in the run \
+                             ({steps:?}, folder: {picks_location})"
+                        );
+                    }
                 }
             }
         }

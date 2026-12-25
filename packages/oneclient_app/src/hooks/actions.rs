@@ -592,6 +592,8 @@ impl Actions {
         source: oneclient_core::MigrationSource,
         folder_name: impl Into<String>,
         target: oneclient_core::ImportTarget,
+        // Started once this copy is over: both can write to the shared folder
+        then: Vec<ExternalImportJob>,
     ) {
         let folder_name = folder_name.into();
         let actions = self.clone();
@@ -639,7 +641,12 @@ impl Actions {
             }
             drop(slot);
             actions.set_importing(oneclient_core::busy::import_running());
-            actions.resume_imports();
+            // Setup's own imports go before a modpack that queued up meanwhile
+            if then.is_empty() {
+                actions.resume_imports();
+            } else {
+                actions.import_external_instances(then);
+            }
         });
     }
 

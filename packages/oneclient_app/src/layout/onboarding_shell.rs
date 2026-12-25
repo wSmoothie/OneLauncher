@@ -12,7 +12,7 @@ use crate::hooks::{
 use crate::i18n::t;
 use crate::theme::{colors, text_size};
 use crate::view::onboarding::{
-    default_selection, onboarding_step_index, onboarding_total,
+    default_selection, onboarding_dense, onboarding_step_index, onboarding_total,
     use_onboarding_flow,
 };
 
@@ -23,11 +23,14 @@ impl Component for OnboardingShell {
     fn render(&self) -> impl IntoElement {
         let mut selected = use_state(HashSet::new);
         let user_touched = use_state(|| false);
+        let importing_client = use_state(|| false);
         let migrated_categories = use_state(|| None::<Vec<String>>);
         let language = use_state(|| "English".to_string());
         let reduce_motion = use_state(|| false);
         let import_folder = use_state(|| None::<String>);
         let import_dedicated = use_state(|| false);
+        let import_plan = use_state(crate::view::onboarding::ImportPlan::default);
+        let import_extra = use_state(Vec::<oneclient_core::ExternalDetection>::new);
         let picks_location = use_state({
             let fresh = use_launcher().needs_location;
             move || fresh
@@ -40,15 +43,20 @@ impl Component for OnboardingShell {
         use_provide_onboarding_selection(OnboardingSelectionState {
             selected,
             user_touched,
+            importing_client,
             migrated_categories,
             language,
             reduce_motion,
             import_folder,
             import_dedicated,
+            import_plan,
+            import_extra,
             picks_location,
             chrome_opacity,
         });
 
+        // Starts the scans of other launchers on Welcome so the steps that
+        // depend on them are settled by the time they come up
         let flow = use_onboarding_flow();
 
         let choosing_location = *picks_location.read();
@@ -66,7 +74,13 @@ impl Component for OnboardingShell {
             let Some(items) = onboarding_bundles_items(&bundles) else {
                 return;
             };
-            let categories = migrated_categories.read().clone();
+            let mut categories = migrated_categories.read().clone();
+            if *importing_client.read() {
+                let wanted = categories.get_or_insert_with(Vec::new);
+                if !wanted.iter().any(|c| c.eq_ignore_ascii_case("PvP")) {
+                    wanted.push("PvP".to_string());
+                }
+            }
             let defaults = default_selection(&items, categories.as_deref());
             if *selected.peek() != defaults {
                 selected.set(defaults);
@@ -74,6 +88,7 @@ impl Component for OnboardingShell {
         });
 
         let chrome = *chrome_opacity.read();
+        let compact_import = matches!(route, Route::OnboardingImport {}) && onboarding_dense();
 
         rect()
             .background(colors::page())
@@ -111,7 +126,7 @@ impl Component for OnboardingShell {
                             .height(Size::flex(1.0))
                             .overflow(Overflow::Clip)
                             .child(Outlet::<Route>::new())
-                            .child(copyright(chrome)),
+                            .child(copyright(chrome, compact_import)),
                     ),
             )
     }
@@ -132,9 +147,13 @@ fn progress_bar(step_index: usize, total: usize) -> impl IntoElement {
         )
 }
 
-fn copyright(opacity: f32) -> impl IntoElement {
+fn copyright(opacity: f32, compact_import: bool) -> impl IntoElement {
     rect()
-        .position(Position::new_absolute().bottom(16.).left(24.))
+        .position(
+            Position::new_absolute()
+                .bottom(if compact_import { 5. } else { 16. })
+                .left(24.),
+        )
         .interactive(false)
         .opacity(opacity)
         .child(

@@ -23,6 +23,8 @@ impl Component for OnboardingAccount {
         let flow = use_onboarding_flow();
         let next = if flow.migration {
             Route::OnboardingMigration {}
+        } else if flow.imports {
+            Route::OnboardingImport {}
         } else {
             Route::OnboardingBundlePicker {}
         };
