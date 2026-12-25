@@ -1,0 +1,153 @@
+//! ATLauncher keeps one folder per instance in `instances/<name>/`, which
+//! is also the game directory. Its `instance.json` is a Mojang version file
+//! (`id` is the game version) with ATLauncher's own settings under
+//! `launcher`
+//!
+//! ATLauncher is portable: the installer puts it in `%APPDATA%\ATLauncher`
+//! on Windows, the Linux packages in `~/.local/share/atlauncher`, but the
+//! zip runs from wherever it was unpacked. Sign-ins sit in
+//! `configs/accounts.json`, outside every instance
+
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+use crate::LauncherResult;
+use oneclient_common::domain::ProviderId;
+
+use super::{
+    ExternalDetection, ExternalInstance, ExternalLauncher, ExternalSettings, LinkedPack, java,
+};
+
+const INSTANCE_EXCLUDE: &[&str] = &["instance.json", "instance.png", "disabledmods"];
+
+pub fn default_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(dirs) = directories::BaseDirs::new() {
+        #[cfg(target_os = "windows")]
+        roots.push(dirs.data_dir().join("ATLauncher"));
+        #[cfg(target_os = "macos")]
+        roots.push(dirs.data_dir().join("ATLauncher"));
+        #[cfg(target_os = "linux")]
+        {
+            roots.push(dirs.data_dir().join("atlauncher"));
+            roots.push(
+                dirs.home_dir()
+                    .join(".var/app/com.atlauncher.ATLauncher/data"),
+            );
+        }
+    }
+    roots.retain(|root| looks_like_root(root));
+    roots
+}
+
+pub fn looks_like_root(root: &Path) -> bool {
+    instances_dir(root).is_some()
+        && (root.join("configs").join("ATLauncher.json").is_file()
+            || root.join("configs").join("ATLauncher.conf").is_file())
+}
+
+/// Old installs used `Instances/`, renamed on the next start
+fn instances_dir(root: &Path) -> Option<PathBuf> {
+    ["instances", "Instances"]
+        .iter()
+        .map(|name| root.join(name))
+        .find(|dir| dir.is_dir())
+}
+
+#[tracing::instrument]
+pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>> {
+    let Some(instances_dir) = instances_dir(root) else {
+        return Ok(None);
+    };
+
+    let mut instances = Vec::new();
+    for dir in super::subfolders(&instances_dir).await {
+        let Some(json) = super::read_json_file(&dir.join("instance.json")).await else {
+            continue;
+        };
+        if let Some(instance) = read_instance(&dir, &json).await {
+            instances.push(instance);
+        }
+    }
+
+    Ok(Some(ExternalDetection::by_name(
+        ExternalLauncher::AtLauncher,
+        root,
+        instances,
+    )))
+}
+
+async fn read_instance(dir: &Path, json: &Value) -> Option<ExternalInstance> {
+    let launcher = json.get("launcher")?;
+    let mc_version = json["id"].as_str()?.to_string();
+    let folder = dir.file_name()?.to_string_lossy().into_owned();
+    let name = super::json_text(&launcher["name"]).unwrap_or_else(|| folder.clone());
+
+    let mut instance = ExternalInstance::blank(
+        ExternalLauncher::AtLauncher,
+        folder,
+        name,
+        dir.to_path_buf(),
+        mc_version.clone(),
+    );
+
+    let loader = &launcher["loaderVersion"];
+    if let Some(kind) = loader["type"].as_str() {
+        match super::loader_named(kind) {
+            Some(found) => {
+                instance.loader = found;
+                instance.loader_version = loader["version"]
+                    .as_str()
+                    .map(|v| super::strip_mc_prefix(v, &mc_version));
+            }
+            None if kind.eq_ignore_ascii_case("LegacyFabric") => {
+                instance.unsupported_loader = Some("Legacy Fabric".to_string());
+            }
+            None => instance.unsupported_loader = Some(kind.to_string()),
+        }
+    }
+
+    instance.icon = Some(dir.join("instance.png")).filter(|icon| icon.is_file());
+    instance.notes = super::json_text(&launcher["description"]);
+    instance.hints.last_played = super::parse_time(&launcher["lastPlayed"]);
+    instance.linked_pack = linked_pack(launcher);
+    instance.layout.exclude = INSTANCE_EXCLUDE.iter().map(|s| (*s).to_string()).collect();
+
+    let mut settings = ExternalSettings {
+        mem_max: super::json_memory(&launcher["maximumMemory"]),
+        jvm_args: super::json_text(&launcher["javaArguments"]),
+        ..ExternalSettings::default()
+    };
+    settings.java_major = java::major_named(&launcher["javaPath"]).await;
+    if launcher["enableCommands"].as_bool() == Some(true) {
+        let hook = |key: &str| {
+            launcher[key]
+                .as_str()
+                .map(str::trim)
+                .filter(|cmd| !cmd.is_empty() && !cmd.contains('%'))
+                .map(str::to_string)
+        };
+        settings.hook_pre = hook("preLaunchCommand");
+        settings.hook_wrapper = hook("wrapperCommand");
+        settings.hook_post = hook("postExitCommand");
+    }
+    instance.settings = settings;
+
+    Some(instance)
+}
+
+fn linked_pack(launcher: &Value) -> Option<LinkedPack> {
+    LinkedPack::from_ids(
+        ProviderId::Modrinth,
+        &launcher["modrinthProject"]["id"],
+        &launcher["modrinthVersion"]["id"],
+    )
+    .or_else(|| {
+        LinkedPack::from_ids(
+            ProviderId::CurseForge,
+            &launcher["curseForgeProject"]["id"],
+            &launcher["curseForgeFile"]["id"],
+        )
+    })
+}

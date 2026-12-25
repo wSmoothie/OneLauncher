@@ -12,9 +12,13 @@ mod archive;
 mod art;
 mod art_lunar;
 mod art_prism;
+pub mod atlauncher;
 mod block_icon;
+pub mod crystal;
 pub mod curseforge;
 pub mod dawn;
+pub mod ftb_app;
+pub mod gdlauncher;
 mod import;
 mod ini;
 mod java;
@@ -23,9 +27,12 @@ pub mod minecraft_launcher;
 pub mod modrinth_app;
 mod nbt_peek;
 mod parts;
+pub mod polymerium;
 pub mod prism;
 mod screen;
+pub mod technic;
 mod version_json;
+pub mod xmcl;
 
 use std::path::{Path, PathBuf};
 
@@ -56,6 +63,14 @@ pub enum ExternalLauncher {
     Lunar,
     Dawn,
     CurseForge,
+    AtLauncher,
+    GdLauncher,
+    GdLauncherLegacy,
+    FtbApp,
+    Technic,
+    Xmcl,
+    Polymerium,
+    Crystal,
 }
 
 impl ExternalLauncher {
@@ -68,6 +83,14 @@ impl ExternalLauncher {
         Self::Lunar,
         Self::Dawn,
         Self::CurseForge,
+        Self::AtLauncher,
+        Self::GdLauncher,
+        Self::GdLauncherLegacy,
+        Self::FtbApp,
+        Self::Technic,
+        Self::Xmcl,
+        Self::Polymerium,
+        Self::Crystal,
     ];
 
     pub fn id(self) -> &'static str {
@@ -80,6 +103,14 @@ impl ExternalLauncher {
             Self::Lunar => "lunar",
             Self::Dawn => "dawn",
             Self::CurseForge => "curseforge",
+            Self::AtLauncher => "atlauncher",
+            Self::GdLauncher => "gdlauncher",
+            Self::GdLauncherLegacy => "gdlauncher_legacy",
+            Self::FtbApp => "ftb_app",
+            Self::Technic => "technic",
+            Self::Xmcl => "xmcl",
+            Self::Polymerium => "polymerium",
+            Self::Crystal => "crystal",
         }
     }
 
@@ -93,6 +124,14 @@ impl ExternalLauncher {
             Self::Lunar => "Lunar Client",
             Self::Dawn => "Dawn",
             Self::CurseForge => "CurseForge",
+            Self::AtLauncher => "ATLauncher",
+            Self::GdLauncher => "GDLauncher",
+            Self::GdLauncherLegacy => "GDLauncher (legacy)",
+            Self::FtbApp => "FTB App",
+            Self::Technic => "Technic Launcher",
+            Self::Xmcl => "X Minecraft Launcher",
+            Self::Polymerium => "Polymerium",
+            Self::Crystal => "Crystal Launcher",
         }
     }
 
@@ -113,7 +152,15 @@ impl ExternalLauncher {
             | Self::MultiMc
             | Self::ModrinthApp
             | Self::MinecraftLauncher
-            | Self::CurseForge => SourceKind::Launcher,
+            | Self::CurseForge
+            | Self::AtLauncher
+            | Self::GdLauncher
+            | Self::GdLauncherLegacy
+            | Self::FtbApp
+            | Self::Technic
+            | Self::Xmcl
+            | Self::Polymerium
+            | Self::Crystal => SourceKind::Launcher,
         }
     }
 }
@@ -168,6 +215,20 @@ pub struct LinkedPack {
     pub provider: ProviderId,
     pub project_id: String,
     pub version_id: String,
+}
+
+impl LinkedPack {
+    pub(super) fn from_ids(
+        provider: ProviderId,
+        project_id: &serde_json::Value,
+        version_id: &serde_json::Value,
+    ) -> Option<Self> {
+        Some(Self {
+            provider,
+            project_id: json_id(project_id)?,
+            version_id: json_id(version_id)?,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -476,6 +537,18 @@ pub async fn detect_all() -> Vec<ExternalDetection> {
     }
 
     detect!(CurseForge, curseforge::default_roots, curseforge::detect_at);
+    detect!(AtLauncher, atlauncher::default_roots, atlauncher::detect_at);
+    detect!(GdLauncher, gdlauncher::default_root, gdlauncher::detect_at);
+    detect!(
+        GdLauncherLegacy,
+        gdlauncher::default_legacy_root,
+        gdlauncher::detect_legacy_at
+    );
+    detect!(FtbApp, ftb_app::default_roots, ftb_app::detect_at);
+    detect!(Technic, technic::default_root, technic::detect_at);
+    detect!(Xmcl, xmcl::default_root, xmcl::detect_at);
+    detect!(Polymerium, polymerium::default_roots, polymerium::detect_at);
+    detect!(Crystal, crystal::default_roots, crystal::detect_at);
 
     for detection in &mut found {
         for instance in &mut detection.instances {
@@ -523,8 +596,24 @@ pub async fn detect_folder(root: PathBuf) -> LauncherResult<Option<ExternalDetec
         lunar::detect_at(&root).await?
     } else if dawn::looks_like_root(&root) {
         dawn::detect_at(&root).await?
+    } else if gdlauncher::looks_like_root(&root) {
+        gdlauncher::detect_at(&root).await?
+    } else if atlauncher::looks_like_root(&root) {
+        atlauncher::detect_at(&root).await?
+    } else if ftb_app::looks_like_root(&root) {
+        ftb_app::detect_at(&root).await?
+    } else if technic::looks_like_root(&root) {
+        technic::detect_at(&root).await?
     } else if curseforge::looks_like_root(&root) {
         curseforge::detect_at(&root).await?
+    } else if gdlauncher::looks_like_legacy_root(&root) {
+        gdlauncher::detect_legacy_at(&root).await?
+    } else if xmcl::looks_like_root(&root) {
+        xmcl::detect_at(&root).await?
+    } else if polymerium::looks_like_root(&root) {
+        polymerium::detect_at(&root).await?
+    } else if crystal::looks_like_root(&root) {
+        crystal::detect_at(&root).await?
     } else if minecraft_launcher::looks_like_root(&root) {
         minecraft_launcher::detect_at(&root).await?
     } else {
@@ -577,6 +666,17 @@ impl ExternalInstance {
         }
     }
 
+    /// Takes the loader as the launcher spells it, or marks it unsupported
+    pub(super) fn set_loader(&mut self, kind: &str, version: Option<&str>) {
+        match loader_named(kind) {
+            Some(GameLoader::Vanilla) => self.loader = GameLoader::Vanilla,
+            Some(loader) => {
+                self.loader = loader;
+                self.loader_version = version.map(|v| strip_mc_prefix(v, &self.mc_version));
+            }
+            None => self.unsupported_loader = Some(kind.to_string()),
+        }
+    }
 }
 
 /// A JSON file, read leniently: .NET writers put a byte-order mark first
@@ -597,6 +697,16 @@ pub(super) fn json_id(value: &serde_json::Value) -> Option<String> {
 pub(super) fn json_text(value: &serde_json::Value) -> Option<String> {
     let text = value.as_str()?.trim();
     (!text.is_empty()).then(|| text.to_string())
+}
+
+pub(super) fn json_path(value: &serde_json::Value) -> Option<PathBuf> {
+    json_text(value).map(|path| tidy_path(&path))
+}
+
+/// Megabytes for the game, unless too few for it to start
+pub(super) fn json_memory(value: &serde_json::Value) -> Option<u32> {
+    let mb = u32::try_from(value.as_u64()?).ok()?;
+    (mb >= 512).then_some(mb)
 }
 
 /// A point in time as launchers record it, in Unix seconds: epoch
