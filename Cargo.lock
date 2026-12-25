@@ -4965,6 +4965,7 @@ dependencies = [
  "trash",
  "url",
  "uuid 1.26.1",
+ "windows-registry",
  "windows-sys 0.61.2",
 ]
 

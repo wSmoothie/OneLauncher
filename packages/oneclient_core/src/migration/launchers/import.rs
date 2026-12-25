@@ -26,7 +26,7 @@ use crate::game::SyncBlock;
 use crate::state::LauncherState;
 
 use super::parts::{CopyPlan, WORLD_TERRAIN, is_world_terrain};
-use super::{ExternalInstance, ExternalSettings, LinkedPack, Part, PartSet};
+use super::{ExternalInstance, ExternalLauncher, ExternalSettings, LinkedPack, Part, PartSet};
 
 /// Content the package store manages; copied through the store rather than
 /// as plain files so it shows up (and updates) like anything else installed
@@ -1797,6 +1797,12 @@ async fn copy_game(
         exclude.extend(SHARED_EXCLUDE);
         copy_filtered(shared, dest, &exclude, keep, &skip, skipped).await;
         roots.push((shared.as_path(), exclude));
+    } else if let Some(shared) = &instance.layout.shared_dir
+        && instance.launcher == ExternalLauncher::Lunar
+        && instance.hints.last_played.is_some()
+    {
+        // Every Lunar profile keeps its worlds there, so say they are missing
+        skipped.push(shared.to_string_lossy().into_owned());
     }
 
     if source.is_dir() {
