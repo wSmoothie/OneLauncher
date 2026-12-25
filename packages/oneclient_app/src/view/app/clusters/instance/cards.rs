@@ -12,7 +12,7 @@ pub const VERSION_ROW_H: f32 = 48.;
 pub const VERSION_ROW_SPACING: f32 = 4.;
 pub const LOADER_MARK_SIZE: f32 = 22.;
 pub const BUNDLE_COLUMNS: usize = 3;
-pub const BUNDLE_CARD_H: f32 = 132.;
+pub const BUNDLE_CARD_H: f32 = 144.;
 pub const LOADER_COLUMNS: usize = 2;
 pub const LOADER_CARD_H: f32 = 124.;
 
@@ -20,6 +20,11 @@ const MARKER_SIZE: f32 = 18.;
 const MARKER_MARK: f32 = 12.;
 const MARKER_DOT: f32 = 7.;
 const MARKER_RADIUS: f32 = 5.;
+
+pub fn bundle_columns() -> usize {
+    let width = Platform::get().current_window().root_size.read().width;
+    if width < 1000. { 2 } else { BUNDLE_COLUMNS }
+}
 
 #[derive(PartialEq)]
 pub struct SelectCard {
@@ -139,7 +144,7 @@ pub fn marker(selected: bool, checkbox: bool) -> Element {
             if selected {
                 colors::brand()
             } else {
-                colors::control_border()
+                colors::control_outline()
             },
         ))
         .maybe_child(selected.then(|| {
@@ -290,6 +295,7 @@ pub fn cell_card(card: CellCard) -> Element {
                                 .font_size(text_size(14.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .max_lines(1)
+                                .text_overflow(TextOverflow::Ellipsis)
                                 .color(colors::fg_primary()),
                         )
                         .maybe_child(corner),
@@ -301,7 +307,7 @@ pub fn cell_card(card: CellCard) -> Element {
                         .font_size(text_size(12.))
                         .line_height(1.4)
                         .max_lines(3)
-                        .color(colors::fg_secondary()),
+                        .color(colors::fg_secondary_readable()),
                 ),
         )
         .maybe_child(meta.map(|meta| {
@@ -309,7 +315,7 @@ pub fn cell_card(card: CellCard) -> Element {
                 .text(meta)
                 .font_size(text_size(11.))
                 .max_lines(1)
-                .color(colors::fg_secondary())
+                .color(colors::fg_secondary_readable())
                 .into_element()
         }))
         .into_element();
