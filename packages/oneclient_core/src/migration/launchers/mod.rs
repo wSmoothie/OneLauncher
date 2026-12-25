@@ -1,5 +1,6 @@
 //! Imports instances from third-party launchers: Prism and its MultiMC
-//! relatives and the Modrinth App
+//! relatives, the Modrinth App, the Minecraft Launcher, Lunar Client, Dawn
+//! and the rest of [`ExternalLauncher::ALL`]
 //!
 //! An imported instance normally becomes its own isolated cluster with its
 //! content registered in the package store. Any instance can instead be
@@ -8,14 +9,19 @@
 //! along, its mods stay behind
 
 mod archive;
+pub mod curseforge;
+pub mod dawn;
 mod import;
 mod ini;
 mod java;
+pub mod lunar;
+pub mod minecraft_launcher;
 pub mod modrinth_app;
 mod nbt_peek;
 mod parts;
 pub mod prism;
 mod screen;
+mod version_json;
 
 use std::path::{Path, PathBuf};
 
@@ -42,6 +48,10 @@ pub enum ExternalLauncher {
     PolyMc,
     MultiMc,
     ModrinthApp,
+    MinecraftLauncher,
+    Lunar,
+    Dawn,
+    CurseForge,
 }
 
 impl ExternalLauncher {
@@ -50,6 +60,10 @@ impl ExternalLauncher {
         Self::PolyMc,
         Self::MultiMc,
         Self::ModrinthApp,
+        Self::MinecraftLauncher,
+        Self::Lunar,
+        Self::Dawn,
+        Self::CurseForge,
     ];
 
     pub fn id(self) -> &'static str {
@@ -58,6 +72,10 @@ impl ExternalLauncher {
             Self::PolyMc => "polymc",
             Self::MultiMc => "multimc",
             Self::ModrinthApp => "modrinth_app",
+            Self::MinecraftLauncher => "minecraft_launcher",
+            Self::Lunar => "lunar",
+            Self::Dawn => "dawn",
+            Self::CurseForge => "curseforge",
         }
     }
 
@@ -67,6 +85,10 @@ impl ExternalLauncher {
             Self::PolyMc => "PolyMC",
             Self::MultiMc => "MultiMC",
             Self::ModrinthApp => "Modrinth App",
+            Self::MinecraftLauncher => "Minecraft Launcher",
+            Self::Lunar => "Lunar Client",
+            Self::Dawn => "Dawn",
+            Self::CurseForge => "CurseForge",
         }
     }
 
@@ -76,6 +98,8 @@ impl ExternalLauncher {
     /// defaults; where each instance goes is still decided per instance
     pub fn kind(self) -> SourceKind {
         match self {
+            Self::Lunar
+            | Self::Dawn => SourceKind::Client,
             // The Minecraft Launcher and its look-alikes run versions and
             // loaders the player picked and add no features of their own;
             // their vanilla installs still go into OneClient's versions per
@@ -83,7 +107,9 @@ impl ExternalLauncher {
             Self::Prism
             | Self::PolyMc
             | Self::MultiMc
-            | Self::ModrinthApp => SourceKind::Launcher,
+            | Self::ModrinthApp
+            | Self::MinecraftLauncher
+            | Self::CurseForge => SourceKind::Launcher,
         }
     }
 }
@@ -295,7 +321,15 @@ impl ExternalInstance {
             self.hints.worlds += count(shared.join("saves"), is_world).await;
         }
 
-        if self.hints.last_played.is_none() {
+        // Lunar copies options into every profile whenever one starts, so
+        // the file says nothing about the profile it sits in
+        // Lunar's and the Minecraft Launcher's share one folder, whose
+        // options say nothing about which of them was played
+        let shared = matches!(
+            self.launcher,
+            ExternalLauncher::Lunar | ExternalLauncher::MinecraftLauncher
+        );
+        if self.hints.last_played.is_none() && !shared {
             let options = self.game_dir.join("options.txt");
             self.hints.last_played = modified_secs(&options).await;
         }
@@ -321,6 +355,30 @@ pub struct ExternalDetection {
 }
 
 impl ExternalDetection {
+    /// For launchers whose instances the player names
+    pub(super) fn by_name(
+        launcher: ExternalLauncher,
+        root: &Path,
+        mut instances: Vec<ExternalInstance>,
+    ) -> Self {
+        instances.sort_by_key(|instance| instance.name.to_lowercase());
+        Self::found(launcher, root, instances)
+    }
+
+    fn found(launcher: ExternalLauncher, root: &Path, instances: Vec<ExternalInstance>) -> Self {
+        tracing::info!(
+            instances = instances.len(),
+            "detected {}",
+            launcher.display_name()
+        );
+        Self {
+            launcher,
+            root: root.to_path_buf(),
+            instances,
+            problem: None,
+        }
+    }
+
     fn unreadable(launcher: ExternalLauncher, root: PathBuf, err: &LauncherError) -> Self {
         Self {
             launcher,
@@ -376,6 +434,45 @@ pub async fn detect_all() -> Vec<ExternalDetection> {
         push_detection(&mut found, ExternalLauncher::ModrinthApp, root, detected);
     }
 
+    if let Some(root) = minecraft_launcher::default_root() {
+        let detected = minecraft_launcher::detect_at(&root).await;
+        push_detection(
+            &mut found,
+            ExternalLauncher::MinecraftLauncher,
+            root,
+            detected,
+        );
+    }
+
+    for root in lunar::default_roots() {
+        if found.iter().any(|d| same_folder(&d.root, &root)) {
+            continue;
+        }
+        let detected = lunar::detect_at(&root).await;
+        push_detection(&mut found, ExternalLauncher::Lunar, root, detected);
+    }
+
+    if let Some(root) = dawn::default_root() {
+        let detected = dawn::detect_at(&root).await;
+        push_detection(&mut found, ExternalLauncher::Dawn, root, detected);
+    }
+
+    macro_rules! detect {
+        ($launcher:ident, $roots:path, $detect:path) => {
+            for root in $roots() {
+                if found.iter().any(|d| {
+                    d.launcher == ExternalLauncher::$launcher && same_folder(&d.root, &root)
+                }) {
+                    continue;
+                }
+                let detected = $detect(&root).await;
+                push_detection(&mut found, ExternalLauncher::$launcher, root, detected);
+            }
+        };
+    }
+
+    detect!(CurseForge, curseforge::default_roots, curseforge::detect_at);
+
     for detection in &mut found {
         for instance in &mut detection.instances {
             instance.fill_hints().await;
@@ -417,6 +514,14 @@ pub async fn detect_folder(root: PathBuf) -> LauncherResult<Option<ExternalDetec
         modrinth_app::detect_at(&root).await?
     } else if let Some(launcher) = prism::looks_like_root(&root) {
         prism::detect_at(launcher, &root).await?
+    } else if lunar::looks_like_root(&root) {
+        lunar::detect_at(&root).await?
+    } else if dawn::looks_like_root(&root) {
+        dawn::detect_at(&root).await?
+    } else if curseforge::looks_like_root(&root) {
+        curseforge::detect_at(&root).await?
+    } else if minecraft_launcher::looks_like_root(&root) {
+        minecraft_launcher::detect_at(&root).await?
     } else {
         None
     };
@@ -435,6 +540,117 @@ fn same_folder(a: &Path, b: &Path) -> bool {
         (Ok(a), Ok(b)) => a == b,
         _ => a == b,
     }
+}
+
+impl ExternalInstance {
+    pub(super) fn blank(
+        launcher: ExternalLauncher,
+        id: impl Into<String>,
+        name: impl Into<String>,
+        game_dir: PathBuf,
+        mc_version: impl Into<String>,
+    ) -> Self {
+        Self {
+            launcher,
+            id: id.into(),
+            name: name.into(),
+            game_dir,
+            mc_version: mc_version.into(),
+            loader: GameLoader::Vanilla,
+            loader_version: None,
+            icon: None,
+            notes: None,
+            groups: Vec::new(),
+            played_secs: 0,
+            settings: ExternalSettings::default(),
+            linked_pack: None,
+            unsupported_loader: None,
+            skipped_parts: Vec::new(),
+            layout: GameLayout::default(),
+            hints: ImportHints::default(),
+        }
+    }
+
+}
+
+/// A JSON file, read leniently: .NET writers put a byte-order mark first
+pub(super) async fn read_json_file(path: &Path) -> Option<serde_json::Value> {
+    let text = polyio::read_to_string(path).await.ok()?;
+    serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
+}
+
+pub(super) fn json_id(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(id) if !id.trim().is_empty() => Some(id.trim().to_string()),
+        serde_json::Value::Number(id) => Some(id.to_string()).filter(|id| id != "0"),
+        _ => None,
+    }
+}
+
+/// Text that says something, trimmed
+pub(super) fn json_text(value: &serde_json::Value) -> Option<String> {
+    let text = value.as_str()?.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// A point in time as launchers record it, in Unix seconds: epoch
+/// milliseconds or seconds, RFC 3339, or a .NET timestamp without a zone.
+/// Placeholders for "never" (`0`, `0001-01-01T00:00:00`) read as `None`
+pub(super) fn parse_time(value: &serde_json::Value) -> Option<i64> {
+    let secs = match value {
+        serde_json::Value::Number(n) => {
+            let n = n.as_i64()?;
+            // Anything past the year 5138 in seconds is milliseconds
+            if n > 100_000_000_000 { n / 1000 } else { n }
+        }
+        serde_json::Value::String(text) => {
+            let text = text.trim();
+            chrono::DateTime::parse_from_rfc3339(text)
+                .map(|at| at.timestamp())
+                .or_else(|_| {
+                    chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%.f")
+                        .map(|at| at.and_utc().timestamp())
+                })
+                .ok()?
+        }
+        _ => return None,
+    };
+    // Before 2009 no launcher here existed; it is a placeholder
+    (secs > 1_230_000_000).then_some(secs)
+}
+
+pub(super) fn loader_named(name: &str) -> Option<GameLoader> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "forge" | "minecraftforge" => Some(GameLoader::Forge),
+        "neoforge" | "neoforged" => Some(GameLoader::NeoForge),
+        "fabric" | "fabricloader" | "fabric-loader" => Some(GameLoader::Fabric),
+        "quilt" | "quiltloader" | "quilt-loader" => Some(GameLoader::Quilt),
+        "vanilla" | "minecraft" | "" => Some(GameLoader::Vanilla),
+        _ => None,
+    }
+}
+
+/// `1.20.1-47.3.0` written where only `47.3.0` belongs
+pub(super) fn strip_mc_prefix(version: &str, mc_version: &str) -> String {
+    version
+        .strip_prefix(&format!("{mc_version}-"))
+        .unwrap_or(version)
+        .to_string()
+}
+
+pub(super) async fn subfolders(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let Ok(mut entries) = polyio::read_dir(dir).await else {
+        return found;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        if path.is_dir() {
+            found.push(path);
+        }
+    }
+    found.sort();
+    found
 }
 
 /// What clients leave in a `.minecraft` they share with other launchers;
@@ -462,6 +678,13 @@ pub(super) fn drive_gone(dir: &Path) -> bool {
         }
 }
 
+/// A folder a launcher was told to use: there, or on a drive that isn't. One
+/// on a missing drive is kept, so the import asks for the drive instead of
+/// reading some other folder
+pub(super) fn there_or_unplugged(dir: &Path) -> bool {
+    dir.is_dir() || drive_gone(dir) || broken_link(dir)
+}
+
 /// Whether `dir`, or a folder around it, is a link to something that isn't
 /// there, as when it leads to a drive that was unplugged
 pub(super) fn broken_link(dir: &Path) -> bool {
@@ -482,9 +705,28 @@ fn holds_drives(dir: &Path) -> bool {
     )
 }
 
+pub(super) async fn has_jars(dir: &Path) -> bool {
+    let Ok(mut entries) = polyio::read_dir(dir).await else {
+        return false;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name.ends_with(".jar") || name.ends_with(".jar.disabled") {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(target_os = "linux")]
 fn home_relative(path: &str) -> Option<PathBuf> {
     directories::BaseDirs::new().map(|dirs| dirs.home_dir().join(path))
+}
+
+/// A path a launcher wrote by hand (`C:\Users\me\AppData\Roaming/.minecraft`,
+/// a trailing slash) in the platform's own spelling
+pub(super) fn tidy_path(path: &str) -> PathBuf {
+    Path::new(path.trim()).components().collect()
 }
 
 fn env_dir(var: &str) -> Option<PathBuf> {
