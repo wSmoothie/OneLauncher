@@ -337,6 +337,7 @@ async fn read_profile(
             banner: picture(row, "featured_image_path", &profile_dir, "featured_image"),
             not_installed,
             badge: match kind.as_str() {
+                "badlion" => Some(ExternalLauncher::Badlion),
                 "vanilla" => Some(ExternalLauncher::MinecraftLauncher),
                 _ => None,
             },

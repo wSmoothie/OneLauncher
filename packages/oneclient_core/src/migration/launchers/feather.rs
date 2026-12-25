@@ -1,0 +1,167 @@
+//! The Feather Launcher Feather Client shipped before it became Dawn:
+//! settings in `.feather/settings.json`, the player's own mods per version
+//! in `.feather/user-mods/<version>` (`1.21-fabric`, `1.8.9`), and the game
+//! itself in the `.minecraft` it shares with the Minecraft Launcher
+//! (`mcPath`), where it downloads each version it ran into
+//! `feather-versions/<version>.json`
+//!
+//! Every version is a profile of its own; they all share one game folder.
+//! Sign-ins (`accounts.json`, `account.txt`, `cmp.json`) stay in `.feather`,
+//! which is never copied
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+use crate::LauncherResult;
+use oneclient_common::domain::{ContentType, GameLoader};
+
+use super::{ExternalDetection, ExternalInstance, ExternalLauncher, ExternalSettings};
+
+const SETTINGS: &str = "settings.json";
+const USER_MODS: &str = "user-mods";
+const VERSIONS_DIR: &str = "feather-versions";
+
+pub fn default_root() -> Option<PathBuf> {
+    let dirs = directories::BaseDirs::new()?;
+    #[cfg(target_os = "windows")]
+    let root = dirs.data_dir().join(".feather");
+    #[cfg(target_os = "macos")]
+    let root = dirs.data_dir().join("feather");
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let root = dirs.home_dir().join(".feather");
+    looks_like_root(&root).then_some(root)
+}
+
+pub fn looks_like_root(root: &Path) -> bool {
+    root.join(SETTINGS).is_file()
+        && (root.join(USER_MODS).is_dir() || root.join("mods").join("feather-mods.json").is_file())
+}
+
+#[tracing::instrument]
+pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>> {
+    if !looks_like_root(root) {
+        return Ok(None);
+    }
+
+    let settings: Value = polyio::read_to_string(root.join(SETTINGS))
+        .await
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or(Value::Null);
+    let game_dir = settings["mcPath"]
+        .as_str()
+        .filter(|dir| !dir.trim().is_empty())
+        // One that isn't there now is still not the default folder
+        .map(super::tidy_path)
+        .or_else(super::super::vanilla::old_root)
+        .unwrap_or_else(|| root.to_path_buf());
+
+    let mut versions: BTreeSet<String> = BTreeSet::new();
+    if let Ok(mut entries) = polyio::read_dir(game_dir.join(VERSIONS_DIR)).await {
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(id) = name.strip_suffix(".json")
+                && !id.starts_with("runtime_index")
+            {
+                versions.insert(id.to_string());
+            }
+        }
+    }
+    if let Ok(mut entries) = polyio::read_dir(root.join(USER_MODS)).await {
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            if entry.path().is_dir() {
+                versions.insert(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    let shared = shared_settings(&settings);
+    let mut instances = Vec::new();
+    for id in versions {
+        instances.push(read_version(root, &game_dir, &id, &shared, &settings).await);
+    }
+    instances.sort_by_key(|instance| std::cmp::Reverse(instance.hints.last_played));
+    tracing::info!(instances = instances.len(), "detected Feather Launcher");
+
+    Ok(Some(ExternalDetection {
+        launcher: ExternalLauncher::Feather,
+        root: root.to_path_buf(),
+        instances,
+        problem: None,
+    }))
+}
+
+fn shared_settings(settings: &Value) -> ExternalSettings {
+    let resolution = settings["resolution"].as_array().and_then(|size| {
+        let width = u32::try_from(size.first()?.as_u64()?).ok()?;
+        let height = u32::try_from(size.get(1)?.as_u64()?).ok()?;
+        (width > 0 && height > 0).then_some((width, height))
+    });
+    ExternalSettings {
+        mem_max: super::json_memory(&settings["allocatedRamMb"]),
+        // Feather's own spelling
+        jvm_args: super::json_text(&settings["jwmArgs"]),
+        resolution,
+        ..ExternalSettings::default()
+    }
+}
+
+/// `1.21-fabric` is 1.21 on Fabric; the bare `1.8.9` and `1.12.2` ran on
+/// Forge
+fn split_id(id: &str) -> (String, GameLoader) {
+    for (suffix, loader) in [
+        ("-fabric", GameLoader::Fabric),
+        ("-forge", GameLoader::Forge),
+        ("-neoforge", GameLoader::NeoForge),
+    ] {
+        if let Some(mc) = id.strip_suffix(suffix) {
+            return (mc.to_string(), loader);
+        }
+    }
+    (id.to_string(), GameLoader::Forge)
+}
+
+async fn read_version(
+    root: &Path,
+    game_dir: &Path,
+    id: &str,
+    shared: &ExternalSettings,
+    settings: &Value,
+) -> ExternalInstance {
+    let (mc_version, modded_loader) = split_id(id);
+    let mods_dir = root.join(USER_MODS).join(id);
+    // Feather runs its own features on that loader regardless; the profile
+    // only needs it when the player added mods of their own
+    let loader = if super::has_jars(&mods_dir).await {
+        modded_loader
+    } else {
+        GameLoader::Vanilla
+    };
+
+    let version_file = game_dir.join(VERSIONS_DIR).join(format!("{id}.json"));
+    let mut last_played = super::modified_secs(&version_file)
+        .await
+        .max(super::modified_secs(&mods_dir).await);
+    // The version picked last is the one played last
+    if settings["versionToLaunch"].as_str() == Some(mc_version.as_str())
+        || settings["versionToLaunch"].as_str() == Some(id)
+    {
+        last_played = last_played.max(super::modified_secs(&root.join(SETTINGS)).await);
+    }
+
+    let mut instance = ExternalInstance::blank(
+        ExternalLauncher::Feather,
+        id,
+        format!("Feather {mc_version}"),
+        game_dir.to_path_buf(),
+        mc_version,
+    );
+    instance.loader = loader;
+    instance.settings = shared.clone();
+    instance.layout.content_dirs = vec![(ContentType::Mod, mods_dir)];
+    instance.hints.client_profile = true;
+    instance.hints.last_played = last_played;
+    instance
+}
