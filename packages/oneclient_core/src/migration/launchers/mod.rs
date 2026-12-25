@@ -9,6 +9,10 @@
 //! along, its mods stay behind
 
 mod archive;
+mod art;
+mod art_lunar;
+mod art_prism;
+mod block_icon;
 pub mod curseforge;
 pub mod dawn;
 mod import;
@@ -477,6 +481,7 @@ pub async fn detect_all() -> Vec<ExternalDetection> {
         for instance in &mut detection.instances {
             instance.fill_hints().await;
         }
+        art::fill(detection).await;
     }
 
     found
@@ -529,6 +534,7 @@ pub async fn detect_folder(root: PathBuf) -> LauncherResult<Option<ExternalDetec
         for instance in &mut detection.instances {
             instance.fill_hints().await;
         }
+        art::fill(detection).await;
     }
     Ok(detection)
 }
