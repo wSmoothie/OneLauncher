@@ -305,7 +305,7 @@ pub(crate) fn import_nav(
 }
 
 /// Where the player is with the source being brought over: the source,
-/// then its two screens. Screens already seen can be gone back to: each
+/// then its three screens. Screens already seen can be gone back to: each
 /// one exactly as this visit left it, the source's own crumb to the screen
 /// this visit was opened from. `compact` keeps only the current step's
 /// words, for the Back/Next row of small windows
@@ -318,11 +318,15 @@ pub(crate) fn crumbs(
     direction: State<Option<f32>>,
     compact: bool,
 ) -> Element {
-    let steps: [(Option<Screen>, String); 3] = [
+    let steps: [(Option<Screen>, String); 4] = [
         (opener, name),
         (
             Some(here.then(Stage::Instances)),
             t("oneclient.onboarding.import.steps.instances").to_string(),
+        ),
+        (
+            Some(here.then(Stage::Bring)),
+            t("oneclient.onboarding.import.steps.bring").to_string(),
         ),
         (
             Some(here.then(Stage::Another)),
@@ -331,7 +335,8 @@ pub(crate) fn crumbs(
     ];
     let at = match here.stage {
         Stage::Instances => 1,
-        Stage::Bring | Stage::Another => 2,
+        Stage::Bring => 2,
+        Stage::Another => 3,
         Stage::Source | Stage::More => 0,
     };
 
