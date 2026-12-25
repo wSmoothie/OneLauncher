@@ -5,7 +5,8 @@
 //! 2. for that source, which instances come along. A client's own versions
 //!    (Lunar 1.8.9) are already set to become OneClient's own; anything can
 //!    be switched between a new instance and a main version on its card,
-//! 3. whether there is another launcher to bring over, which loops back
+//! 3. what comes along with them, from worlds to replays, as found,
+//! 4. whether there is another launcher to bring over, which loops back
 //!    to 2 for it.
 //!
 //! Back always undoes exactly one screen. Nothing is copied until setup
@@ -16,17 +17,19 @@ mod bring;
 mod card;
 mod frame;
 mod instances;
+mod known_issues;
+mod other_files;
 pub(crate) mod plan;
 mod poster;
 mod source;
 pub(crate) mod sources;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use freya::prelude::*;
 use freya::router::RouterContext;
 use oneclient_core::clusters::features::FeatureSupport;
-use oneclient_core::{ExternalDetection, ExternalInstance, ImportSurvey, Part};
+use oneclient_core::{ExternalDetection, ExternalInstance, ImportBadModCheck, ImportSurvey, Part};
 
 use crate::components::IconType;
 use crate::hooks::{
@@ -73,6 +76,8 @@ pub(crate) struct ImportCtx {
     pub(crate) support: HashMap<ImportKey, FeatureSupport>,
     pub(crate) counts: Option<ImportSurvey>,
     pub(crate) sizes: Option<ImportSurvey>,
+    pub(crate) known_issues: Option<ImportBadModCheck>,
+    pub(crate) asking: State<bool>,
     pub(crate) names: std::sync::Arc<[(ImportKey, String)]>,
     pub(crate) ready: bool,
 }
@@ -172,7 +177,7 @@ impl Component for OnboardingImport {
             .and_then(|id| sources.iter().find(|d| source_id(d) == *id))
             .cloned();
         let (picked, own) = picked_instances(&plan.read(), current.as_ref());
-        let measuring = screen.stage == Stage::Instances;
+        let measuring = matches!(screen.stage, Stage::Instances | Stage::Bring);
         let when = |list: &Vec<ExternalInstance>| {
             if measuring { list.clone() } else { Vec::new() }
         };
@@ -204,6 +209,12 @@ impl Component for OnboardingImport {
             .filter_map(|i| feature_support(&support_query, i).map(|s| (import_key(i), s)))
             .collect();
 
+        let known_issues = known_issues::use_known_issues(if screen.stage == Stage::Bring {
+            own.clone()
+        } else {
+            Vec::new()
+        });
+
         let ui = use_import_ui();
         let ctx = ImportCtx {
             names: sources
@@ -228,6 +239,8 @@ impl Component for OnboardingImport {
             support,
             counts,
             sizes: sizes.clone(),
+            known_issues,
+            asking: ui.asking,
         };
 
         // Distant terrain over a gigabyte starts left out (it fills in
@@ -300,6 +313,7 @@ pub(crate) struct ImportUi {
     pub(crate) folder_error: State<Option<String>>,
     pub(crate) scroll: ScrollController,
     pub(crate) anchors: State<(f32, Option<f32>)>,
+    pub(crate) asking: State<bool>,
 }
 
 pub(crate) fn use_import_ui() -> ImportUi {
@@ -315,6 +329,7 @@ pub(crate) fn use_import_ui() -> ImportUi {
         folder_error: use_state(|| None),
         scroll: freya::prelude::use_scroll_controller(Default::default),
         anchors: use_state(|| (0., None)),
+        asking: use_state(|| false),
     }
 }
 
@@ -343,15 +358,17 @@ pub(crate) fn import_screen(
     // compact, into the Back/Next row instead of above the title
     let compact_crumbs = onboarding_dense();
     let crumbs_el: Option<Element> = match (screen.stage, &current, &source_plan) {
-        (Stage::Instances | Stage::Another, Some(detection), Some(_)) => Some(crumbs(
-            detection.launcher,
-            install_name(detection, &ctx.sources),
-            &screen,
-            plan.read().opener(screen.visit).cloned(),
-            ctx.plan,
-            ctx.direction,
-            compact_crumbs,
-        )),
+        (Stage::Instances | Stage::Bring | Stage::Another, Some(detection), Some(_)) => {
+            Some(crumbs(
+                detection.launcher,
+                install_name(detection, &ctx.sources),
+                &screen,
+                plan.read().opener(screen.visit).cloned(),
+                ctx.plan,
+                ctx.direction,
+                compact_crumbs,
+            ))
+        }
         _ => None,
     };
     let (top_crumbs, nav_crumbs) = if compact_crumbs {
@@ -382,6 +399,27 @@ pub(crate) fn import_screen(
                     },
                     instances::instances_body(ctx, detection, source),
                     Some(instances::instances_note(ctx, source)),
+                    BodyFit::Fill,
+                )
+            }
+            (Stage::Bring, Some(detection), Some(source)) => {
+                let n = source.selected_count();
+                (
+                    tf(
+                        "oneclient.onboarding.import.bring.title",
+                        &[&detection.launcher.display_name()],
+                    ),
+                    if n == 1 {
+                        t("oneclient.onboarding.import.bring.subtitle.one").to_string()
+                    } else {
+                        tf("oneclient.onboarding.import.bring.subtitle.other", &[&n])
+                    },
+                    bring::bring_body(ctx, source),
+                    Some(note_line(
+                        IconType::InfoCircle,
+                        bring::bring_note(source),
+                        None,
+                    )),
                     BodyFit::Fill,
                 )
             }
@@ -457,12 +495,19 @@ pub(crate) fn import_screen(
         }
         // Going on decides what was found and whether the largest map
         // files come, so it waits for the count (and that one size)
-        Stage::Instances
+        Stage::Bring
             if source_plan
                 .as_ref()
                 .is_some_and(|s| !bring::settled(ctx, s)) =>
         {
             Some((false, t("oneclient.common.next").to_string()))
+        }
+        Stage::Bring
+            if source_plan
+                .as_ref()
+                .is_some_and(|s| bring::copies_nothing_now(ctx, s)) =>
+        {
+            Some((true, skip()))
         }
         Stage::Another => Some((
             true,
@@ -519,17 +564,38 @@ pub(crate) fn import_screen(
                     }
                     plan.go(screen.then(Stage::Another));
                 } else {
-                    drop(plan);
-                    finish_source(ctx);
+                    plan.go(screen.then(Stage::Bring));
                 }
             }
-            Stage::Bring => {}
+            Stage::Bring => {
+                let ask = screen
+                    .source
+                    .as_deref()
+                    .and_then(|id| plan.peek().source(id).cloned())
+                    .is_some_and(|source| known_issues::must_ask(ctx, &source));
+                if ask {
+                    let mut asking = ctx.asking;
+                    asking.set(true);
+                } else {
+                    finish_bring(ctx, HashSet::new());
+                }
+            }
             Stage::Another => {
                 let client = plan.peek().any_client_picked(&ctx.sources);
                 forward.call(client);
             }
         }
     };
+
+    let popup = (screen.stage == Stage::Bring && *ctx.asking.read()).then(|| {
+        let mut asking = ctx.asking;
+        let ctx = ctx.clone();
+        known_issues::KnownIssues {
+            check: ctx.known_issues.clone(),
+            on_continue: EventHandler::new(move |skip| finish_bring(&ctx, skip)),
+            on_close: EventHandler::new(move |()| asking.set(false)),
+        }
+    });
 
     rect()
         .vertical()
@@ -557,12 +623,18 @@ pub(crate) fn import_screen(
                 }),
         )
         .child(import_nav(nav_crumbs, next, on_back, on_next))
+        .maybe_child(popup)
         .into_element()
 }
 
-fn finish_source(ctx: &ImportCtx) {
-    let mut plan = ctx.plan;
+fn finish_bring(ctx: &ImportCtx, skip: HashSet<String>) {
+    let (mut plan, mut direction, mut asking) = (ctx.plan, ctx.direction, ctx.asking);
+    asking.set(false);
     let screen = plan.peek().screen();
+    if screen.stage != Stage::Bring {
+        return;
+    }
+    direction.set(Some(1.));
     let id = screen.source.clone();
     let far = ctx
         .sizes
@@ -571,6 +643,9 @@ fn finish_source(ctx: &ImportCtx) {
         .and_then(|f| f.bytes);
     let mut plan = plan.write();
     if let Some(source) = id.as_deref().and_then(|id| plan.source_mut(id)) {
+        source.skip_mods = skip;
+        // The plan that is saved has the same terrain default the tile and
+        // the total showed
         source.settle_terrain(far);
         source.done = true;
         source.sizes = ctx.sizes.clone();
