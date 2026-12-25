@@ -521,6 +521,7 @@ impl LaunchBlock {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GameState {
+    pub importing: bool,
     pub stages: HashMap<i64, LaunchStage>,
     pub error: Option<String>,
     crashes: Vec<Arc<oneclient_events::GameCrash>>,
@@ -576,7 +577,10 @@ impl GameState {
 
     /// Returns false if a launch is already in flight the re-entrancy guard
     pub fn begin_launch(&mut self, cluster_id: i64) -> bool {
-        if self.block_for(cluster_id).is_some() || self.is_checking_updates(cluster_id) {
+        if self.importing
+            || self.block_for(cluster_id).is_some()
+            || self.is_checking_updates(cluster_id)
+        {
             return false;
         }
         self.pending.insert(cluster_id);

@@ -419,6 +419,8 @@
   "oneclient.app.launch.launch": "Launch",
   "oneclient.app.launch.launching": "Launching",
   "oneclient.app.launch.running": "Running",
+  "oneclient.app.launch.importing": "Importing",
+  "oneclient.actions.launch.importing.body": "Play will be available when the import finishes.",
   "oneclient.app.launch.syncing": "Syncing",
   "oneclient.app.launch.waiting": "Waiting",
   "oneclient.bisect.hidden.done": "Finished looking for hidden dependencies",
