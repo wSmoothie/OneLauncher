@@ -16,6 +16,7 @@ pub struct Shell {
     pub title: String,
     pub subtitle: String,
     pub body: Element,
+    pub scroll_key: String,
     pub scrolls_itself: bool,
     pub note: String,
     pub secondary_label: String,
@@ -34,6 +35,7 @@ pub fn shell(parts: Shell) -> Element {
         title,
         subtitle,
         body,
+        scroll_key,
         scrolls_itself,
         note,
         secondary_label,
@@ -84,7 +86,7 @@ pub fn shell(parts: Shell) -> Element {
                                         .into_element()
                                 } else {
                                     rect()
-                                        .key("body-scroll")
+                                        .key(scroll_key)
                                         .width(Size::fill())
                                         .height(Size::flex(1.0))
                                         .child(
@@ -194,7 +196,6 @@ fn footer(
                 .width(Size::flex(1.0))
                 .font_size(text_size(12.))
                 .line_height(1.35)
-                .max_lines(2)
                 .color(colors::fg_secondary()),
         )
         .child(

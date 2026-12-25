@@ -206,6 +206,28 @@ pub fn fg_secondary() -> Color {
     palette().text_secondary.0
 }
 
+/// The nearest colour to `rgb`, moving toward the theme's text colour, that
+/// reads at 4.5:1 on cards as well as on the page
+fn readable(rgb: Rgb) -> Rgb {
+    let palette = palette();
+    let grounds = [palette.page.rgb(), palette.component.rgb()];
+    let text = palette.text.rgb();
+    let mut step = 0.;
+    loop {
+        let candidate = mix(rgb, text, step);
+        if step >= 1. || grounds.iter().all(|g| contrast(candidate, *g) >= 4.5) {
+            return candidate;
+        }
+        step += 0.05;
+    }
+}
+
+/// Secondary text that stays legible at small sizes on cards; the plain
+/// secondary colour is kept for icons and rules
+pub fn fg_secondary_readable() -> Color {
+    color(readable(palette().text_secondary.rgb()))
+}
+
 pub fn fg_secondary_hover() -> Color {
     color(mix(palette().text_secondary.rgb(), (0, 0, 0), 0.2))
 }
@@ -280,6 +302,7 @@ const ON_LIGHT_BG: Rgb = (22, 30, 54);
 const ON_DARK_BG: Rgb = (213, 219, 255);
 
 const MIN_LIGHT_TEXT_CONTRAST: f32 = 3.;
+const MIN_TEXT_CONTRAST: f32 = 4.5;
 
 fn luminance((r, g, b): Rgb) -> f32 {
     let linear = |channel: u8| {
@@ -308,10 +331,33 @@ fn needs_dark_text(background: Rgb) -> bool {
 }
 
 fn text_on(background: Rgb) -> Rgb {
-    if needs_dark_text(background) {
-        dark_text_rgb()
+    pick_text(light_text_rgb(), dark_text_rgb(), background)
+}
+
+/// Light or dark text for `background`, whichever reaches 4.5:1 against it.
+/// A tinted light text that falls just short on a mid-tone fill is lifted
+/// toward white first; dark text is kept where light text never read well.
+/// When neither reaches it, the one that reads better
+fn pick_text(light: Rgb, dark: Rgb, background: Rgb) -> Rgb {
+    let mut step = 0.;
+    let lifted = loop {
+        let candidate = mix(light, (255, 255, 255), step);
+        if step >= 1. || contrast(candidate, background) >= MIN_TEXT_CONTRAST {
+            break candidate;
+        }
+        step += 0.1;
+    };
+    let (on_light, on_dark) = (contrast(lifted, background), contrast(dark, background));
+    let light_too_dim = contrast(light, background) < MIN_LIGHT_TEXT_CONTRAST;
+    if light_too_dim && on_dark >= MIN_TEXT_CONTRAST {
+        return dark;
+    }
+    if on_light >= MIN_TEXT_CONTRAST {
+        lifted
+    } else if on_dark >= MIN_TEXT_CONTRAST || on_dark > on_light {
+        dark
     } else {
-        light_text_rgb()
+        lifted
     }
 }
 
@@ -428,6 +474,27 @@ pub fn control_off() -> Color {
         component_bg_pressed()
     } else {
         component_bg()
+    }
+}
+
+/// The edge of an empty checkbox or radio: the only sign it can be ticked,
+/// so it reaches 3:1 on cards and on the page, as non-text controls must
+pub fn control_outline() -> Color {
+    let palette = palette();
+    let grounds = [
+        palette.page.rgb(),
+        palette.component.rgb(),
+        palette.page_elevated.rgb(),
+    ];
+    let from = palette.text_secondary.rgb();
+    let text = palette.text.rgb();
+    let mut step = 0.;
+    loop {
+        let candidate = mix(from, text, step);
+        if step >= 1. || grounds.iter().all(|g| contrast(candidate, *g) >= 3.) {
+            return color(candidate);
+        }
+        step += 0.05;
     }
 }
 

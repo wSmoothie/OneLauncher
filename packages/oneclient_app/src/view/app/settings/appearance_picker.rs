@@ -549,7 +549,11 @@ impl Component for StyleCard {
                             .line_height(1.3)
                             .text_overflow(TextOverflow::Ellipsis)
                             .font_size(text_size(11.))
-                            .color(colors::fg_secondary())
+                            .color(if selected {
+                                colors::fg_primary().with_a(190)
+                            } else {
+                                colors::fg_secondary_readable()
+                            })
                             .into_element()
                     })),
             )

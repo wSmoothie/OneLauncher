@@ -75,6 +75,15 @@ impl Component for RecentsRow {
         // engine reuse a card's cached area freezing survivors at pre-resize widths
         let items = intro_items(sorted.len());
 
+        // The instance shown above keeps a card, even when newer ones fill the row
+        let active = *use_active_cluster_id().read();
+        let mut display = sorted.iter().take(slots).collect::<Vec<_>>();
+        if let Some(chosen) = sorted.iter().skip(slots).find(|c| Some(c.id) == active)
+            && let Some(last) = display.last_mut()
+        {
+            *last = chosen;
+        }
+
         let intro = use_animation_with_dependencies(&items, |conf, items| {
             conf.on_creation(OnCreation::Run);
             conf.on_change(OnChange::Rerun);
@@ -90,24 +99,18 @@ impl Component for RecentsRow {
             .content(Content::Flex)
             .horizontal()
             .spacing(CARD_GAP_PX)
-            .children(
-                sorted
-                    .iter()
-                    .take(slots)
-                    .enumerate()
-                    .map(|(index, cluster)| {
-                        ClusterCard {
-                            cluster: cluster.clone(),
-                            refreshed: *refreshed,
-                            index,
-                            items,
-                            progress,
-                            key: DiffKey::None,
-                        }
-                        .key(cluster.id)
-                        .into_element()
-                    }),
-            )
+            .children(display.iter().enumerate().map(|(index, cluster)| {
+                ClusterCard {
+                    cluster: (*cluster).clone(),
+                    refreshed: *refreshed,
+                    index,
+                    items,
+                    progress,
+                    key: DiffKey::None,
+                }
+                .key(cluster.id)
+                .into_element()
+            }))
             .child(OtherVersionsTile {
                 index: items.saturating_sub(1),
                 items,

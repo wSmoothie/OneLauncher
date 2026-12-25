@@ -1,3 +1,4 @@
+use accesskit::Toggled;
 use freya::{
     animation::{
         AnimColor, AnimNum, AnimatedValue, Ease, Function, OnChange, OnCreation, UseAnimation,
@@ -87,6 +88,14 @@ struct Switch {
     disabled: bool,
 }
 
+/// A switch's state for assistive technology: its role, whether it is on,
+/// and whether it can be used
+fn switch_a11y(el: Rect, on: bool, enabled: bool) -> Rect {
+    el.a11y_role(AccessibilityRole::Switch)
+        .a11y_enabled(enabled)
+        .a11y_builder(move |node| node.set_toggled(Toggled::from(on)))
+}
+
 impl Component for Switch {
     fn render(&self) -> impl IntoElement {
         let value = self.value;
@@ -133,13 +142,13 @@ impl Component for Switch {
             t("oneclient.common.off")
         };
 
-        rect()
+        let switch = rect()
             .horizontal()
             .cross_align(Alignment::Center)
             .spacing(8.)
             .a11y_id(a11y_id)
-            .a11y_focusable(!disabled)
-            .a11y_role(AccessibilityRole::Button)
+            .a11y_focusable(!disabled);
+        switch_a11y(switch, on, !disabled)
             .maybe(!disabled, |el| {
                 el.cursor(CursorIcon::Pointer).on_press(move |_| {
                     on_press.call(());
@@ -149,7 +158,7 @@ impl Component for Switch {
                 label()
                     .text(text)
                     .font_size(text_size(12.))
-                    .color(colors::fg_secondary()),
+                    .color(colors::fg_secondary_readable()),
             )
             .child(
                 rect()
@@ -174,6 +183,9 @@ impl Component for Switch {
                                 colors::fg_secondary()
                             } else if on {
                                 colors::on_brand_strong()
+                            } else if colors::is_light() {
+                                // A white knob all but vanishes on a light track
+                                colors::fg_secondary()
                             } else {
                                 Color::WHITE
                             })

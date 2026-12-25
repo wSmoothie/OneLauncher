@@ -201,10 +201,19 @@ fn tasks_section(entry: &InboxEntry, mut expanded: State<bool>) -> impl IntoElem
                 })
                 .child(
                     label()
-                        .text(if is_expanded {
-                            t("oneclient.components.notifications.hide_tasks").to_string()
-                        } else {
-                            tf("oneclient.components.notifications.show_tasks", &[&count])
+                        .text(match (is_expanded, count) {
+                            (true, 1) => {
+                                t("oneclient.components.notifications.hide_task").to_string()
+                            }
+                            (true, _) => {
+                                t("oneclient.components.notifications.hide_tasks").to_string()
+                            }
+                            (false, 1) => {
+                                t("oneclient.components.notifications.show_task").to_string()
+                            }
+                            (false, _) => {
+                                tf("oneclient.components.notifications.show_tasks", &[&count])
+                            }
                         })
                         .font_size(text_size(11.))
                         .color(colors::fg_secondary()),
