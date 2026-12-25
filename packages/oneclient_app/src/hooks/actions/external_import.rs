@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use freya::prelude::spawn_global;
@@ -103,6 +104,7 @@ impl RunningImport {
 
 impl Drop for RunningImport {
     fn drop(&mut self) {
+        self.actions.set_importing(false);
         if self.finished {
             return;
         }
@@ -246,18 +248,31 @@ fn discard_workdir_set(workdirs: HashSet<PathBuf>) {
 }
 
 impl Actions {
+    pub(super) fn set_importing(&self, importing: bool) {
+        self.station
+            .clone()
+            .write_channel(super::AppChannel::Game)
+            .game
+            .importing = importing || FOLDER_COPY_WAITING.load(Ordering::Acquire);
+    }
+
     pub fn import_external_instances(&self, jobs: Vec<ExternalImportJob>) {
         if jobs.is_empty() {
             return;
         }
 
+        // No launch may take a destination's folder while the check runs
+        self.set_importing(true);
+        let upcoming = UpcomingImport::new();
         let actions = self.clone();
         spawn_global(async move {
+            let _upcoming = upcoming;
             let mut held = HeldForCheck {
                 actions: actions.clone(),
                 jobs: Some(jobs),
             };
             let Ok(state) = launcher::state() else {
+                actions.set_importing(import_running());
                 actions.start_external_imports(held.jobs.take().unwrap_or_default());
                 return;
             };
@@ -299,6 +314,7 @@ impl Actions {
             })
             .await;
             let jobs = held.jobs.take().unwrap_or_default();
+            actions.set_importing(import_running());
 
             if found.is_empty() {
                 actions.start_external_imports(jobs);
@@ -366,6 +382,7 @@ impl Actions {
                 .filter_map(|(job, _)| job.workdir)
                 .collect(),
         );
+        self.resume_imports();
     }
 
     fn notify_import_busy(&self) {
@@ -379,6 +396,7 @@ impl Actions {
     /// hundreds of files, and running them side by side only fights over disk
     pub(super) fn start_external_imports(&self, jobs: Vec<ExternalImportJob>) {
         if jobs.is_empty() {
+            self.resume_imports();
             return;
         }
         if queue().is_none() && import_running() {
@@ -411,6 +429,7 @@ impl Actions {
             }
         };
 
+        self.set_importing(true);
         let actions = self.clone();
         spawn_global(async move {
             let mut running = RunningImport {
@@ -537,7 +556,10 @@ impl Actions {
 
             discard_workdir_set(std::mem::take(&mut running.workdirs));
             notify_summary(&actions, &imported, &unavailable);
-            if let [only] = imported.as_slice() {
+            // Never out of setup, which may still be finishing
+            if let [only] = imported.as_slice()
+                && state.settings.read().seen_onboarding
+            {
                 actions.open_cluster_page(only.cluster_id);
             }
             actions.resume_imports();
@@ -717,6 +739,35 @@ fn unpublished_view(
     (instance.game_dir.clone(), view)
 }
 
+/// Copies and imports on their way that `import_running` doesn't know of
+static UPCOMING: AtomicUsize = AtomicUsize::new(0);
+
+/// Keeps Play blocked when the import ahead of a waiting folder copy ends
+pub(super) static FOLDER_COPY_WAITING: AtomicBool = AtomicBool::new(false);
+
+pub(super) struct UpcomingImport;
+
+impl UpcomingImport {
+    pub(super) fn new() -> Self {
+        UPCOMING.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for UpcomingImport {
+    fn drop(&mut self) {
+        UPCOMING.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub fn imports_unfinished() -> bool {
+    import_running() || UPCOMING.load(Ordering::Acquire) > 0
+}
+
+pub fn imports_to_confirm() -> bool {
+    !confirming().is_empty()
+}
+
 struct HeldForCheck {
     actions: Actions,
     jobs: Option<Vec<ExternalImportJob>>,
@@ -728,6 +779,7 @@ impl Drop for HeldForCheck {
             return;
         };
         discard_workdir_set(jobs.into_iter().filter_map(|job| job.workdir).collect());
+        self.actions.set_importing(import_running());
         self.actions
             .notify(t("oneclient.actions.external_import.stopped.title"))
             .body(t("oneclient.actions.external_import.stopped.check_failed"))

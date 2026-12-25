@@ -8,13 +8,13 @@ pub use cloud_sync::{
     CloudSignal, cloud_engine, cloud_sync_signal, forget_deleted_cluster, load_sync_left_out,
 };
 mod external_import;
-pub use external_import::{AlternativePick, ExternalImportJob};
+pub use external_import::{AlternativePick, ExternalImportJob, imports_to_confirm, imports_unfinished};
 mod modpacks;
 mod packages;
 
 pub(crate) use crate::utils::listed;
 pub use modpacks::remember_reviewed_pack;
-use oneclient_core::busy::{ClusterWrite, UpdateCheckClaim, cluster_writing};
+use oneclient_core::busy::{ClusterWrite, ImportSlot, UpdateCheckClaim, cluster_writing};
 pub use oneclient_core::busy::{exporting, modpack_job_running, update_check_running};
 mod release_migration;
 mod share;
@@ -27,6 +27,7 @@ pub use share::{
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -63,6 +64,8 @@ pub static COPIES_REQUEST: Mutex<Option<(i64, Vec<String>)>> = Mutex::new(None);
 
 /// Over-disabling is the cheaper mistake a dead button beats a second game
 const LAUNCH_HOLD: Duration = Duration::from_secs(2);
+/// How often a folder copy looks whether the import before it is done
+const IMPORT_RETRY: Duration = Duration::from_millis(500);
 
 /// The pump alone owns the toast timers so adding or removing a toast has to
 /// tell it to re-arm hover-pause is a timer property not component state
@@ -591,8 +594,23 @@ impl Actions {
         target: oneclient_core::ImportTarget,
     ) {
         let folder_name = folder_name.into();
+        let actions = self.clone();
+        let upcoming = external_import::UpcomingImport::new();
         spawn_global(async move {
+            // Until the imports after it have started
+            let _upcoming = upcoming;
             let Ok(state) = launcher::state() else { return };
+            // A game started now could open a world that is still being copied,
+            // and another import finishing meanwhile must not allow one
+            external_import::FOLDER_COPY_WAITING.store(true, Ordering::Release);
+            actions.set_importing(true);
+            let slot = loop {
+                match ImportSlot::claim() {
+                    Ok(slot) => break slot,
+                    Err(_) => tokio::time::sleep(IMPORT_RETRY).await,
+                }
+            };
+            external_import::FOLDER_COPY_WAITING.store(false, Ordering::Release);
             let events = state.services.events.clone();
             match off_ui({
                 let state = state.clone();
@@ -619,6 +637,9 @@ impl Actions {
                     .error()
                     .send(),
             }
+            drop(slot);
+            actions.set_importing(oneclient_core::busy::import_running());
+            actions.resume_imports();
         });
     }
 
@@ -1508,6 +1529,10 @@ async fn cluster_busy_elsewhere(cluster_id: ClusterId) -> Option<(&'static str, 
         Busy::SharedSync => Some((
             t("oneclient.actions.launch.syncing"),
             t("oneclient.sync_actions.launch_block.other"),
+        )),
+        Busy::Importing => Some((
+            t("oneclient.app.launch.importing"),
+            t("oneclient.actions.launch.importing.body"),
         )),
         Busy::SharedModpackJob => Some((
             t("oneclient.actions.launch.shared_modpack.title"),
