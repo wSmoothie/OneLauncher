@@ -1,6 +1,5 @@
 mod account;
 mod bundle_picker;
-mod bundles;
 mod language;
 mod location;
 mod migration;
@@ -14,13 +13,12 @@ pub(crate) mod test_support;
 mod welcome;
 
 pub(crate) use selection::{
-    UNCREATED_CLUSTER, bundle_plan, bundle_taken, default_selection,
-    is_default_bundle, is_default_file, pkg_key, set_archive_selected,
+    UNCREATED_CLUSTER, bundle_plan, bundle_taken, default_selection, is_default_bundle,
+    is_default_file, pkg_key, set_archive_selected,
 };
 
 pub use account::OnboardingAccount;
 pub use bundle_picker::OnboardingBundlePicker;
-pub use bundles::OnboardingBundles;
 pub use language::OnboardingLanguage;
 pub use location::OnboardingLocation;
 pub use migration::OnboardingMigration;
@@ -43,25 +41,37 @@ use crate::i18n::t;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::{border_all_color, entrance_motion_layer};
 
-pub fn onboarding_total(has_migration: bool, picks_location: bool) -> usize {
-    8 + usize::from(has_migration) + usize::from(picks_location)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OnboardingFlow {
+    pub migration: bool,
 }
 
-pub fn onboarding_step_index(route: &Route, has_migration: bool, picks_location: bool) -> usize {
+pub(crate) fn use_onboarding_flow() -> OnboardingFlow {
+    let migration_query = use_migration();
+    OnboardingFlow {
+        migration: has_migration_data(&migration_query),
+    }
+}
+
+pub fn onboarding_total(flow: OnboardingFlow, picks_location: bool) -> usize {
+    7 + usize::from(flow.migration) + usize::from(picks_location)
+}
+
+pub fn onboarding_step_index(route: &Route, flow: OnboardingFlow, picks_location: bool) -> usize {
     let location = usize::from(picks_location);
-    let shift = location + usize::from(has_migration);
+    let migration = usize::from(flow.migration);
+    let shift = location + migration;
 
     match route {
         Route::OnboardingWelcome {} => 0,
         Route::OnboardingLocation {} => 1,
         Route::OnboardingTerms {} => 1 + location,
-        Route::OnboardingMigration {} => 2 + location,
-        Route::OnboardingLanguage {} => 2 + shift,
-        Route::OnboardingAccount {} => 3 + shift,
+        Route::OnboardingLanguage {} => 2 + location,
+        Route::OnboardingAccount {} => 3 + location,
+        Route::OnboardingMigration {} => 4 + location,
         Route::OnboardingBundlePicker {} => 4 + shift,
-        Route::OnboardingBundles {} => 5 + shift,
-        Route::OnboardingPreferences {} => 6 + shift,
-        Route::OnboardingSummary {} => 7 + shift,
+        Route::OnboardingPreferences {} => 5 + shift,
+        Route::OnboardingSummary {} => 6 + shift,
         _ => 0,
     }
 }
@@ -70,21 +80,25 @@ static LAST_STEP: AtomicUsize = AtomicUsize::new(0);
 
 const SLIDE_DISTANCE: f32 = 44.;
 
-pub(crate) fn onboarding_slide(content: impl IntoElement) -> impl IntoElement {
+pub(crate) fn use_step_direction() -> f32 {
     let route = use_route::<Route>();
-    let migration_query = use_migration();
+    let flow = use_onboarding_flow();
     let selection = use_onboarding_selection();
-    let step = onboarding_step_index(
-        &route,
-        has_migration_data(&migration_query),
-        *selection.picks_location.read(),
-    );
-    let reduce_motion = selection.reduce_motion;
+    let step = onboarding_step_index(&route, flow, *selection.picks_location.read());
 
-    let direction = use_hook(|| {
+    use_hook(|| {
         let prev = LAST_STEP.swap(step, Ordering::Relaxed);
         if step >= prev { 1.0_f32 } else { -1.0 }
-    });
+    })
+}
+
+pub(crate) fn onboarding_slide(content: impl IntoElement) -> impl IntoElement {
+    let direction = use_step_direction();
+    slide_in(direction, content)
+}
+
+fn slide_in(direction: f32, content: impl IntoElement) -> impl IntoElement {
+    let reduce_motion = use_onboarding_selection().reduce_motion;
 
     let anim = use_animation(|conf| {
         conf.on_creation(OnCreation::Run);
@@ -153,6 +167,8 @@ const DETAILS_PAD_LEFT: f32 = 24.;
 const DETAILS_PAD_RIGHT: f32 = 80.;
 /// The buttons' own space at either side
 const NAV_INSET: f32 = 40.;
+const COMPACT_LEFT: f32 = 28.;
+const COMPACT_RIGHT: f32 = 44.;
 
 /// A step whose column, buttons included, is at most `max` wide beside the illustration
 pub(crate) fn onboarding_page_capped(
@@ -175,7 +191,7 @@ pub(crate) fn onboarding_page_capped(
                 rect()
                     .vertical()
                     .width(Size::fill())
-                    .padding(Gaps::new(16., 40., 20., 40.))
+                    .padding(Gaps::new(16., COMPACT_RIGHT, 20., COMPACT_LEFT))
                     .child(content),
             )
             .into_element()
@@ -235,7 +251,7 @@ pub(crate) fn onboarding_page_capped(
             rect()
                 .width(Size::fill())
                 .height(Size::px(1.))
-                .margin(Gaps::new(0., 0., 12., 0.))
+                .margin(Gaps::new(0., 0., 16., 0.))
                 .background(colors::component_border())
                 .into_element()
         }))
@@ -273,6 +289,20 @@ pub(crate) fn onboarding_illustration(icon: IconType) -> impl IntoElement {
     Icon::new(icon).size(240.).color(colors::fg_strong())
 }
 
+/// Around a step's buttons, the same on every step so they stay put from one to the next
+pub(crate) fn nav_padding() -> Gaps {
+    Gaps::new(
+        0.,
+        if onboarding_compact() {
+            COMPACT_RIGHT
+        } else {
+            NAV_INSET
+        },
+        if onboarding_dense() { 20. } else { 32. },
+        NAV_INSET,
+    )
+}
+
 pub(crate) fn onboarding_nav(
     back: Option<Route>,
     next: Route,
@@ -297,7 +327,7 @@ pub(crate) fn onboarding_nav_action(
         .main_align(Alignment::End)
         .cross_align(Alignment::Center)
         .spacing(12.)
-        .padding(Gaps::new(0., NAV_INSET, 32., NAV_INSET))
+        .padding(nav_padding())
         .maybe_child(back.map(|route| {
             Button::new()
                 .secondary()
@@ -430,22 +460,23 @@ pub(crate) fn version_chip(
 }
 
 pub(crate) fn step_heading(title: &str, subtitle: &str) -> impl IntoElement {
+    let dense = onboarding_dense();
     rect()
         .vertical()
         .width(Size::fill())
-        .spacing(8.)
+        .spacing(if dense { 4. } else { 8. })
         .child(
             label()
                 .text(title.to_string())
-                .font_size(text_size(36.))
+                .font_size(text_size(if dense { 24. } else { 36. }))
                 .font_weight(FontWeight::BOLD)
                 .color(colors::fg_primary()),
         )
         .child(
             label()
                 .text(subtitle.to_string())
-                .font_size(text_size(16.))
-                .color(colors::fg_secondary()),
+                .font_size(text_size(if dense { 13. } else { 16. }))
+                .color(colors::fg_secondary_readable()),
         )
         .into_element()
 }
@@ -461,24 +492,25 @@ mod tests {
         assert!(!onboarding_needs_scroll(1240., 900.));
     }
 
-    fn flow(has_migration: bool, picks_location: bool) -> Vec<Route> {
+    fn flow(steps: OnboardingFlow, picks_location: bool) -> Vec<Route> {
         let mut routes = vec![Route::OnboardingWelcome {}];
 
         if picks_location {
             routes.push(Route::OnboardingLocation {});
         }
 
-        routes.push(Route::OnboardingTerms {});
+        routes.extend([
+            Route::OnboardingTerms {},
+            Route::OnboardingLanguage {},
+            Route::OnboardingAccount {},
+        ]);
 
-        if has_migration {
+        if steps.migration {
             routes.push(Route::OnboardingMigration {});
         }
 
         routes.extend([
-            Route::OnboardingLanguage {},
-            Route::OnboardingAccount {},
             Route::OnboardingBundlePicker {},
-            Route::OnboardingBundles {},
             Route::OnboardingPreferences {},
             Route::OnboardingSummary {},
         ]);
@@ -488,25 +520,26 @@ mod tests {
 
     #[test]
     fn every_run_numbers_its_steps_one_after_another() {
-        for has_migration in [false, true] {
+        for migration in [false, true] {
             for picks_location in [false, true] {
-                let routes = flow(has_migration, picks_location);
-                let total = onboarding_total(has_migration, picks_location);
+                let steps = OnboardingFlow { migration };
+                let routes = flow(steps, picks_location);
+                let total = onboarding_total(steps, picks_location);
 
                 assert_eq!(
                     routes.len(),
                     total,
                     "the bar is drawn out of {total} but the run has {} steps \
-                     (migration: {has_migration}, folder: {picks_location})",
+                     ({steps:?}, folder: {picks_location})",
                     routes.len()
                 );
 
                 for (position, route) in routes.iter().enumerate() {
                     assert_eq!(
-                        onboarding_step_index(route, has_migration, picks_location),
+                        onboarding_step_index(route, steps, picks_location),
                         position,
                         "{route:?} is numbered off its place in the run \
-                         (migration: {has_migration}, folder: {picks_location})"
+                         ({steps:?}, folder: {picks_location})"
                     );
                 }
             }

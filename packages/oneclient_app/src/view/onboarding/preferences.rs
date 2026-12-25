@@ -54,12 +54,12 @@ impl Component for OnboardingPreferences {
         let content = rect()
             .vertical()
             .width(Size::fill())
-            .spacing(if dense { 12. } else { 24. })
+            .spacing(if dense { 12. } else { 16. })
             // Short windows keep just the title so Style and Theme both fit before scrolling
             .child(if dense {
                 label()
                     .text(t("oneclient.onboarding.preferences.title"))
-                    .font_size(text_size(28.))
+                    .font_size(text_size(24.))
                     .font_weight(FontWeight::BOLD)
                     .color(colors::fg_primary())
                     .into_element()
@@ -127,7 +127,7 @@ impl Component for OnboardingPreferences {
             illustration,
             content,
             onboarding_nav(
-                Some(Route::OnboardingBundles {}),
+                Some(Route::OnboardingBundlePicker {}),
                 Route::OnboardingSummary {},
                 true,
             ),

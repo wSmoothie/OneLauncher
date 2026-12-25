@@ -228,13 +228,14 @@ fn finish_setup(
 
         invalidate_cluster_queries().await;
 
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(30), warm_home_art()).await;
-
         for version in versions {
             dispatch.record_seen_version(version);
         }
 
+        // Before the art: closing the window now must not run setup again
         dispatch.mark_onboarding_seen();
+
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(30), warm_home_art()).await;
         let _ = RouterContext::get().replace(Route::Home {});
     });
 }

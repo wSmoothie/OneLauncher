@@ -139,6 +139,7 @@ impl Component for OnboardingMigration {
                                 ScrollArea::new()
                                     .width(Size::fill())
                                     .height(Size::flex(1.0))
+                                    .scrollbar_gutter(true)
                                     .child(content),
                             ),
                     ),
@@ -146,7 +147,7 @@ impl Component for OnboardingMigration {
             .child(migration_nav(bundles_loaded, move || {
                 categories.set(Some(migrated_categories(&detection.instances)));
 
-                let _ = RouterContext::get().replace(Route::OnboardingLanguage {});
+                let _ = RouterContext::get().replace(Route::OnboardingBundlePicker {});
             }))
             .into_element()
     }
@@ -435,7 +436,7 @@ fn migration_nav(next_enabled: bool, on_next: impl FnMut() + 'static) -> impl In
                 .secondary()
                 .width(Size::px(128.))
                 .on_press(move |_| {
-                    let _ = RouterContext::get().replace(Route::OnboardingTerms {});
+                    let _ = RouterContext::get().replace(Route::OnboardingAccount {});
                 })
                 .text(t("oneclient.common.back")),
         )
