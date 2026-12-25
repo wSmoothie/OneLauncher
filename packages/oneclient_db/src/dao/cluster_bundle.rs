@@ -395,6 +395,11 @@ pub async fn move_to_bundles(
              WHERE cluster_id = ?1 AND bundle_name = ?2 AND package_id = ?3",
             "UPDATE cluster_artifacts SET bundle_name = ?4 \
              WHERE cluster_id = ?1 AND bundle_name = ?2 AND package_id = ?3",
+            "UPDATE OR IGNORE cluster_feature_displaced_packages SET bundle_name = ?4 \
+             WHERE cluster_id = ?1 AND bundle_name = ?2 AND package_id = ?3",
+            "INSERT OR IGNORE INTO cluster_feature_bundle_names (cluster_id, name) \
+             SELECT cluster_id, ?4 FROM cluster_feature_bundle_names \
+             WHERE cluster_id = ?1 AND name = ?2",
         ] {
             sqlx::query(statement)
                 .bind(cluster_id)
@@ -416,6 +421,11 @@ pub async fn move_to_bundles(
             "UPDATE OR IGNORE cluster_bundle_overrides SET bundle_name = ?3 \
              WHERE cluster_id = ?1 AND bundle_name = ?2",
             "DELETE FROM cluster_bundle_overrides WHERE cluster_id = ?1 AND bundle_name = ?2",
+            "UPDATE OR IGNORE cluster_feature_displaced_packages SET bundle_name = ?3 \
+             WHERE cluster_id = ?1 AND bundle_name = ?2",
+            "INSERT OR IGNORE INTO cluster_feature_bundle_names (cluster_id, name) \
+             SELECT cluster_id, ?3 FROM cluster_feature_bundle_names \
+             WHERE cluster_id = ?1 AND name = ?2",
             "UPDATE cluster_artifacts SET bundle_name = ?3 \
              WHERE cluster_id = ?1 AND bundle_name = ?2 \
              AND hash IN (SELECT hash FROM artifacts WHERE content_type = ?4)",
