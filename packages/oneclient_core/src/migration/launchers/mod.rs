@@ -15,6 +15,7 @@ mod art_prism;
 pub mod atlauncher;
 pub mod badlion;
 mod block_icon;
+pub mod client_settings;
 pub mod crystal;
 pub mod curseforge;
 pub mod dawn;
