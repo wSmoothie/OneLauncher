@@ -1612,7 +1612,7 @@ async fn launch(actions: &Actions, cluster_id: ClusterId, extra_jvm_arg: Option<
             true,
             extra_jvm_arg.as_deref(),
             check.bundle_budget,
-            &REPAIR_TEXT,
+            &LAUNCH_TEXT,
         )
         .await
         {
@@ -1625,11 +1625,17 @@ async fn launch(actions: &Actions, cluster_id: ClusterId, extra_jvm_arg: Option<
     .await;
 }
 
-const REPAIR_TEXT: oneclient_core::RepairText = oneclient_core::RepairText {
+const LAUNCH_TEXT: oneclient_core::LaunchText = oneclient_core::LaunchText {
     started_title: || t("oneclient.actions.repair.started.title").to_string(),
     started_body: || t("oneclient.actions.repair.started.body").to_string(),
     complete_title: || t("oneclient.actions.repair.complete").to_string(),
     failed: |original, repair| tf("oneclient.actions.repair.failed", &[&original, &repair]),
+    bundles_late_title: || t("oneclient.actions.launch_mods_late.title").to_string(),
+    bundles_late_body: |names| tf("oneclient.actions.launch_mods_late.body", &[&names]),
+    bundles_late_wait: || t("oneclient.actions.launch_updates_slow.wait").to_string(),
+    bundles_late_play: || t("oneclient.actions.launch_updates_slow.play").to_string(),
+    bundles_missing_title: || t("oneclient.actions.launch_mods_missing.title").to_string(),
+    bundles_missing_body: |names| tf("oneclient.actions.launch_mods_missing.body", &[&names]),
 };
 
 #[must_use = "the notification is not raised until `.send()` is called"]
